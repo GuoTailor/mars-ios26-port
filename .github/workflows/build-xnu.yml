@@ -140,9 +140,11 @@ jobs:
           LIB="$IOS_SDK/usr/local/lib/kernel"
           H="$GITHUB_WORKSPACE/star/BUILD/obj/EXPORT_HDRS"
           CC="$(xcrun --sdk iphoneos -f clang)"
+          RES="$("$CC" -print-resource-dir)"
           sudo mkdir -p "$LIB"
           mkdir -p build-support/firehose build-support/pthread
           "$CC" -target arm64-apple-ios -isysroot "$IOS_SDK" -c -Os -mkernel -nostdinc -fno-builtin \
+            -isystem "$RES/include" \
             -DKERNEL=1 -DKERNEL_PRIVATE=1 -DXNU_KERNEL_PRIVATE=1 -DPRIVATE=1 -D__DARWIN_64_BIT_INO_T=1 \
             -DDISPATCH_USE_DTRACE=0 -DOS_ATOMIC_CONFIG_MEMORY_ORDER_DEPENDENCY=1 \
             -DOS_ATOMIC_CONFIG_STARVATION_FREE_ONLY=0 -DOS_FIREHOSE_SPI=1 -DARM64_BOARD_CONFIG_BCM2837 \
@@ -155,6 +157,7 @@ jobs:
           P=libpthread
           for f in kern_init kern_support kern_synch; do
             "$CC" -target arm64-apple-ios -isysroot "$IOS_SDK" -c -Os -mkernel -nostdinc -fno-builtin -fno-common -Wno-int-conversion \
+              -isystem "$RES/include" \
               -DKERNEL=1 -DKERNEL_PRIVATE=1 -DXNU_KERNEL_PRIVATE=1 -DPRIVATE=1 -D__PTHREAD_EXPOSE_INTERNALS__=1 \
               -Dpthread_kern=pthread_kext_kern -Dcurrent_uthread=pthread_kext_current_uthread \
               -D__DARWIN_64_BIT_INO_T=1 -DARM64_BOARD_CONFIG_BCM2837 \

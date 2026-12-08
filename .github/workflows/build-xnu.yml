@@ -47,19 +47,27 @@ jobs:
       - name: Install newer flex/bison
         run: brew install bison flex
 
-      - name: Provide DriverKit availability.pl in the iPhoneOS SDK
+      - name: Provide availability.pl and nproc
         run: |
           set -euo pipefail
           IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           MAC_SDK="$(xcrun --sdk macosx --show-sdk-path)"
-          DEST="$IOS_SDK/System/DriverKit/usr/local/libexec"
-          SRC="$MAC_SDK/System/DriverKit/usr/local/libexec/availability.pl"
-          if [ ! -x "$DEST/availability.pl" ] && [ -x "$SRC" ]; then
-            sudo mkdir -p "$DEST"
-            sudo cp "$SRC" "$DEST/availability.pl"
-            sudo chmod 755 "$DEST/availability.pl"
+          DEST="$IOS_SDK/usr/local/libexec"
+          SRC="$MAC_SDK/usr/local/libexec/availability.pl"
+          if [ ! -x "$DEST/availability.pl" ]; then
+            if [ ! -x "$SRC" ]; then
+              SRC="$(find /Applications/Xcode*.app -path '*usr/local/libexec/availability.pl' 2>/dev/null | head -1)"
+            fi
+            if [ -n "$SRC" ] && [ -x "$SRC" ]; then
+              sudo mkdir -p "$DEST"
+              sudo cp "$SRC" "$DEST/availability.pl"
+              sudo chmod 755 "$DEST/availability.pl"
+            fi
           fi
-          ls -l "$DEST/availability.pl" || echo "::warning title=sdk::availability.pl still missing"
+          ls -l "$DEST/availability.pl" || { echo "::error title=sdk::availability.pl not found"; exit 1; }
+          printf '#!/bin/sh\nsysctl -n hw.ncpu\n' | sudo tee /usr/local/bin/nproc >/dev/null
+          sudo chmod 755 /usr/local/bin/nproc
+          nproc
 
       - name: Get star tree
         env:

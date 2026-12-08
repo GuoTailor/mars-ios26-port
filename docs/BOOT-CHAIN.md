@@ -39,6 +39,17 @@ U-Boot 路线优先于 Silicium 路线：Silicium 的 `mkxnuimg.py` 需要厂商
 
 U-Boot 链路：ABL `fastboot boot` → U-Boot（RAM）→ `hakios load` 把 payload 放到 `0xF0000000` → `bootefi` 启动 `loader.efi` → XNU。boot 镜像由 `tools/mkubootimg.py` 生成：kernel = `gzip(u-boot.bin)` + 手机 DTB；ramdisk = `HKUB` 容器（loader + payload）。
 
+U-Boot 覆盖层来自独立仓库 [oosexgang/hakios-uefi](https://github.com/oosexgang/hakios-uefi)，`devices/manifest.conf` 固定 revision `1c6522893266157506c767e2ca427053ed3634a8`。构建：
+
+```sh
+tools/hakios-device.py sync          # 或把 hakios-uefi 放到 uefi/
+uefi/u-boot/apply.sh mars            # 拉 U-Boot v2026.07 + hakios.patch + devices/mars/u-boot/files
+uefi/u-boot/build.sh mars            # 需要 aarch64-linux-gnu-gcc，产出 u-boot/build-mars/u-boot.bin
+tools/mkubootimg.py -d mars -p payload.bin -l xnuloader/loader.efi -o hakios-mars.img
+```
+
+`mkubootimg.py` 需要 `devices/mars/prebuilt/device-tree.dtb`（手机 live FDT，已从 `/sys/firmware/fdt` 采集）与 `devices/mars/prebuilt/mkbootimg.py`。
+
 ## 本地构建 loader 的已知问题（2026-12-08）
 
 在 WSL Ubuntu 22.04 上构建 `hackios-mars/xnuloader`：

@@ -5,6 +5,9 @@ name: build-xnu
 # 公开仓库的 macOS runner 免费。
 
 on:
+  push:
+    paths:
+      - ".github/workflows/build-xnu.yml"
   workflow_dispatch:
     inputs:
       star_ref:

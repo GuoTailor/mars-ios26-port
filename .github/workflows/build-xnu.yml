@@ -78,6 +78,17 @@ jobs:
           git -C star checkout --detach "$STAR_REF"
           git -C star log --oneline -1
 
+      - name: Restore upstream IOExtensiblePaniclog.h
+        run: |
+          # star 把该头改成无 iig 的替代实现（plain structors + 手写 _Impl）。
+          # 本 runner 有真正的 iig，生成的 IOExtensiblePaniclog.iig.cpp 需要
+          # 上游 WithDispatch 声明，否则编译报 Dispatch/_Invoke 不匹配。
+          F=star/iokit/IOKit/IOExtensiblePaniclog.h
+          curl -fsSL -o "$F" \
+            https://raw.githubusercontent.com/apple-oss-distributions/xnu/xnu-12377.121.6/iokit/IOKit/IOExtensiblePaniclog.h
+          echo "1ec1022365d84388f0c41c5661e161d47dc1e71a92f14bab32a6c480902c238c  $F" | shasum -a 256 -c -
+          grep -n 'OSDeclareDefaultStructorsWithDispatch' "$F"
+
       - name: Provide private headers
         run: |
           set -euo pipefail

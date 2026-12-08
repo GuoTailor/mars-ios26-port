@@ -9,6 +9,9 @@ on:
   push:
     paths:
       - ".github/workflows/build-xnu.yml"
+      - "patches/**"
+      - "third_party/**"
+      - "scripts/**"
   workflow_dispatch:
     inputs:
       star_ref:

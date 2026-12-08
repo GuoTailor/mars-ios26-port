@@ -1,8 +1,9 @@
 name: build-xnu
 
-# 在 macOS runner 上编译 star-ios26-port 的 XNU 12377 内核（ARM64 / BCM2837）。
+# 在 Intel macOS runner 上编译 star-ios26-port 的 XNU 12377 内核（ARM64 / BCM2837）。
+# 说明：本账号不支持 arm64 macOS runner（macos-14/15 会报
+# "configuration 'macos-14-arm64-us-default' is not supported"），因此用 macos-15-intel。
 # 产物：mach.release.bcm2837（可再在本地打包成 fastboot boot 镜像）。
-# 公开仓库的 macOS runner 免费。
 
 on:
   push:
@@ -24,8 +25,8 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
-    timeout-minutes: 120
+    runs-on: macos-15-intel
+    timeout-minutes: 150
 
     steps:
       - name: Checkout
@@ -37,19 +38,18 @@ jobs:
           if ls -d /Applications/Xcode_26*.app >/dev/null 2>&1; then
             sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
           fi
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-path
-          xcrun --sdk iphoneos --show-sdk-version
-          xcrun --sdk iphoneos -find iig || true
-          xcrun --sdk iphoneos -find mig || true
-          command -v python3 flex bison
+          XC="$(xcodebuild -version | tr '\n' ' ')"
+          SDKV="$(xcrun --sdk iphoneos --show-sdk-version || echo missing)"
+          IIG="$(xcrun --sdk iphoneos -find iig || echo missing)"
+          MIG="$(xcrun --sdk iphoneos -find mig || echo missing)"
+          echo "::notice title=toolchain::${XC} | iphoneos=${SDKV} | iig=${IIG} | mig=${MIG} | arch=$(uname -m)"
 
       - name: Install newer flex/bison
         run: brew install bison flex
 
       - name: Get star tree
         env:
-          STAR_REF: ${{ inputs.star_ref }}
+          STAR_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.star_ref || '00d0a22' }}
         run: |
           set -euo pipefail
           git clone https://github.com/g11930/star-ios26-port.git star
@@ -59,7 +59,7 @@ jobs:
       - name: Build kernel
         working-directory: star
         env:
-          MACHINE: ${{ inputs.machine }}
+          MACHINE: ${{ github.event_name == 'workflow_dispatch' && inputs.machine || 'BCM2837' }}
         run: |
           set -o pipefail
           export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
@@ -77,6 +77,17 @@ jobs:
             LOGCOLORS=n \
             2>&1 | tee build.log
 
+      - name: Failure annotations
+        if: failure()
+        run: |
+          echo "::error title=build::build failed; last log lines follow"
+          tail -n 12 star/build.log 2>/dev/null | while IFS= read -r line; do
+            line="${line//'%'/'%25'}"
+            line="${line//$'\n'/' '}"
+            echo "::error title=log::${line:0:900}"
+          done || true
+          ls -l star/BUILD/obj/RELEASE_ARM64_*/ 2>/dev/null | head -20 || true
+
       - name: Collect outputs
         if: always()
         run: |
@@ -88,8 +99,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: xnu-${{ inputs.machine }}
+          name: xnu-BCM2837
           path: |
-            star/BUILD/obj/RELEASE_ARM64_${{ inputs.machine }}/mach.release.*
+            star/BUILD/obj/RELEASE_ARM64_BCM2837/mach.release.*
             star/build.log
           if-no-files-found: warn

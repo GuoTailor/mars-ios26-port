@@ -78,6 +78,15 @@ jobs:
           git -C star checkout --detach "$STAR_REF"
           git -C star log --oneline -1
 
+      - name: Provide private headers
+        run: |
+          set -euo pipefail
+          mkdir -p star/EXTERNAL_HEADERS/CoreEntitlements/V2
+          cp third_party/apple-headers/CoreEntitlements/V2/*.h \
+             star/EXTERNAL_HEADERS/CoreEntitlements/V2/
+          cp -r third_party/apple-headers/TrustCache star/EXTERNAL_HEADERS/TrustCache
+          ls -l star/EXTERNAL_HEADERS/CoreEntitlements/V2 star/EXTERNAL_HEADERS/TrustCache
+
       - name: Build kernel
         working-directory: star
         env:

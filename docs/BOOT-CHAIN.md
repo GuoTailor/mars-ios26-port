@@ -50,6 +50,13 @@ tools/mkubootimg.py -d mars -p payload.bin -l xnuloader/loader.efi -o hakios-mar
 
 `mkubootimg.py` 需要 `devices/mars/prebuilt/device-tree.dtb`（手机 live FDT，已从 `/sys/firmware/fdt` 采集）与 `devices/mars/prebuilt/mkbootimg.py`。
 
+本地构建记录（2026-12-08）：
+
+- `source.denx.de` 克隆在部分网络下报 HTTP/2 `RPC failed`；改用 GitHub 官方镜像 `https://github.com/u-boot/u-boot.git`（tag `v2026.07`）。
+- `git -C u-boot apply` 的相对补丁路径会相对 `u-boot/` 解析；必须传绝对路径。
+- 构建需要 `aarch64-linux-gnu-gcc`（Ubuntu: `gcc-aarch64-linux-gnu`）。
+- 打包入口：`scripts/pack-mars-boot.sh KERNEL [RAMDISK] [CMDLINE]`。
+
 ## 本地构建 loader 的已知问题（2026-12-08）
 
 在 WSL Ubuntu 22.04 上构建 `hackios-mars/xnuloader`：

@@ -40,3 +40,13 @@
  
  void minimac_policy_init(void);
  
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -184,6 +184,7 @@
+ 
+ #include <IOKit/IOBSD.h>
+ #include <IOKit/IOKitKeys.h> /* kIODriverKitEntitlementKey */
++#include <IOKit/IOLib.h>
+ 
+ #include "kern_exec_internal.h"
+ 

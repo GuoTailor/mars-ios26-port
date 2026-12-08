@@ -80,12 +80,18 @@ jobs:
       - name: Failure annotations
         if: failure()
         run: |
-          echo "::error title=build::build failed; last log lines follow"
-          tail -n 12 star/build.log 2>/dev/null | while IFS= read -r line; do
-            line="${line//'%'/'%25'}"
-            line="${line//$'\n'/' '}"
-            echo "::error title=log::${line:0:900}"
-          done || true
+          emit() {
+            local tag="$1"; shift
+            while IFS= read -r line; do
+              line="${line//'%'/'%25'}"
+              line="${line//$'\r'/' '}"
+              echo "::${tag} title=log::${line:0:900}"
+            done
+          }
+          echo "::error title=build::build failed; error lines:"
+          grep -nE 'error:|fatal error|undefined|No such file|not found|Error |FAILED' star/build.log 2>/dev/null | tail -30 | emit error || true
+          echo "::warning title=build::last 25 lines:"
+          tail -n 25 star/build.log 2>/dev/null | emit warning || true
           ls -l star/BUILD/obj/RELEASE_ARM64_*/ 2>/dev/null | head -20 || true
 
       - name: Collect outputs

@@ -1,0 +1,17 @@
+# 上游克隆与本地采集数据，不入库
+upstream/
+dumps/
+work/
+out/
+.cache/
+
+# 二进制与固件（由使用者自行准备）
+*.img
+*.ipsw
+*.dmg
+*.tar
+*.log
+
+# 系统垃圾
+.DS_Store
+Thumbs.db

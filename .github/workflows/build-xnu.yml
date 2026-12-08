@@ -89,6 +89,12 @@ jobs:
           echo "1ec1022365d84388f0c41c5661e161d47dc1e71a92f14bab32a6c480902c238c  $F" | shasum -a 256 -c -
           grep -n 'OSDeclareDefaultStructorsWithDispatch' "$F"
 
+      - name: Apply CI patches
+        run: |
+          set -euo pipefail
+          cd star
+          git apply -v "$GITHUB_WORKSPACE/patches/ci-xcode26-implicit-decls.patch"
+
       - name: Provide private headers
         run: |
           set -euo pipefail
@@ -249,7 +255,7 @@ jobs:
           for f in star/build.log star/build2.log star/exporthdrs.log build-support.log; do
             [ -f "$f" ] || continue
             echo "::error title=$f::error lines:"
-            grep -nE 'error:|fatal error|undefined|No such file|not found|Error |FAILED|clang: ' "$f" 2>/dev/null | tail -25 | emit error || true
+            grep -nE '(: error:|fatal error|undefined symbol|undefined reference|ld: |make(\[[0-9]+\])?: \*\*\*)' "$f" 2>/dev/null | tail -40 | emit error || true
             echo "::warning title=$f::last 30 lines:"
             tail -n 30 "$f" 2>/dev/null | emit warning || true
           done

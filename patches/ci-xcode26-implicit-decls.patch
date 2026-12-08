@@ -1,0 +1,20 @@
+--- a/osfmk/arm64/user_exception_trace.c
++++ b/osfmk/arm64/user_exception_trace.c
+@@ -30,6 +30,7 @@
+ #endif
+ 
+ extern char *proc_name_address(struct proc *p);
++extern int proc_pid(struct proc *p);
+ 
+ void user_exception_trace(exception_type_t exception, mach_exception_data_t code, mach_msg_type_number_t count, thread_t thread);
+ 
+--- a/bsd/kern/kern_cs.c
++++ b/bsd/kern/kern_cs.c
+@@ -77,6 +77,7 @@
+ 
+ #include <libkern/section_keywords.h>
+ #include <libkern/amfi/amfi.h>
++#include <IOKit/IOLib.h>
+ 
+ 
+ unsigned long cs_procs_killed = 0;

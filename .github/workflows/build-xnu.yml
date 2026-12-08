@@ -153,7 +153,8 @@ jobs:
             -Istar/libkern/firehose -I"$H/libkern/os" -Istar/EXTERNAL_HEADERS \
             -I"$IOS_SDK/usr/local/include/kernel" \
             -o build-support/firehose/firehose_buffer.o libdispatch/src/firehose/firehose_buffer.c
-          libtool -static -o "$LIB/libfirehose_kernel.a" build-support/firehose/firehose_buffer.o
+          libtool -static -o build-support/firehose/libfirehose_kernel.a build-support/firehose/firehose_buffer.o
+          sudo cp build-support/firehose/libfirehose_kernel.a "$LIB/libfirehose_kernel.a"
           P=libpthread
           for f in kern_init kern_support kern_synch; do
             "$CC" -target arm64-apple-ios -isysroot "$IOS_SDK" -c -Os -mkernel -nostdinc -fno-builtin -fno-common -Wno-int-conversion \
@@ -166,7 +167,8 @@ jobs:
               -Istar/EXTERNAL_HEADERS -I"$P/include" -I"$P/private" \
               -o "build-support/pthread/pthread_$f.o" "$P/kern/$f.c"
           done
-          libtool -static -o "$LIB/libpthread_kext.a" build-support/pthread/pthread_kern_*.o
+          libtool -static -o build-support/pthread/libpthread_kext.a build-support/pthread/pthread_kern_*.o
+          sudo cp build-support/pthread/libpthread_kext.a "$LIB/libpthread_kext.a"
           ls -l "$LIB"
 
       - name: Build kernel

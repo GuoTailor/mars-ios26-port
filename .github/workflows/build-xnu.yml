@@ -159,7 +159,7 @@ jobs:
           for f in kern_init kern_support kern_synch; do
             "$CC" -target arm64-apple-ios -isysroot "$IOS_SDK" -c -Os -mkernel -nostdinc -fno-builtin -fno-common -Wno-int-conversion \
               -isystem "$RES/include" \
-              -DKERNEL=1 -DKERNEL_PRIVATE=1 -DXNU_KERNEL_PRIVATE=1 -DPRIVATE=1 -D__PTHREAD_EXPOSE_INTERNALS__=1 \
+              -DKERNEL=1 -DKERNEL_PRIVATE=1 -DPRIVATE=1 -D__PTHREAD_EXPOSE_INTERNALS__=1 \
               -Dpthread_kern=pthread_kext_kern -Dcurrent_uthread=pthread_kext_current_uthread \
               -D__DARWIN_64_BIT_INO_T=1 -DARM64_BOARD_CONFIG_BCM2837 \
               -Ithird_party/apple-headers/pthread-inc -I"$P" \
@@ -200,8 +200,12 @@ jobs:
         run: |
           set -o pipefail
           export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
-          sudo mkdir -p /root/star26
-          sudo ln -sfn "$GITHUB_WORKSPACE/star" /root/star26/star-native
+          # macOS boots from a sealed read-only volume: /root cannot be created,
+          # so point the script's hardcoded DST at this checkout instead.
+          export STAR_TREE="$PWD"
+          sed -i '' 's|^DST = "/root/star26/star-native"|DST = os.environ.get("STAR_TREE", "/root/star26/star-native")|' \
+            star-tools/scripts/stage8-kalloc-backfill.py
+          grep -n '^DST = ' star-tools/scripts/stage8-kalloc-backfill.py
           python3 star-tools/scripts/stage8-kalloc-backfill.py
           make -j"$(sysctl -n hw.ncpu)" \
             JOBS="$(sysctl -n hw.ncpu)" \

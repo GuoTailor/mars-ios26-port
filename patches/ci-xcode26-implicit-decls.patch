@@ -50,3 +50,13 @@
  
  #include "kern_exec_internal.h"
  
+--- a/bsd/kern/kern_xxx.c
++++ b/bsd/kern/kern_xxx.c
+@@ -90,6 +90,7 @@
+ 
+ #include <kern/kalloc.h>
+ #include <kern/ext_paniclog.h>
++#include <pexpert/pexpert.h>
+ 
+ #include <IOKit/IOBSD.h>
+ 

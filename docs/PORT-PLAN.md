@@ -65,7 +65,7 @@
 
 流程：导出头 → 编两个静态库 → 全量编译 → stage-8 kalloc 回填 → 重编 → `--check` 闸门。workflow 见 `.github/workflows/build-xnu.yml`。
 
-Xcode 26.3 的 clang 把隐式函数声明当错误（star 的 xnu26-clang 只告警），因此 CI 用 `patches/ci-xcode26-implicit-decls.patch` 给 `user_exception_trace.c` 补 `proc_pid` 声明、给 `kern_cs.c` 补 `<IOKit/IOLib.h>`。此外 star 为无 iig 环境改写的 `iokit/IOKit/IOExtensiblePaniclog.h` 会在真 iig 下冲突，CI 用上游原文覆盖（sha256 校验）。
+Xcode 26.3 的 clang 把隐式函数声明当错误（star 的 xnu26-clang 只告警），因此 CI 用 `patches/ci-xcode26-implicit-decls.patch` 补齐已知声明/包含，并给内核 make 传 `CFLAGS_EXTRA=-Wno-implicit-function-declaration`，与 star 工具链的告警级行为一致。此外 star 为无 iig 环境改写的 `iokit/IOKit/IOExtensiblePaniclog.h` 会在真 iig 下冲突，CI 用上游原文覆盖（sha256 校验）。
 
 ### M2 复现 star 构建并在 mars 上启动
 

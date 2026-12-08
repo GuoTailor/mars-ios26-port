@@ -212,6 +212,7 @@ jobs:
             RC_DARWIN_KERNEL_VERSION=25.6.0 \
             KEXT_CREATE_SYMBOL_SET=/usr/bin/true \
             LOGCOLORS=n \
+            CFLAGS_EXTRA=-Wno-implicit-function-declaration \
             2>&1 | tee build.log
 
       - name: Stage-8 kalloc backfill and rebuild
@@ -241,6 +242,7 @@ jobs:
             RC_DARWIN_KERNEL_VERSION=25.6.0 \
             KEXT_CREATE_SYMBOL_SET=/usr/bin/true \
             LOGCOLORS=n \
+            CFLAGS_EXTRA=-Wno-implicit-function-declaration \
             2>&1 | tee build2.log
           python3 star-tools/scripts/stage8-kalloc-backfill.py --check
 

@@ -28,12 +28,16 @@
 | 部件 | 来源 | 状态 |
 |---|---|---|
 | kernel | GitHub Actions 构建 star 快照（`mach.release.bcm2837`） | CI 中 |
-| loader.efi | 本地构建 hackios-mars `xnuloader`（mars 已实机验证的 loader） | WSL 构建中 |
-| boot 镜像外壳 | hackios-mars `make esp` / `mkxnuimg.py` | 待做 |
+| loader.efi | 本地构建 hackios-mars `xnuloader`（mars 已实机验证的 loader） | 已构建（placeholder identity） |
+| boot 镜像外壳 | hackios-mars 的 U-Boot 路线：`make u-boot` + `tools/mkubootimg.py`（mars DTS 在 `devices/mars/u-boot/`） | 待做 |
 | identity | 自己的 iOS 26 IPSW 设备树（`mkidentity.sh`） | 需要 IPSW |
 | ramdisk | iOS 26 IPSW 或最小 ramdisk | 待定 |
 | rdimage | 改写后的 iOS 26 用户态根（arm64 + 4 KiB 页） | 未开始 |
 | cmdline | star 基线公式 + mars 参数 | 待定 |
+
+U-Boot 路线优先于 Silicium 路线：Silicium 的 `mkxnuimg.py` 需要厂商 UEFI 驱动（要从手机提取，仓库不含），U-Boot 全部开源且 mars 的 DTS/配置在 hackios-mars 中。
+
+U-Boot 链路：ABL `fastboot boot` → U-Boot（RAM）→ `hakios load` 把 payload 放到 `0xF0000000` → `bootefi` 启动 `loader.efi` → XNU。boot 镜像由 `tools/mkubootimg.py` 生成：kernel = `gzip(u-boot.bin)` + 手机 DTB；ramdisk = `HKUB` 容器（loader + payload）。
 
 ## 本地构建 loader 的已知问题（2026-12-08）
 
@@ -42,7 +46,7 @@
 1. `tools/mk-logo.py` 从 `tools/` 找 `coldreset-logo.png`，实际文件在 `xnuloader/art/`。需复制过去。
 2. `tools/mk-font.py` / `mk-cjk.py` 硬编码 `C:/Windows/Fonts/...`。在 WSL 下需在构建目录提供同名路径，或改脚本用 Linux 字体。
 3. 生成的 `logo.h` / `font.h` / `cjk.h` 落在 `tools/`，`loader.c` 从 `xnuloader/` 包含。需复制到 `xnuloader/`。
-4. clang/lld 14 链接报 `error: fixup value out of range`；待用 LLVM 15/18 重试。
+4. clang/lld 14 链接报 `error: fixup value out of range`；换 LLVM 15（`/usr/lib/llvm-15/bin` 进 PATH）后成功，产出 `loader.efi` 156160 字节。
 
 这些是本地构建适配问题，不修改上游仓库内容。
 

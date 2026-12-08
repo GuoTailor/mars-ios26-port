@@ -45,7 +45,7 @@ jobs:
           echo "::notice title=toolchain::${XC} | iphoneos=${SDKV} | iig=${IIG} | mig=${MIG} | arch=$(uname -m)"
 
       - name: Install host tools
-        run: brew install bison flex cmake ninja
+        run: brew install bison flex cmake ninja unifdef
 
       - name: Build availability.pl and provide nproc
         run: |
@@ -87,6 +87,84 @@ jobs:
           cp -r third_party/apple-headers/TrustCache star/EXTERNAL_HEADERS/TrustCache
           ls -l star/EXTERNAL_HEADERS/CoreEntitlements/V2 star/EXTERNAL_HEADERS/TrustCache
 
+      - name: Get kernel support sources
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch libdispatch-1542.100.32 \
+            https://github.com/apple-oss-distributions/libdispatch.git libdispatch
+          git init -q libpthread
+          git -C libpthread remote add origin https://github.com/apple-oss-distributions/libpthread.git
+          git -C libpthread fetch -q --depth 1 origin c0e60fb5ecfc54cf379c261d3f9572cc22ded891
+          git -C libpthread checkout -q FETCH_HEAD
+
+      - name: Install firehose headers into the SDK
+        run: |
+          set -euo pipefail
+          IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          DEST="$IOS_SDK/usr/local/include/kernel/os"
+          sudo mkdir -p "$DEST"
+          { unifdef -DOS_FIREHOSE_SPI=1 -DKERNEL=1 libdispatch/os/firehose_buffer_private.h || [ $? -eq 1 ]; } \
+            | sudo tee "$DEST/firehose_buffer_private.h" >/dev/null
+          sudo cp libdispatch/src/firehose/firehose_types.defs "$DEST/firehose_types.defs"
+          sudo chmod 644 "$DEST/firehose_buffer_private.h" "$DEST/firehose_types.defs"
+          ls -l "$DEST"
+
+      - name: Export kernel headers
+        working-directory: star
+        env:
+          MACHINE: ${{ github.event_name == 'workflow_dispatch' && inputs.machine || 'BCM2837' }}
+        run: |
+          set -o pipefail
+          export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
+          make -j"$(sysctl -n hw.ncpu)" \
+            JOBS="$(sysctl -n hw.ncpu)" \
+            SDKROOT=iphoneos \
+            ARCH_CONFIGS=ARM64 \
+            MACHINE_CONFIGS="$MACHINE" \
+            KERNEL_CONFIGS=RELEASE \
+            ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG=arm64 \
+            BUILD_WERROR=0 BUILD_LTO=0 DO_CTFMERGE=0 \
+            MEMORY_SIZE=7516192768 \
+            SYSCTL_HW_PHYSICALCPU=8 SYSCTL_HW_LOGICALCPU=16 \
+            RC_DARWIN_KERNEL_VERSION=25.6.0 \
+            KEXT_CREATE_SYMBOL_SET=/usr/bin/true \
+            LOGCOLORS=n \
+            exporthdrs 2>&1 | tee exporthdrs.log
+          test -d BUILD/obj/EXPORT_HDRS/osfmk
+
+      - name: Build SDK kernel libraries
+        run: |
+          set -euo pipefail
+          IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          LIB="$IOS_SDK/usr/local/lib/kernel"
+          H="$GITHUB_WORKSPACE/star/BUILD/obj/EXPORT_HDRS"
+          CC="$(xcrun --sdk iphoneos -f clang)"
+          sudo mkdir -p "$LIB"
+          mkdir -p build-support/firehose build-support/pthread
+          "$CC" -target arm64-apple-ios -isysroot "$IOS_SDK" -c -Os -mkernel -nostdinc -fno-builtin \
+            -DKERNEL=1 -DKERNEL_PRIVATE=1 -DXNU_KERNEL_PRIVATE=0 -DPRIVATE=1 -D__DARWIN_64_BIT_INO_T=1 \
+            -DDISPATCH_USE_DTRACE=0 -DOS_ATOMIC_CONFIG_MEMORY_ORDER_DEPENDENCY=1 \
+            -DOS_ATOMIC_CONFIG_STARVATION_FREE_ONLY=0 -DOS_FIREHOSE_SPI=1 -DARM64_BOARD_CONFIG_BCM2837 \
+            -Ilibdispatch -Ilibdispatch/src -Ilibdispatch/src/firehose \
+            -I"$H/osfmk" -I"$H/bsd" -I"$H/libkern" -I"$H/pexpert" -I"$H/iokit" -I"$H/security" \
+            -Istar/libkern/firehose -I"$H/libkern/os" -Istar/EXTERNAL_HEADERS \
+            -I"$IOS_SDK/usr/local/include/kernel" \
+            -o build-support/firehose/firehose_buffer.o libdispatch/src/firehose/firehose_buffer.c
+          libtool -static -o "$LIB/libfirehose_kernel.a" build-support/firehose/firehose_buffer.o
+          P=libpthread
+          for f in kern_init kern_support kern_synch; do
+            "$CC" -target arm64-apple-ios -isysroot "$IOS_SDK" -c -Os -mkernel -nostdinc -fno-builtin -fno-common -Wno-int-conversion \
+              -DKERNEL=1 -DKERNEL_PRIVATE=1 -DPRIVATE=1 -D__PTHREAD_EXPOSE_INTERNALS__=1 \
+              -Dpthread_kern=pthread_kext_kern -Dcurrent_uthread=pthread_kext_current_uthread \
+              -D__DARWIN_64_BIT_INO_T=1 -DARM64_BOARD_CONFIG_BCM2837 \
+              -Ithird_party/apple-headers/pthread-inc -I"$P" \
+              -I"$H/osfmk" -I"$H/bsd" -I"$H/libkern" -I"$H/pexpert" -I"$H/iokit" -I"$H/security" \
+              -Istar/EXTERNAL_HEADERS -I"$P/include" -I"$P/private" \
+              -o "build-support/pthread/pthread_$f.o" "$P/kern/$f.c"
+          done
+          libtool -static -o "$LIB/libpthread_kext.a" build-support/pthread/pthread_kern_*.o
+          ls -l "$LIB"
+
       - name: Build kernel
         working-directory: star
         env:
@@ -108,6 +186,32 @@ jobs:
             KEXT_CREATE_SYMBOL_SET=/usr/bin/true \
             LOGCOLORS=n \
             2>&1 | tee build.log
+
+      - name: Stage-8 kalloc backfill and rebuild
+        working-directory: star
+        env:
+          MACHINE: ${{ github.event_name == 'workflow_dispatch' && inputs.machine || 'BCM2837' }}
+        run: |
+          set -o pipefail
+          export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
+          sudo mkdir -p /root/star26
+          sudo ln -sfn "$GITHUB_WORKSPACE/star" /root/star26/star-native
+          python3 star-tools/scripts/stage8-kalloc-backfill.py
+          make -j"$(sysctl -n hw.ncpu)" \
+            JOBS="$(sysctl -n hw.ncpu)" \
+            SDKROOT=iphoneos \
+            ARCH_CONFIGS=ARM64 \
+            MACHINE_CONFIGS="$MACHINE" \
+            KERNEL_CONFIGS=RELEASE \
+            ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG=arm64 \
+            BUILD_WERROR=0 BUILD_LTO=0 DO_CTFMERGE=0 \
+            MEMORY_SIZE=7516192768 \
+            SYSCTL_HW_PHYSICALCPU=8 SYSCTL_HW_LOGICALCPU=16 \
+            RC_DARWIN_KERNEL_VERSION=25.6.0 \
+            KEXT_CREATE_SYMBOL_SET=/usr/bin/true \
+            LOGCOLORS=n \
+            2>&1 | tee build2.log
+          python3 star-tools/scripts/stage8-kalloc-backfill.py --check
 
       - name: Failure annotations
         if: failure()
@@ -143,4 +247,6 @@ jobs:
           path: |
             star/BUILD/obj/RELEASE_ARM64_BCM2837/mach.release.*
             star/build.log
+            star/build2.log
+            star/exporthdrs.log
           if-no-files-found: warn

@@ -47,6 +47,20 @@ jobs:
       - name: Install newer flex/bison
         run: brew install bison flex
 
+      - name: Provide DriverKit availability.pl in the iPhoneOS SDK
+        run: |
+          set -euo pipefail
+          IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          MAC_SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          DEST="$IOS_SDK/System/DriverKit/usr/local/libexec"
+          SRC="$MAC_SDK/System/DriverKit/usr/local/libexec/availability.pl"
+          if [ ! -x "$DEST/availability.pl" ] && [ -x "$SRC" ]; then
+            sudo mkdir -p "$DEST"
+            sudo cp "$SRC" "$DEST/availability.pl"
+            sudo chmod 755 "$DEST/availability.pl"
+          fi
+          ls -l "$DEST/availability.pl" || echo "::warning title=sdk::availability.pl still missing"
+
       - name: Get star tree
         env:
           STAR_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.star_ref || '00d0a22' }}
@@ -64,6 +78,7 @@ jobs:
           set -o pipefail
           export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
           make -j"$(sysctl -n hw.ncpu)" \
+            JOBS="$(sysctl -n hw.ncpu)" \
             SDKROOT=iphoneos \
             ARCH_CONFIGS=ARM64 \
             MACHINE_CONFIGS="$MACHINE" \
@@ -90,8 +105,10 @@ jobs:
           }
           echo "::error title=build::build failed; error lines:"
           grep -nE 'error:|fatal error|undefined|No such file|not found|Error |FAILED' star/build.log 2>/dev/null | tail -30 | emit error || true
-          echo "::warning title=build::last 25 lines:"
-          tail -n 25 star/build.log 2>/dev/null | emit warning || true
+          echo "::warning title=build::context around failed header:"
+          grep -nE -B8 -A4 '_symbol_aliasing|availability.pl|Unable to locate' star/build.log 2>/dev/null | tail -50 | emit warning || true
+          echo "::warning title=build::last 40 lines:"
+          tail -n 40 star/build.log 2>/dev/null | emit warning || true
           ls -l star/BUILD/obj/RELEASE_ARM64_*/ 2>/dev/null | head -20 || true
 
       - name: Collect outputs

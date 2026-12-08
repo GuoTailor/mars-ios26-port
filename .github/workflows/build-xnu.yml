@@ -44,27 +44,27 @@ jobs:
           MIG="$(xcrun --sdk iphoneos -find mig || echo missing)"
           echo "::notice title=toolchain::${XC} | iphoneos=${SDKV} | iig=${IIG} | mig=${MIG} | arch=$(uname -m)"
 
-      - name: Install newer flex/bison
-        run: brew install bison flex
+      - name: Install host tools
+        run: brew install bison flex cmake ninja
 
-      - name: Provide availability.pl and nproc
+      - name: Build availability.pl and provide nproc
         run: |
           set -euo pipefail
           IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-          MAC_SDK="$(xcrun --sdk macosx --show-sdk-path)"
           DEST="$IOS_SDK/usr/local/libexec"
-          SRC="$MAC_SDK/usr/local/libexec/availability.pl"
           if [ ! -x "$DEST/availability.pl" ]; then
-            if [ ! -x "$SRC" ]; then
-              SRC="$(find /Applications/Xcode*.app -path '*usr/local/libexec/availability.pl' 2>/dev/null | head -1)"
-            fi
-            if [ -n "$SRC" ] && [ -x "$SRC" ]; then
-              sudo mkdir -p "$DEST"
-              sudo cp "$SRC" "$DEST/availability.pl"
-              sudo chmod 755 "$DEST/availability.pl"
-            fi
+            AV="$RUNNER_TEMP/AvailabilityVersions"
+            git clone --depth 1 --branch AvailabilityVersions-157.2 \
+              https://github.com/apple-oss-distributions/AvailabilityVersions.git "$AV"
+            make -C "$AV" install -j4 \
+              OBJROOT="$RUNNER_TEMP/av-obj" SYMROOT="$RUNNER_TEMP/av-obj" \
+              DSTROOT="$RUNNER_TEMP/av-root" \
+              CMAKE="$(command -v cmake)" NINJA="$(command -v ninja)"
+            sudo mkdir -p "$DEST"
+            sudo cp "$RUNNER_TEMP/av-root/usr/local/libexec/availability.pl" "$DEST/availability.pl"
+            sudo chmod 755 "$DEST/availability.pl"
           fi
-          ls -l "$DEST/availability.pl" || { echo "::error title=sdk::availability.pl not found"; exit 1; }
+          ls -l "$DEST/availability.pl"
           printf '#!/bin/sh\nsysctl -n hw.ncpu\n' | sudo tee /usr/local/bin/nproc >/dev/null
           sudo chmod 755 /usr/local/bin/nproc
           nproc

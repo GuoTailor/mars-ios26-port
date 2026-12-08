@@ -135,6 +135,7 @@ jobs:
       - name: Build SDK kernel libraries
         run: |
           set -euo pipefail
+          exec > >(tee build-support.log) 2>&1
           IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           LIB="$IOS_SDK/usr/local/lib/kernel"
           H="$GITHUB_WORKSPACE/star/BUILD/obj/EXPORT_HDRS"
@@ -224,12 +225,13 @@ jobs:
               echo "::${tag} title=log::${line:0:900}"
             done
           }
-          echo "::error title=build::build failed; error lines:"
-          grep -nE 'error:|fatal error|undefined|No such file|not found|Error |FAILED' star/build.log 2>/dev/null | tail -30 | emit error || true
-          echo "::warning title=build::context around failed header:"
-          grep -nE -B8 -A4 '_symbol_aliasing|availability.pl|Unable to locate' star/build.log 2>/dev/null | tail -50 | emit warning || true
-          echo "::warning title=build::last 40 lines:"
-          tail -n 40 star/build.log 2>/dev/null | emit warning || true
+          for f in star/build.log star/build2.log star/exporthdrs.log build-support.log; do
+            [ -f "$f" ] || continue
+            echo "::error title=$f::error lines:"
+            grep -nE 'error:|fatal error|undefined|No such file|not found|Error |FAILED|clang: ' "$f" 2>/dev/null | tail -25 | emit error || true
+            echo "::warning title=$f::last 30 lines:"
+            tail -n 30 "$f" 2>/dev/null | emit warning || true
+          done
           ls -l star/BUILD/obj/RELEASE_ARM64_*/ 2>/dev/null | head -20 || true
 
       - name: Collect outputs
@@ -249,4 +251,5 @@ jobs:
             star/build.log
             star/build2.log
             star/exporthdrs.log
+            build-support.log
           if-no-files-found: warn

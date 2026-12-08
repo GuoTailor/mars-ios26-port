@@ -48,6 +48,22 @@
 
 验收：`bash scripts/check-prereqs.sh` 全部通过；在 WSL 内能跑通 star 仓库 `bash star-tools/ai-build.sh` 的前置检查。
 
+### M1b GitHub Actions 构建依赖（2026-12-08 实测定稿）
+
+`macos-15-intel` runner（本账号不支持 arm64 macOS runner）+ Xcode 26.3 / iPhoneOS 26.2 SDK 上，XNU 12377 编译需要补以下 Apple 不公开随附的内容：
+
+| 依赖 | 来源 | 放置位置 |
+|---|---|---|
+| `availability.pl` | `apple-oss-distributions/AvailabilityVersions` tag `AvailabilityVersions-157.2`，`make install` | `$SDK/usr/local/libexec/availability.pl` |
+| `CoreEntitlements/V2/{API,Kernel}.h` | HakiOS 兼容层（`third_party/apple-headers/`） | star 树 `EXTERNAL_HEADERS/CoreEntitlements/V2/` |
+| `TrustCache/*.h` | HakiOS（`third_party/apple-headers/`） | star 树 `EXTERNAL_HEADERS/TrustCache/` |
+| `os/firehose_buffer_private.h` | `libdispatch-1542.100.32` 的 `os/firehose_buffer_private.h` 经 `unifdef -DOS_FIREHOSE_SPI=1 -DKERNEL=1` | `$SDK/usr/local/include/kernel/os/` |
+| `firehose_types.defs` | 同上 `src/firehose/` | 同上 |
+| `libfirehose_kernel.a` | 编译 `libdispatch/src/firehose/firehose_buffer.c`（内核头由 `make exporthdrs` 导出） | `$SDK/usr/local/lib/kernel/` |
+| `libpthread_kext.a` | `libpthread` commit `c0e60fb5...` 的 `kern/{kern_init,kern_support,kern_synch}.c` | 同上 |
+
+流程：导出头 → 编两个静态库 → 全量编译 → stage-8 kalloc 回填 → 重编 → `--check` 闸门。workflow 见 `.github/workflows/build-xnu.yml`。
+
 ### M2 复现 star 构建并在 mars 上启动
 
 1. 在 star 仓库按 `AI_BUILD.md` 构建 `s222-boot.img`（建树 → 补丁 → 编译 → kalloc 闸门 → 打包）。

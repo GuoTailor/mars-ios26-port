@@ -1,0 +1,92 @@
+name: build-xnu
+
+# 在 macOS runner 上编译 star-ios26-port 的 XNU 12377 内核（ARM64 / BCM2837）。
+# 产物：mach.release.bcm2837（可再在本地打包成 fastboot boot 镜像）。
+# 公开仓库的 macOS runner 免费。
+
+on:
+  workflow_dispatch:
+    inputs:
+      star_ref:
+        description: "star-ios26-port 的 commit / tag / branch"
+        required: false
+        default: "00d0a22"
+      machine:
+        description: "XNU MACHINE_CONFIGS"
+        required: false
+        default: "BCM2837"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain info
+        run: |
+          set -x
+          if ls -d /Applications/Xcode_26*.app >/dev/null 2>&1; then
+            sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk iphoneos -find iig || true
+          xcrun --sdk iphoneos -find mig || true
+          command -v python3 flex bison
+
+      - name: Install newer flex/bison
+        run: brew install bison flex
+
+      - name: Get star tree
+        env:
+          STAR_REF: ${{ inputs.star_ref }}
+        run: |
+          set -euo pipefail
+          git clone https://github.com/g11930/star-ios26-port.git star
+          git -C star checkout --detach "$STAR_REF"
+          git -C star log --oneline -1
+
+      - name: Build kernel
+        working-directory: star
+        env:
+          MACHINE: ${{ inputs.machine }}
+        run: |
+          set -o pipefail
+          export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
+          make -j"$(sysctl -n hw.ncpu)" \
+            SDKROOT=iphoneos \
+            ARCH_CONFIGS=ARM64 \
+            MACHINE_CONFIGS="$MACHINE" \
+            KERNEL_CONFIGS=RELEASE \
+            ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG=arm64 \
+            BUILD_WERROR=0 BUILD_LTO=0 DO_CTFMERGE=0 \
+            MEMORY_SIZE=7516192768 \
+            SYSCTL_HW_PHYSICALCPU=8 SYSCTL_HW_LOGICALCPU=16 \
+            RC_DARWIN_KERNEL_VERSION=25.6.0 \
+            KEXT_CREATE_SYMBOL_SET=/usr/bin/true \
+            LOGCOLORS=n \
+            2>&1 | tee build.log
+
+      - name: Collect outputs
+        if: always()
+        run: |
+          find star/BUILD/obj -maxdepth 3 -type f \
+            \( -name 'mach.*' -o -name 'kernel.*' \) -print 2>/dev/null | head -50
+          ls -l star/BUILD/obj/RELEASE_ARM64_*/ 2>/dev/null | head -30
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xnu-${{ inputs.machine }}
+          path: |
+            star/BUILD/obj/RELEASE_ARM64_${{ inputs.machine }}/mach.release.*
+            star/build.log
+          if-no-files-found: warn

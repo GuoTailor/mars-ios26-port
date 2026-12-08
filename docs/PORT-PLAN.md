@@ -20,7 +20,8 @@
 |---|---|
 | 新仓库 | 已建立（本仓库） |
 | mars 实机启动 iOS 26 | 未开始 |
-| 构建环境 | 未就绪：本机 WSL 仅 Ubuntu 22.04，缺 star 流水线要求的工具链与基线部件 |
+| 构建环境 | 本机 WSL 无 star 的 Darwin 交叉工具链；改用 GitHub Actions `macos-15-intel`（本账号不支持 arm64 macOS runner） |
+| 内核构建 | CI 运行中：`.github/workflows/build-xnu.yml`，产物 `mach.release.bcm2837` |
 | 设备连接 | 已连接（2026-12-08，mars，Magisk su 可用） |
 | mars 设备数据 | 已采集设备树（30268 项）、cmdline、分区表；ADT / identity 未生成 |
 | star 基线 | 上游文档称 s217 可进桌面；s222（含 pager 修复）未真机验证 |

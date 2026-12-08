@@ -7,12 +7,17 @@ on:
   workflow_dispatch:
 
 jobs:
-  linux:
-    runs-on: ubuntu-latest
+  mac13:
+    runs-on: macos-13
     steps:
-      - run: echo "linux ok"; uname -a
+      - run: echo "mac13 ok"; uname -m; sw_vers; xcodebuild -version
 
-  mac:
+  mac15intel:
+    runs-on: macos-15-intel
+    steps:
+      - run: echo "mac15intel ok"; uname -m; sw_vers; xcodebuild -version
+
+  mac14:
     runs-on: macos-14
     steps:
-      - run: echo "mac ok"; sw_vers; xcodebuild -version; xcrun --sdk iphoneos --show-sdk-version
+      - run: echo "mac14 ok"; uname -m; sw_vers; xcodebuild -version

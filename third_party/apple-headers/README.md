@@ -6,6 +6,7 @@ xnu-12377.121.6 的公开源码引用了 `CoreEntitlements/V2/` 与 `TrustCache/
 
 - `CoreEntitlements/V2/API.h`、`Kernel.h`：HakiOS 为 Darwin 26 / xnu-12377 写的兼容转发头，引用公开的平铺布局，并补充 V2 名称。
 - `TrustCache/*.h`：libtrustcache 的接口头。
+- `CodeSignature/Entitlements.h`：HakiOS 的替代头，仅定义 `bsd/net/necp_client.c`、`bsd/kern/kern_exec.c` 引用的 4 个 `kCSWebBrowser*` entitlement 字符串（Apple 的 CodeSignature 框架为闭源）。
 
 用途：CI 构建时复制到 star 树的 `EXTERNAL_HEADERS/`，让 `libkern/amfi/amfi.h`、`bsd/kern/kern_trustcache.c`、`osfmk/vm/pmap_cs.h` 能通过编译。
 

@@ -57,6 +57,7 @@
 | `availability.pl` | `apple-oss-distributions/AvailabilityVersions` tag `AvailabilityVersions-157.2`，`make install` | `$SDK/usr/local/libexec/availability.pl` |
 | `CoreEntitlements/V2/{API,Kernel}.h` | HakiOS 兼容层（`third_party/apple-headers/`） | star 树 `EXTERNAL_HEADERS/CoreEntitlements/V2/` |
 | `TrustCache/*.h` | HakiOS（`third_party/apple-headers/`） | star 树 `EXTERNAL_HEADERS/TrustCache/` |
+| `CodeSignature/Entitlements.h` | HakiOS 替代头（`third_party/apple-headers/`） | star 树 `EXTERNAL_HEADERS/CodeSignature/` |
 | `os/firehose_buffer_private.h` | `libdispatch-1542.100.32` 的 `os/firehose_buffer_private.h` 经 `unifdef -DOS_FIREHOSE_SPI=1 -DKERNEL=1` | `$SDK/usr/local/include/kernel/os/` |
 | `firehose_types.defs` | 同上 `src/firehose/` | 同上 |
 | `libfirehose_kernel.a` | 编译 `libdispatch/src/firehose/firehose_buffer.c`（内核头由 `make exporthdrs` 导出） | `$SDK/usr/local/lib/kernel/` |

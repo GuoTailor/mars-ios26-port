@@ -85,7 +85,8 @@ jobs:
           cp third_party/apple-headers/CoreEntitlements/V2/*.h \
              star/EXTERNAL_HEADERS/CoreEntitlements/V2/
           cp -r third_party/apple-headers/TrustCache star/EXTERNAL_HEADERS/TrustCache
-          ls -l star/EXTERNAL_HEADERS/CoreEntitlements/V2 star/EXTERNAL_HEADERS/TrustCache
+          cp -r third_party/apple-headers/CodeSignature star/EXTERNAL_HEADERS/CodeSignature
+          ls -l star/EXTERNAL_HEADERS/CoreEntitlements/V2 star/EXTERNAL_HEADERS/TrustCache star/EXTERNAL_HEADERS/CodeSignature
 
       - name: Get kernel support sources
         run: |

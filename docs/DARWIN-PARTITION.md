@@ -102,3 +102,33 @@ STOPPED AT CHECKPOINT 112
 剩余工作量：把 iOS26 root 裁到 ≤6.9 GB（resident 上限 =
 `win_size - 0x08000000 - 0x30000000`）。OS 卷 System 目录 11.5 GB、
 SystemOS 的 dyld 共享缓存 6.27 GB，必须裁剪子缓存与资源。
+
+## 7. iOS26 真实用户态首次 exec（2026-12-10 08:00）
+
+4.72 GB 裁剪 root（mkapfs -z，11.7 万文件，11743 个 decmpfs 压缩文件）经
+loader USB 两段上传（3.75 GiB + 664 MiB，42 MB/s），18 个 256 MiB 块 CRC
+全部与主机一致。`oem run` 后内核日志：
+
+```
+resident ramdisk at pa fc000000 size 119858000
+BSD root: md0
+star: milestone root-mounted
+star: milestone launchd
+EXECDBG: loading /sbin/launchd cputype 100000c subtype 80000002 ...
+star_ex97: launchd[1] ip_cs_flags=0x22000001
+pac_emu: software PAuth active ...
+PANIC ... initproc failed to start -- ... failed to reserve stdin descriptor: /dev/null: 2
+```
+
+原因：裁剪时排除了根目录 `/dev`，devfs 无挂载点，`/dev/null` 不存在。
+已补空 `/dev`、`/tmp`、`/private/var/{tmp,run,log}` 并重建镜像（4,723,142,656 B）。
+
+远程迭代方式（无需按键/拍照）：
+- 内核 panic/返回后 loader 自动起 USB 服务（xnuloader），
+  `fastboot oem log` + `fastboot get_staged` 取日志；
+- 需要重来时 `fastboot reboot`（loader 的 PSCI 兜底）回 Android，
+  `adb reboot bootloader` 后重新 `fastboot boot out/mars-boot-v4m.img`。
+
+未来 UFS 持久化路线（文章记录，未实施）：UniXNU 的 XNU 原生 UFS
+（`CONFIG_XNU_NATIVE_UFS`、`native-ufs-root=1`、驱动自读 GPT 与 SMMU
+takeover），可作为绕开 U-Boot UFS 的正式方案。

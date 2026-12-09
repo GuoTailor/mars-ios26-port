@@ -74,3 +74,31 @@ sm8350 PHY 不匹配，或缺少 `GCC_UFS_1_CLKREF_EN` 门控/供电。
   需要新增设备包（最大工程，但长期最稳）。
 
 当前保持：`fastboot boot` 不变；darwin 分区可随时重写；Android 正常。
+
+## 6. 2026-12-10 突破：RAM 常驻 APFS root 挂载成功
+
+成功案例（hackios-mars 的 iOS16）在 mars 上并不依赖 UFS：系统镜像经 loader
+自己的 USB 通道上传到 resident 区，作为 RAM 根盘启动。本 loader 支持同一机制：
+
+- `fastboot oem ramdisk` + `fastboot stage <apfs.img>` 把镜像放进
+  `win_base + 0x08000000`（实测 64 MiB 上传 1.6 s，CRC 与主机一致）；
+- payload 带 `rdres=<size>`（hex），内核侧 resident 镜像成为 `/dev/md0`
+  （payload 自带 ramdisk 时为 md1）；
+- cmdline `rootdev=md0`（loader 会自动补 `rd=md0`）。
+
+实测（4 MiB 测试 APFS，mkapfs.py 生成）：
+
+```
+resident ramdisk at pa fc000000 size 400000
+BSD root: md0, major 1, minor 0
+star: milestone root-mounted
+STOPPED AT CHECKPOINT 112
+```
+
+即星内核的 APFS 驱动成功从 RAM 镜像挂载根卷。上传的镜像断电失效，
+每次冷启动需重传（主机脚本自动完成）；持久化仍以 darwin 分区为目标，
+需要先修好 U-Boot UFS。
+
+剩余工作量：把 iOS26 root 裁到 ≤6.9 GB（resident 上限 =
+`win_size - 0x08000000 - 0x30000000`）。OS 卷 System 目录 11.5 GB、
+SystemOS 的 dyld 共享缓存 6.27 GB，必须裁剪子缓存与资源。

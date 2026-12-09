@@ -1,0 +1,19 @@
+/dts-v1/;
+
+// SM8350 (Snapdragon 888) as the Xiaomi Mi 11 Pro wires it.
+/ {
+	name = "sm8350";
+	description = "Xiaomi Mi 11 Pro";
+
+	platform {
+		io-base = <0x00400000>;
+		io-size = <0x3FC00000>;
+		gic-dist = <0x17A00000>;
+		gic-redist = <0x17A60000>;
+		uart = <0>;
+		psci = "smc";
+		cores = <8>;
+		core-shift = <8>;
+		small-cores = <0x0f>;
+	};
+};

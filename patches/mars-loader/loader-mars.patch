@@ -1,0 +1,96 @@
+--- /tmp/hxu-orig/boot/src/exception.c	2026-12-08 20:50:47.384027900 +0800
++++ /root/star26/hxu/arch/arm64/boot/src/exception.c	2026-12-09 22:22:49.811904626 +0800
+@@ -12,8 +12,10 @@
+ 	print("loader image base %x (elr offset %x)\n", (uint64_t)(uintptr_t)&__ImageBase,
+ 	    ctx[EXC_CTX_ELR] - (uint64_t)(uintptr_t)&__ImageBase);
+ 	flush_log();
+-	ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
++	/* mars: stay on the fault screen instead of resetting (the phone must show it) */
+ 	for (;;) {
++		wdt_pet();
++		BS->stall(100000);
+ 	}
+ }
+ 
+--- /tmp/hxu-orig/boot/src/watchdog.c	2026-12-08 20:50:47.401607300 +0800
++++ /root/star26/hxu/arch/arm64/boot/src/watchdog.c	2026-12-09 22:22:49.811904626 +0800
+@@ -62,8 +62,8 @@
+ {
+ 	uint64_t ctl = 0, since = 0;
+ 
+-	if (PLAT == &platform_qemu_virt) {
+-		return; /* SMC is not routed anywhere useful on QEMU virt */
++	if (PLAT == &platform_qemu_virt || PLAT == &platform_mars) {
++		return; /* SMC is not routed anywhere useful on QEMU virt; mars keeps its screen */
+ 	}
+ 	uint64_t st = smc_call(VIRT_WDT_STATUS, 0, 0, &ctl, &since);
+ 	uint64_t r_time = smc_call(VIRT_WDT_SET_TIME, WDT_BITE_MS, WDT_BITE_MS, NULL, NULL);
+--- /tmp/hxu-orig/boot/src/window.c	2026-12-08 20:50:47.401607300 +0800
++++ /root/star26/hxu/arch/arm64/boot/src/window.c	2026-12-09 22:25:12.526949015 +0800
+@@ -127,7 +127,9 @@
+ 	 * it as boot-arg lowdma=<address> (LOW_DMA_SIZE bytes).
+ 	 */
+ 	if (low_dma == 0) {
+-		uint64_t at = 0xFFFFFFFFULL;
++		/* mars: stay in bank 0 (below 0xb7500000): the EFI allocator's highest
++		 * block (0xe2600000) is XPU-protected and faults on access */
++		uint64_t at = 0xB7000000ULL;
+ 		if (EFI_ERROR(BS->allocate_pages(AllocateMaxAddress, EfiLoaderData, LOW_DMA_SIZE >> 12, &at))) {
+ 			at = 0;
+ 		}
+--- /tmp/hxu-orig/boot/src/run.c	2026-12-08 20:50:47.399608400 +0800
++++ /root/star26/hxu/arch/arm64/boot/src/run.c	2026-12-09 22:35:48.533694838 +0800
+@@ -700,6 +700,8 @@
+ 	}
+ 	print("jumping to %x\n", entry_va + slide);
+ 	flush_log();
++	/* mars bring-up: hold the screen ten seconds so the boot can be photographed */
++	BS->stall(10000000);
+ 	/* From here on the kernel feeds the watchdog (boot-arg hv_wdt_pet, see loader_return.c in XNU). */
+ 	wdt_set_ms(60000);
+ 
+@@ -719,6 +721,10 @@
+ 				if (d->phys_start >= win_base && d->phys_start < win_base + win_size) {
+ 					continue;
+ 				}
++				/* mars: the low DMA block sits in RAM the XPU guards; cleaning it faults */
++				if (low_dma != 0 && d->phys_start >= low_dma && d->phys_start < low_dma + LOW_DMA_SIZE) {
++					continue;
++				}
+ 				if ((d->type >= 1 && d->type <= 6) || d->type == 9 || d->type == 10) {
+ 					clean_dcache(d->phys_start, d->phys_start + (d->pages << 12));
+ 				}
+--- /tmp/hxu-orig/boot/src/return.c	2026-12-08 20:50:47.399608400 +0800
++++ /root/star26/hxu/arch/arm64/boot/src/return.c	2026-12-09 22:50:19.558057914 +0800
+@@ -1,12 +1,16 @@
+ /* Part of the loader (included by loader.c, not compiled alone): the reset, the way back from the kernel, the jump into it. */
+ /* ------------------------------------------------------------------------ */
+ 
++static int64_t psci_call(uint64_t function, uint64_t a1, uint64_t a2, uint64_t a3);
++
+ static void
+ reboot(void)
+ {
+ 	hc_take_back("before the reset");
+ 	flush_log();
+ 	ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
++	/* U-Boot may answer without resetting: ask PSCI directly */
++	psci_call(0x84000009u /* PSCI_SYSTEM_RESET */, 0, 0, 0);
+ 	for (;;) {
+ 	}
+ }
+--- /tmp/hxu-orig/boot/loader.c	2026-12-08 20:50:47.384027900 +0800
++++ /root/star26/hxu/arch/arm64/boot/loader.c	2026-12-09 22:50:19.558057914 +0800
+@@ -127,6 +127,11 @@
+ 	if (have_payload) {
+ 		run_kernel(0, 0);
+ 	}
+-	reboot();
++	/* mars bring-up: show the log for a minute, then reset to Android */
++	print("\n== holding here 30 s, then reset ==\n");
++	for (int hold = 0; hold < 300; hold++) {
++		wdt_pet();
++		BS->stall(100000);
++	}
+ 	return 0;
+ }

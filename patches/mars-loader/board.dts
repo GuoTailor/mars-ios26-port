@@ -1,0 +1,15 @@
+/dts-v1/;
+
+// Xiaomi Mi 11 Pro (mars, SM8350): the board file the loader reads.
+/ {
+	name = "mars";
+	description = "Xiaomi Mi 11 Pro";
+	soc = "sm8350";
+	features = <>;
+
+	// The loader tells this board apart by the framebuffer the firmware reports.
+	loader {
+		fb_base = <0xEA600000>;
+		log_other_cpu;
+	};
+};

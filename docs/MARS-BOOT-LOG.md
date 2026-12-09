@@ -60,23 +60,57 @@
   loader 的 USB 不会枚举。loader-only 容器没有 payload，loader 找不到内核，
   随后设备不可达。
 
-## 6. 正在验证的方案：把 HKUB 追加进 boot.img 的 kernel 区
+## 6. 内嵌容器方案：放弃
 
-- v3 镜像的 kernel = `u-boot.bin` 原样 + 4 KiB 对齐 + `mars.hkub`。
-  ABL 会把整段加载进 RAM，HKUB 就位于 U-Boot 镜像之后。
-- `hakios load` 增加了 `scan_embedded`：用 `gd->relocaddr - gd->reloc_off`
-  算出 U-Boot 原始加载地址，在 64 MiB 窗口内按 4 KiB 步长找 `HKUB` 魔数，
-  找到后正常 `take_container`（CRC32 校验护航）。
-- 预期：在 bootcmd 阶段（`run fastboot` 之前）完成 load+boot，loader 走
-  “boot image 路径”，其 USB 应能枚举；即使 USB 不可用，loader 也会自动运行
-  payload（QEMU 日志行为）。
+- v3 镜像的 kernel = `u-boot.bin` + 4 KiB 对齐 + `mars.hkub` 的尝试没有成功：
+  ABL 不把 boot.img 的 ramdisk/尾部放进 `hakios` 能安全扫描的内存。
+- `scan_embedded` 读取保留区（bank1、carve-out）会触发 U-Boot 同步中止
+  （`esr 0x96000010`，XPU 保护），设备卡死。该扫描已禁用。
+- 结论：只走 **U-Boot fastboot 手动链**（第 5 节），bootcmd 直接
+  `run hakios_fastboot`，不再做任何 RAM 扫描。
 
-## 7. 镜像与产物（本机，不提交）
+## 7. 2026-12-09 夜：star 内核在 mars 上跑到用户态
 
-- `out/mars-boot-v3*.img`：v3 容器镜像系列，kernel=u-boot.bin，ramdisk=HKUB。
-- `out/mars-boot-v4a.img`：kernel=u-boot.bin+HKUB（本方案）。
-- `out/mars.hkub`：HKUB（payload=star 内核+hello，loader=loader.efi）。
-- `out/run-payload.bin`：XNUP payload（12,201,824 B，cmdline `cpus=1`）。
-- U-Boot 构建：`/root/star26/hackios-mars/u-boot/build-mars/`，改过的
-  `board/qualcomm/hakios-mars.env`（`preboot`、`hakios_fastboot` 自复位、
-  `fastboot -l` 相关）与 `cmd/hakios.c`（RAM 扫描/内嵌容器扫描）。
+关键进展与结论：
+
+1. **payload 里的内核确认是 star 的**（含 `StarDisk: published`、
+   `annibale_ufs` 等字符串），`kernel.ver=2.1.13-hakios-darwin22.5` 是
+   打包工具从本地 hackios 树读出的过期元数据，不代表内核版本。
+2. **loader 必须用 `hakios-xnu-kernel` 的 `prebuilt/loader.efi`**，
+   不能用 `hackios-mars/xnuloader/loader.efi`（后者是 iOS 16 的菜单/等主机
+   loader）。改动与构建见 `docs/MARS-LOADER-PATCHES.md`。
+3. **loader 需要 mars 板级**：`platform_mars`（fb `0xEA600000`、GIC
+   `0x17A00000`/`0x17A60000`、8 核、`core-shift=8`、PSCI=SMC）。
+   没有它，`PLAT` 落到 QEMU virt，boot args 与设备树参数错误。
+4. **low-DMA 必须避开 XPU 保护区**：EFI 分配器给的 `0xe2600000` 一访问就
+   外部中止；改到 bank0（`<=0xB7000000`），并在跳转前的全内存图
+   `clean_dcache` 中跳过该区间。
+5. **每次测试用全新 U-Boot 会话**：复用会话会让 EFI 内存图碎片化，
+   窗口可能被选到 `0xe0000000`（160 MB，含保护区 `0xe8000000`），
+   内核早期中止。冷启动 Android → bootloader → `fastboot boot` 最稳。
+6. **checkpoint 调试可用**：payload 带 `checkpoint=N` 时内核在指定点停住，
+   返回 loader 打印日志环。mars 上已通过 10、19、21、107、111、115。
+7. **完整启动结果**（无 checkpoint，`cpus=1`）：
+   - `genericARM: platform "V54AP"`、`genericARMCPU: cpu 0 registered`；
+   - `MiniIOMobileFramebuffer`：面板 1440×3200，显示 1125×2436；
+   - `IOAcceleratorES` 发布 `AnnibaleMetal`/`sgx`（GPU stub）；
+   - `MiniAppleARMBacklight` 亮度表注册；
+   - `BSD root: md0`；
+   - `StarDisk: published 'disk0' on star / SM8350`（2.5 TB UFS）；
+     `AppleAPFSContainer 'disk1'`；卷 `disk1s1`(System)、`disk1s2`(Data)、
+     `disk1s3`(Preboot)；
+   - `/sbin/launchd`（md0 里的 hello，cputype arm64）加载、进入用户态；
+   - launchd 退出触发 `GenericARMPE::haltRestart(7)`（`kPEPanicBegin`），
+     按设计返回 loader，完整内核日志得以打印。
+
+## 8. 镜像与产物（本机，不提交）
+
+- `out/mars-boot-v4i.img`：当前使用的 v3 启动镜像（kernel=u-boot.bin，
+  bootcmd 直接进 fastboot，ramdisk 4 KiB 零）。
+- `out/marsN.hkub(.gz)`：N=3..17，不同 loader/payload/checkpoint 组合；
+  当前有效组合是 `mars17`（无 checkpoint）与 `mars16`（checkpoint 115）。
+- U-Boot 构建：`/root/star26/hackios-mars/u-boot/build-mars/`，改动在
+  `board/qualcomm/hakios-mars.env`（`bootcmd=run hakios_fastboot`）与
+  `cmd/hakios.c`（`scan_embedded` 禁用）。
+- loader 构建树：`/root/star26/hxu`（`hakios-xnu-kernel` 的副本 + mars 板级
+  + `patches/mars-loader/`）。

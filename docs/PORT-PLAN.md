@@ -76,7 +76,17 @@ Xcode 26.3 的 clang 把隐式函数声明当错误（star 的 xnu26-clang 只�
 - hakios-uefi 的 U-Boot 可在 mars 上显示屏幕与菜单；fastboot gadget 可用但一个会话只能承受少量命令；串口 ACM 控制台在菜单状态下可用。
 - ABL 的 `/chosen` initrd 指向 stock vendor_ramdisk（`0xaf272000`），v3 下 boot.img 的 ramdisk 不进入可发现内存，`hakios load` 默认路径不可用。
 - 已验证：`fastboot stage gzip(HKUB)` → U-Boot `unzip` → `hakios load` → `hakios boot` 能启动 loader；loader-only 容器无 payload 时会卡住设备。
-- 当前方案：把 HKUB 追加进 v3 镜像的 kernel 区（`u-boot.bin` 之后），`hakios.c` 用 `gd->relocaddr - gd->reloc_off` 定位并扫描内嵌容器，在 bootcmd 阶段（fastboot 之前）完成 load+boot。
+- 内嵌容器扫描方案已放弃：读保留区触发 XPU 同步中止。只走 U-Boot fastboot 手动链。
+- **2026-12-09 夜：star 内核在 mars 上完整启动到用户态**（详见 `docs/MARS-BOOT-LOG.md` 第 7 节与 `docs/MARS-LOADER-PATCHES.md`）：
+  - loader 用 `hakios-xnu-kernel` 的 `loader.efi`，加 mars 板级（`platform_mars`）；
+  - low-DMA 移到 bank0 并在跳转前 cache flush 中跳过（XPU 保护区问题）；
+  - checkpoint 10/19/21/107/111/115 全部通过；
+  - 无 checkpoint 时：`BSD root: md0`、`StarDisk` 发布 UFS 2.5 TB 与 APFS 卷
+    `disk1s1`(System)/`disk1s2`(Data)/`disk1s3`(Preboot)、`/sbin/launchd`
+    加载并进入用户态，launchd 退出后 `kPEPanicBegin` 按设计返回 loader。
+- 结论：M2 的“内核不 panic、屏幕有输出、UFS/APFS 可用”判据在 mars 上成立。
+  下一步是用户态 root（star 的 `rdimage`/launchd 不可得，需走 M3 的 iOS 26
+  用户态镜像流程）与驱动（触摸、按键等）。
 
 
 1. 在 star 仓库按 `AI_BUILD.md` 构建 `s222-boot.img`（建树 → 补丁 → 编译 → kalloc 闸门 → 打包）。

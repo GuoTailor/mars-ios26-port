@@ -69,6 +69,16 @@ Xcode 26.3 的 clang 把隐式函数声明当错误（star 的 xnu26-clang 只�
 
 ### M2 复现 star 构建并在 mars 上启动
 
+2026-12-09 实机进展（细节见 `docs/MARS-BOOT-LOG.md`）：
+
+- star 内核已由 CI 构建通过（stage-8 闸门、符号闸门），产物已落地。
+- mars ABL 只执行 **boot image header v3**；v1 镜像不会跳转。
+- hakios-uefi 的 U-Boot 可在 mars 上显示屏幕与菜单；fastboot gadget 可用但一个会话只能承受少量命令；串口 ACM 控制台在菜单状态下可用。
+- ABL 的 `/chosen` initrd 指向 stock vendor_ramdisk（`0xaf272000`），v3 下 boot.img 的 ramdisk 不进入可发现内存，`hakios load` 默认路径不可用。
+- 已验证：`fastboot stage gzip(HKUB)` → U-Boot `unzip` → `hakios load` → `hakios boot` 能启动 loader；loader-only 容器无 payload 时会卡住设备。
+- 当前方案：把 HKUB 追加进 v3 镜像的 kernel 区（`u-boot.bin` 之后），`hakios.c` 用 `gd->relocaddr - gd->reloc_off` 定位并扫描内嵌容器，在 bootcmd 阶段（fastboot 之前）完成 load+boot。
+
+
 1. 在 star 仓库按 `AI_BUILD.md` 构建 `s222-boot.img`（建树 → 补丁 → 编译 → kalloc 闸门 → 打包）。
 2. 在 mars 上 `fastboot boot s222-boot.img`。
 

@@ -329,3 +329,46 @@ IOMobileFramebuffer（只有 thermalmonitord 打开），显示链路仍未打�
 - APFS 驱动在 `apfs_vfsops.c:1231` 固定 `vfs_setflags(MNT_RDONLY|MNT_LOCAL)`，
   所以 `/private/var` 永远只读（Data 卷挂载成功但 EROFS），CrashReporter/
   launchd.log/containers 写入都失败。
+
+## 15. SpringBoard 崩溃点定位：BSUIMappedImageCache（2026-12-10 12:40）
+
+run15 用 v5 插桩（打印 fp 处 qword 与 caller-4 指令字）破案。关键：
+设备代码与 dyld cache 文件字节一致（无 pac_patch，默认纯模拟），因此可用
+"文件里同样存在该指令字"唯一确定 slide：
+
+```
+pc 0x1a5e66654  lr 0x1a5e66654  fp 0x16fdb6e10
+q0 0x16fdb6e40  q1 0x1a5e66148  q2 0x16fdb7460  q3 0x1ee39e648
+ins 0x94006f9f (= q1-4 处的 BL；文件同字节)  x19 0x1f4c543f8  x20 0x1011041c0
+=> slide 0x1e14000（唯一）
+```
+
+在该 slide 下 pc 在 **BaseBoardUI+0xf654**（不是之前误判的
+FrontBoardServices；之前按 0x8f654 算 slide 落进了另一个 brk 站点）。
+
+调用链（run14 的合法帧在正确 slide 0x19fc8000 下）：
+
+- BaseBoardUI+0xf0dc 是 **BSUIMappedImageCache 的 -initWithUniqueIdentifier:**
+  （它经 objc_msgSend stub 被调用；该方法再经 braa stub 调到
+  BaseBoardUI+0xf59c 的 fatal logger：os_log"failure in %{public}@ of
+  <%{public}@:%p> (%{public}@:%i) : %{public}@"，然后 brk #0）；
+- 调用者：SpringBoardFoundation+0x6e28c，传 **uniqueIdentifier="Persistent"**
+  （run15 x19 指向共享缓存常量 CFString "Persistent"，其后紧邻 "Unlocked"）；
+- 更深帧：libdispatch（block/callback）。
+
+BaseBoardUI 该处的日志字符串群显示断言来自 **BSUIMappedImageCache.m**：
+
+```
+must have a registry : uniqueIdentifier='%@' cachesPath='%@' (provider=%@)
+invalid cachesPath for BSUIMappedImageCache %@
+BSUIMappedImageCache failed to get relative tmpDir from dirhelper for %@ :
+    falling back to NSTemporaryDirectory=%@
+```
+
+结合 `/private/var` 被 APFS 驱动强制只读（MNT_RDONLY），最可能的是
+cachesPath 无法创建/无效导致断言。下一步选项：
+A. 预建可能的 cachesPath 目录（便宜但路径未知）；
+B. 让 /private/var 可写（ramfs）：内核在 Data 挂载处替换为 ramfs，
+   或启动时内核侧挂 ramfs；ramfs 在 config/MASTER 已启用。
+C. 再插桩一版打印 fatal logger 的 varargs（sp+0x30 = fp-0x40），
+   抓断言里的路径/对象。

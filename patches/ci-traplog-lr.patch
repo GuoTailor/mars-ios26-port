@@ -1,0 +1,21 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index c2ef4d6..6cae1de 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -2132,11 +2132,14 @@ handle_user_breakpoint(arm_saved_state_t *state, uint64_t esr __unused)
+ 	}
+ 	if (star_traplog_enabled && star_traplog_brk_count < 500) {
+ 		star_traplog_brk_count++;
+-		char note[160];
++		char note[224];
+ 		snprintf(note, sizeof(note),
+-		    "\nStarTrapLog: brk tid %llu pc 0x%llx label 0x%x\n",
++		    "\nStarTrapLog: brk tid %llu pc 0x%llx lr 0x%llx x19 0x%llx x20 0x%llx label 0x%x\n",
+ 		    (unsigned long long)thread_tid(current_thread()),
+ 		    (unsigned long long)get_saved_state_pc(state),
++		    (unsigned long long)get_saved_state_lr(state),
++		    (unsigned long long)get_saved_state_reg(state, 19),
++		    (unsigned long long)get_saved_state_reg(state, 20),
+ 		    (uint32_t)ISS_BRK_COMMENT(esr));
+ 		loader_log_line(note);
+ 	}

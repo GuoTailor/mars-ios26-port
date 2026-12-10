@@ -97,6 +97,7 @@ jobs:
           set -euo pipefail
           cd star
           git apply -v "$GITHUB_WORKSPACE/patches/ci-xcode26-implicit-decls.patch"
+          git apply -v "$GITHUB_WORKSPACE/patches/ci-traplog-lr.patch"
 
       - name: Provide private headers
         run: |

@@ -256,3 +256,50 @@ ldid -Cadhoc -S -Icom.apple.tzinit /tmp/tzinit-df
 ```
 
 只有 flags 含 CS_ADHOC 才会被 MiniMAC 标为 CS_PLATFORM_BINARY。
+
+## 13. launchd_cache_loader 与 SpringBoard 首跑（2026-12-10 09:15）
+
+tzinit 换成 `ldid -Cadhoc -S -Icom.apple.tzinit` 签过的 `/bin/df` 后（root8），
+该 boot task 通过，launchd 的 boot tasks 一路执行到：
+
+```
+com.apple.xpc.launchd ... (launchd_cache_loader) <Notice>: Doing boot task
+IOSvcDict: match IOProviderClass=AppleMobileFileIntegrity
+PANIC caller ...: launchd_cache_loader[23] exited -- exit reason namespace 7 subcode 0x1 description: Unable to find AMFI
+```
+
+launchd_cache_loader 先校验 `/System/Library/xpc/launchd.plist`（.sig），再查
+AMFI 的 IOKit 服务（IOServiceOpen type 0 / method 6 trust cdhash）。本内核只有
+MiniMAC 的 MAC policy，没有 AppleMobileFileIntegrity IOKit 服务。
+
+对策（LISA/Sweet 已验证）：boot-arg `launchd_unsecure_cache=1`（**数字**，
+loader 用 strtoul 解析；写路径等于 0，无效）。payload-ios26f：
+
+```
+python3 hxu/arch/arm64/boot/mkpayload.py -o payload-ios26f.bin \
+  kernel=/root/star26/mars-kernel/mach.release.bcm2837 --usb --rdres 0x11984f000 \
+  --cmdline "rootdev=md0 launchd_unsecure_cache=1 cpus=1 fb_dcs=0 fb_dim=0 fb_flip=0 -v"
+```
+
+结果：boot tasks 全部通过，进入用户会话（user/501）：
+
+- backboardd 启动（pid 61，存活到 logout）；
+- SpringBoard exec（pid 27/104/105/107），每次 SIGTRAP：
+  `StarTrapLog: brk tid 217 pc 0x1bb32a654 label 0x0`（同一 pc）；
+- 第 5 次崩溃后 launchd `logout`，SIGTERM 会话内进程，
+  `GenericARMPE::haltRestart(1)` 重启。
+
+pc 分析：dyld shared cache 已滑移。用镜像表反查，`0x1bb32a654` 在
+slide=0x171d0000 时落在 FrontBoardServices `__TEXT+0x8f654`；该处是一个
+通用 assert 出口（`brk #0; brk #1`，函数尾），不是断言调用点本身：
+
+```
+848: pacibsp; sub sp,sp,#0x80; ...  (x19/x20 来自调用者)
+8dc: adrp x3, "failure in %{public}@ of <%{public}@:%p> ..."
+8f8: bl ...; 900: brk #0; 904: brk #1
+```
+
+需要调用者 LR 才能定位真实断言。为此给 CI 加诊断补丁
+`patches/ci-traplog-lr.patch`：`StarTrapLog` 增加 `lr`、`x19`、`x20`。
+重建内核后用 LR 在 dyld cache 里符号化。注意 backboardd 没有打开
+IOMobileFramebuffer（只有 thermalmonitord 打开），显示链路仍未打通。

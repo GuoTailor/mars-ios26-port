@@ -246,3 +246,13 @@ ldid -S -Icom.apple.tzinit /tmp/tzinit-df
 
 （早先对 hello 直接 `ldid -S` 仍被判非平台二进制：hello 是 arm64、
 非 PIE（flags 1），未进入平台路径；stub 应选 arm64e 系统二进制。）
+
+补充：ldid 2.1.5-procursus7 默认**不设 CS_ADHOC**（CodeDirectory flags=0），
+必须显式 `-Cadhoc`：
+
+```sh
+ldid -Cadhoc -S -Icom.apple.tzinit /tmp/tzinit-df
+# flags=0x2 (CS_ADHOC), identifier=com.apple.tzinit
+```
+
+只有 flags 含 CS_ADHOC 才会被 MiniMAC 标为 CS_PLATFORM_BINARY。

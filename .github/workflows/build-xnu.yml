@@ -267,6 +267,61 @@ jobs:
           done
           ls -l star/BUILD/obj/RELEASE_ARM64_*/ 2>/dev/null | head -20 || true
 
+      - name: Build ramfs /private/var stub
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/ramfs_var_stub.c" <<'EOF'
+          #include <sys/stat.h>
+          #include <errno.h>
+          #include <unistd.h>
+
+          extern int mount(const char *type, const char *dir, int flags, void *data);
+          extern int mkdir(const char *path, mode_t mode);
+          extern int chmod(const char *path, mode_t mode);
+          extern int chown(const char *path, uid_t owner, gid_t group);
+
+          int main(int argc, char **argv) {
+              int r = mount("ramfs", "/private/var", 0, 0);
+              (void)r;
+              mkdir("/private/var/tmp", 01777);
+              chmod("/private/var/tmp", 01777);
+              mkdir("/private/var/run", 0755);
+              mkdir("/private/var/log", 0755);
+              mkdir("/private/var/db", 0755);
+              mkdir("/private/var/preferences", 0755);
+              mkdir("/private/var/keybags", 0700);
+              chmod("/private/var/keybags", 0700);
+              mkdir("/private/var/mobile", 0755);
+              mkdir("/private/var/mobile/Library", 0755);
+              mkdir("/private/var/mobile/Library/Caches", 0755);
+              mkdir("/private/var/mobile/Library/Preferences", 0755);
+              mkdir("/private/var/mobile/tmp", 0700);
+              mkdir("/private/var/root", 0755);
+              mkdir("/private/var/root/Library", 0755);
+              mkdir("/private/var/root/Library/Caches", 0755);
+              mkdir("/private/var/containers", 0755);
+              mkdir("/private/var/containers/Bundle", 0755);
+              mkdir("/private/var/containers/Data", 0755);
+              mkdir("/private/var/containers/Data/System", 0755);
+              mkdir("/private/var/containers/Shared", 0755);
+              mkdir("/private/var/containers/Shared/SystemGroup", 0755);
+              mkdir("/private/var/containers/Temp", 0755);
+              mkdir("/private/var/MobileAsset", 0755);
+              mkdir("/private/var/MobileSoftwareUpdate", 0755);
+              mkdir("/private/var/internal", 0755);
+              chown("/private/var/mobile", 501, 501);
+              chown("/private/var/mobile/Library", 501, 501);
+              chown("/private/var/mobile/Library/Caches", 501, 501);
+              chown("/private/var/mobile/Library/Preferences", 501, 501);
+              chown("/private/var/mobile/tmp", 501, 501);
+              return 0;
+          }
+          EOF
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 \
+            -isysroot "$SDK" -fPIE -pie -O2 -Wall -o ramfs_var_stub "$RUNNER_TEMP/ramfs_var_stub.c"
+          ls -l ramfs_var_stub
+
       - name: Collect outputs
         if: always()
         run: |
@@ -285,4 +340,5 @@ jobs:
             star/build2.log
             star/exporthdrs.log
             build-support.log
+            ramfs_var_stub
           if-no-files-found: warn

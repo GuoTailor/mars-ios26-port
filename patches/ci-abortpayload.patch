@@ -1,0 +1,34 @@
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 6e24cb2..6559fe6 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1561,6 +1561,29 @@ abort_with_payload_internal(proc_t p,
+ 		 * We use SIGABRT (rather than calling exit directly from here) so that
+ 		 * the debugger can catch abort_with_{reason,payload} calls.
+ 		 */
++#if defined(__arm64__)
++		{
++			extern void user_abort_trace(void);
++			extern void loader_log_line(const char *line);
++			extern int snprintf(char *, size_t, const char *, ...);
++			static unsigned reported;
++			char reason[256], line[400];
++			size_t len = 0;
++
++			reason[0] = 0;
++			if (reason_string != 0) {
++				(void)copyinstr(reason_string, reason, sizeof(reason), &len);
++			}
++			if (reported < 128) {
++				reported++;
++				snprintf(line, sizeof(line), "abort_with_payload: %s[%d] ns=%u code=%llu reason='%s'",
++				    p->p_comm, p->p_pid, reason_namespace,
++				    (unsigned long long)reason_code, reason);
++				loader_log_line(line);
++				user_abort_trace();
++			}
++		}
++#endif
+ 		psignal_try_thread_with_reason(p, current_thread(), SIGABRT, exit_reason);
+ 	}
+ 

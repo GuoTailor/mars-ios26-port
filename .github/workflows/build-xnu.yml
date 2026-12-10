@@ -335,6 +335,18 @@ jobs:
             -isysroot "$SDK" -fPIE -pie -O2 -Wall -o ramfs_var_stub "$RUNNER_TEMP/ramfs_var_stub.c"
           ls -l ramfs_var_stub
 
+      - name: Build SpringBoard shim
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos clang -target arm64e-apple-ios16.0 -isysroot "$SDK" \
+            -O2 -fPIC -dynamiclib -Wl,-undefined,dynamic_lookup \
+            -install_name /usr/lib/libhakmars-sb.dylib \
+            -o libhakmars-sb.dylib "$GITHUB_WORKSPACE/userland/libhakmars-sb.c"
+          codesign -f -s - libhakmars-sb.dylib
+          otool -h libhakmars-sb.dylib | head -3
+          ls -l libhakmars-sb.dylib
+
       - name: Collect outputs
         if: always()
         run: |
@@ -354,4 +366,5 @@ jobs:
             star/exporthdrs.log
             build-support.log
             ramfs_var_stub
+            libhakmars-sb.dylib
           if-no-files-found: warn

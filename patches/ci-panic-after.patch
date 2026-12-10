@@ -1,0 +1,41 @@
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 6e24cb2..9c4caf9 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1638,6 +1638,15 @@ exit1_internal(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, bo
+ /*
+  * NOTE: exit_with_reason drops a reference on the passed exit_reason
+  */
++/* Bring-up: boot-arg panic_after=SECONDS panics once, that long after the first process exit.
++ * The loader can only hand over the kernel log after the kernel comes back, so a run that stays
++ * up needs a deadline of its own to be observable. */
++static void
++panic_after_timeout(void *arg)
++{
++	panic("panic_after: %u seconds elapsed", (unsigned)(uintptr_t)arg);
++}
++
+ int
+ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, boolean_t perf_notify,
+     int jetsam_flags, struct os_reason *exit_reason)
+@@ -1648,6 +1657,20 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 	int error = 0;
+ 	bool proc_exiting = false;
+ 
++	{
++		static boolean_t panic_after_set;
++		uint32_t seconds = 0;
++		extern void timeout(void (*)(void *), void *, int);
++		extern int hz;
++
++		if (!panic_after_set &&
++		    PE_parse_boot_argn("panic_after", &seconds, sizeof(seconds)) && seconds != 0) {
++			panic_after_set = TRUE;
++			timeout(panic_after_timeout, (void *)(uintptr_t)seconds,
++			    (int)(seconds * (uint32_t)hz));
++		}
++	}
++
+ #if DEVELOPMENT || DEBUG
+ 	/*
+ 	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.

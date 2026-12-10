@@ -1,0 +1,24 @@
+diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
+index 5a6c370..210a89e 100644
+--- a/bsd/kern/kern_sig.c
++++ b/bsd/kern/kern_sig.c
+@@ -1416,6 +1416,19 @@ kill(proc_t cp, struct kill_args *uap, __unused int32_t *retval)
+ 			return EPERM;
+ 		}
+ 		if (uap->signum) {
++#if defined(__arm64__)
++			if (uap->signum == SIGABRT) {
++				extern void user_abort_trace(void);
++				extern void loader_log_line(const char *line);
++				extern int snprintf(char *, size_t, const char *, ...);
++				char line[256];
++
++				snprintf(line, sizeof(line), "kill SIGABRT: %s[%d] -> %s[%d]\n",
++				    cp->p_comm, cp->p_pid, p->p_comm, p->p_pid);
++				loader_log_line(line);
++				user_abort_trace();
++			}
++#endif
+ 			psignal(p, uap->signum);
+ 		}
+ 		proc_rele(p);

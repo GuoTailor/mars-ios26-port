@@ -100,6 +100,7 @@ jobs:
           git apply -v "$GITHUB_WORKSPACE/patches/ci-traplog-lr.patch"
           git apply -v "$GITHUB_WORKSPACE/patches/ci-abortlog.patch"
           git apply -v "$GITHUB_WORKSPACE/patches/ci-abortpayload.patch"
+          git apply -v "$GITHUB_WORKSPACE/patches/ci-killabrt.patch"
 
       - name: Provide private headers
         run: |

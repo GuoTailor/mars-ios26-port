@@ -1,0 +1,47 @@
+diff --git a/osfmk/arm64/user_exception_trace.c b/osfmk/arm64/user_exception_trace.c
+index 5e16b54..517c26d 100644
+--- a/osfmk/arm64/user_exception_trace.c
++++ b/osfmk/arm64/user_exception_trace.c
+@@ -57,6 +57,7 @@ user_exception_trace(exception_type_t exception, mach_exception_data_t code, mac
+ 	uint32_t slide = 0;
+ 	task_t task;
+ 	struct proc *proc;
++	char line[256];
+ 
+ 	if ((!user_exception_trace_enabled && !user_exception_trace_only) || thread != current_thread()) {
+ 		return;
+@@ -77,11 +78,13 @@ user_exception_trace(exception_type_t exception, mach_exception_data_t code, mac
+ 	}
+ 	proc = get_bsdtask_info(task);
+ 
+-	printf("usertrap: %s[%d] exception %d code 0x%llx 0x%llx: pc 0x%llx lr 0x%llx sp 0x%llx, shared cache slide 0x%x\n",
++	/* printf() is compiled out in this build; the loader log is where it shows. */
++	snprintf(line, sizeof(line), "usertrap: %s[%d] exc %d code 0x%llx 0x%llx pc 0x%llx lr 0x%llx sp 0x%llx slide 0x%x\n",
+ 	    proc ? proc_name_address(proc) : "?", proc ? proc_pid(proc) : -1, exception,
+ 	    count > 0 ? (unsigned long long)code[0] : 0, count > 1 ? (unsigned long long)code[1] : 0,
+ 	    (unsigned long long)get_saved_state_pc(state), (unsigned long long)get_saved_state_lr(state),
+ 	    (unsigned long long)get_saved_state_sp(state), slide);
++	loader_log_line(line);
+ 
+ 	for (unsigned i = 0; i < sizeof(message_registers) / sizeof(message_registers[0]); i++) {
+ 		uint64_t value = (uint64_t)get_saved_state_reg(state, message_registers[i]);
+@@ -98,7 +101,8 @@ user_exception_trace(exception_type_t exception, mach_exception_data_t code, mac
+ 			printable = printable && text[c] >= 0x20 && text[c] < 0x7f;
+ 		}
+ 		if (printable) {
+-			printf("usertrap:   x%u -> \"%s\"\n", message_registers[i], text);
++			snprintf(line, sizeof(line), "usertrap:   x%u -> \"%s\"\n", message_registers[i], text);
++			loader_log_line(line);
+ 		}
+ 	}
+ 
+@@ -107,7 +111,8 @@ user_exception_trace(exception_type_t exception, mach_exception_data_t code, mac
+ 		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
+ 			break;
+ 		}
+-		printf("usertrap:   called from 0x%llx\n", (unsigned long long)frame[1]);
++		snprintf(line, sizeof(line), "usertrap:   called from 0x%llx\n", (unsigned long long)frame[1]);
++		loader_log_line(line);
+ 		if (frame[0] <= fp) {
+ 			break;
+ 		}

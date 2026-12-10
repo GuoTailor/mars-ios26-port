@@ -372,3 +372,289 @@ B. 让 /private/var 可写（ramfs）：内核在 Data 挂载处替换为 ramfs�
    或启动时内核侧挂 ramfs；ramfs 在 config/MASTER 已启用。
 C. 再插桩一版打印 fatal logger 的 varargs（sp+0x30 = fp-0x40），
    抓断言里的路径/对象。
+
+## 16. /private/var 可写里程碑：ramfs 替换 Data 卷（2026-12-10 13:00）
+
+选 B：让 `/private/var` 变成可写 ramfs，绕开 APFS 驱动强制 MNT_RDONLY。
+
+- ramfs 驱动本已在树里（`bsd/miscfs/ramfs`），`ramfs_mount` 特判
+  `f_mntonname == "/private/var"`：若 root_apfs 不是 ufs_darwin，允许
+  ANNFS 加载失败（ENXIO），然后把 fstypename 伪装成 "apfs"。
+- 做法：把 `/System/Library/Filesystems/apfs.fs/apfs_boot_util` 换成
+  签过名的 stub（ldid `-Cadhoc -S -Icom.apple.apfs_boot_util`，ident/flags
+  0x2 已用 ldid -d 核对），stub 执行
+  `mount("ramfs","/private/var",0,0)` 并 mkdir/chmod/chown
+  tmp(1777)、run、log、db、preferences、keybags(0700)、mobile(501)、
+  containers/{Bundle,Data/System,Shared/SystemGroup,Temp} 等骨架。
+- root10 重打包后 run16/17 结果：
+  - MKB_INIT 的 CPROTECT flag 从 0x4005001 变 0x4001008，`/private/var`
+    可写；EROFS/CPROTECT 报错全部消失，fixup-mobile-tmp 成功。
+  - **BSUIMappedImageCache 的 SIGTRAP 消失** —— 之前 §15 的断言确实是
+    cachesPath 不可写。
+  - runningboardd 不再卡在 xpcproxy 的 SOURCE_ATTACH，能 EXECDBG 并 exec。
+  - 新故障：SpringBoard 与 runningboardd 在启动后数秒 SIGABRT
+    （`P28EXIT: xstat 6`），launchd 报 "rebooting due to critical process
+    crashes: SpringBoard"/"runningboardd"，随后 haltRestart(1)。
+- 抓不到 abort 原因：applog=1（run17）没有异常文本。原因是 launchd 只在
+  job 设了 StandardOutPath/StandardErrorPath=/dev/null 时才打开 /dev/null；
+  这两个 job 没设，内核的 `/dev/null -> /dev/console` 重写没有触发。
+  内核侧 `user_abort_trace()` 只调 printf，而本内核把 printf 编空。
+- 下一轮两路取证（2026-12-10 13:0x）：
+  1. 内核 v7（commit 712f5ce，`patches/ci-abortlog.patch`）：
+     user_abort_trace 改发一条 loader_log_line，含进程、共享缓存 slide、
+     fp 链返回地址，上限 64 次。
+  2. root11：在 launchd.plist 缓存里给
+     com.apple.SpringBoard（UserName mobile）和 com.apple.runningboardd
+     加 StandardOutPath/StandardErrorPath=/dev/null；cmdline 用
+     applog=2，内核把这两次 /dev/null open 重写成 /dev/console，并给
+     子进程注入 OS_ACTIVITY_DT_MODE / ACTIVITY_LOG_STDERR /
+     CFLOG_FORCE_STDERR，uncaught NSException 的原因应直接上控制台。
+- 注意：root11 的 launchd.plist 是二进制 plist 重新 plistlib.dump，
+  原文件备份为 launchd.plist.orig-root10；launchd_unsecure_cache=1
+  已跳过缓存校验。
+
+## 17. SIGABRT 破案：libobjc-trampolines.dylib 缺失（2026-12-10 15:10）
+
+run19（内核 v8 的 abort_with_payload 打点）拿到第一条真实原因：
+
+```
+abort_with_payload: runningboardd[107] ns=8 code=1 reason='couldn't dlopen
+libobjc-trampolines.dylib: dlopen(/usr/lib/libobjc-trampolines.dylib, 0x0106):
+tried: '/usr/lib/libobjc-trampolines.dylib' (no such file, not in dyld cache)'
+```
+
+ns=8 是 OS_REASON_OBJC，code=1。随后 `userabort:` 打出了 fp 链
+（slide 0x1a8f0000）。SpringBoard 仍是 xstat 6 且没有
+abort_with_payload 记录，怀疑另有 kill(pid, SIGABRT) 路径。
+
+根因确认（objc4 源码 runtime/objc-block-trampolines.mm）：
+
+- `imp_implementationWithBlock()` 第一次调用时 `Trampolines.Initialize()`
+  会 `dlopen("/usr/lib/libobjc-trampolines.dylib", RTLD_NOW|RTLD_LOCAL|RTLD_FIRST)`；
+  失败即 `_objc_fatal`。源码注释明说这个 dylib
+  "for security reasons isn't in the dyld shared cache" —— 它是
+  /usr/lib 下的独立文件，不是 cache 镜像。
+- 我们裁剪的 iOS 26 root（来自 OS 卷 094-54256-108.dmg 的
+  LuckF23F84.V54OS）的 /usr/lib 里没有它；SystemCryptex 卷
+  094-54345-109.dmg 的 APFS 读取在 block 61559 遇全零块
+  （sealed/snapshot 不一致，apfs.py 读不了），所以没从镜像里抠出来。
+- 解决：用 objc4 公开源码本地编译同 ABI 的 dylib：
+  - 源码：runtime/objc-blocktramps-arm64.s + objc-vm.h + arm64-asm.h
+    + objc-config.h（Apple APSL；只在本地构建，不进仓库）。
+  - 命令（WSL clang 14 + ld64.lld，无 SDK，靠 objc-vm.h 的
+    fallback PAGE_MAX_SIZE=16384）：
+    `clang -target arm64e-apple-ios15.0 -c -I include objc-blocktramps-arm64.s`
+    `ld64.lld -arch arm64e -dylib -platform_version ios 16.0 16.0
+     -install_name /usr/lib/libobjc-trampolines.dylib -o libobjc-trampolines.dylib tramps.o`
+  - 布局校验：__TEXT vmsize 0x8000，__text addr 0x4000（Impl），
+    导出 __objc_blockTrampolineImpl=0x4000、Start=0x4020、Last=0x7ff8，
+    与 objc4 的 headerSize/slotSize 计算一致。
+  - `ldid -Cadhoc -S -Icom.apple.objc-trampolines` 签名（ldid 是
+    Linux ELF，必须放进 WSL 跑；Git Bash 直接执行报 Exec format error）。
+- root12 = root11 + /usr/lib/libobjc-trampolines.dylib；
+- 另加内核 v9（CI 24b938b，patches/ci-killabrt.patch）：kill(2) 带
+  SIGABRT 时打印 sender/target 并调用 user_abort_trace，抓
+  SpringBoard 的 xstat 6 来源。
+- 网络注意：WSL 到 Windows 代理 127.0.0.1:7897 不通，从 GitHub 取文件
+  要在 Windows 侧用 `curl -x http://127.0.0.1:7897`（proxy 间歇性
+  SSL_ERROR_SYSCALL，多试几次）；git push 同样走该代理。
+
+## 18. trampolines 修复生效：runningboardd/SpringBoard 存活，watchdogd 接管崩溃（2026-12-10 15:35）
+
+run20 = payload o（v8 内核）+ root12（含自建 libobjc-trampolines.dylib）
++ `applog=2` 冷启动 4.7 GB root。结果：
+
+- **runningboardd 不再 abort**：它持续跑了几分钟，正常管理 chronod 等
+  job；`abort_with_payload ... couldn't dlopen libobjc-trampolines.dylib`
+  不再出现。objc4 汇编按预期工作。
+- **SpringBoard 不再崩**：没有 SpringBoard 的 P28EXIT/critical 记录。
+  SpringBoard[27] 一路到 `FBSystemShell activate`、拿
+  FBSystemShell/PreventIdleSleep 断言、连 backboardd/system-app-server。
+- backboardd[62] 启动并初始化 CoreAccessories/HID 服务；
+  ReportCrash 也能生成部分事件。
+- 显示：`IOMFB_FDR_Loader` 枚举到 1 个 display，`IOMobileFramebufferOpen:
+  success`（打开 disp0/AppleM2CLCD），随后报
+  `can't read property 'NormalModeEnable'` 并 exit(1)。backboardd 尚未
+  打开 IOMFB。
+- 新阻塞：约 3.5 分钟后 **watchdogd SIGTRAP**，内核因该 job 的
+  PanicOnCrash 直接 panic（`watchdogd[150] exited -- exit reason
+  namespace 2 subcode 0x5`），haltRestart(7)。
+  - StarTrapLog: `pc 0x100492fc0 lr 0x100492fc0 label 0x1`（brk #1）。
+  - 定位：watchdogd 是 PIE + slide；用 brk #1 字 (0xd4200020) 在文件里
+    枚举偏移，再用 q1/c2 处必须是 BL 返回地址做约束，唯一得到
+    slide 0x484000：pc = watchdogd+0xefc0，q1=+0x5b98，c2=+0xa8fc。
+    崩溃点在 `connect_to_kext()` 的 fatal 路径，串为
+    "connect_to_kext() unexpectedly failed - unable to lookup watchdog
+    KEXT service"；watchdogd 找 IOService "IOWatchdog"，MiniIOKit 没有。
+  - hackios-mars 的 mkjobs.py 直接 DENY 'watchdog'，即已知做法是不跑
+    watchdogd。
+- 对策（不需 IOWatchdog 实现）：
+  - boot-arg `panic_on_crash_disabled=1`（kern_exit.c 的 TUNABLE）让
+    watchdogd 崩溃不再 panic，launchd 会节流重启；
+  - 但内核活着时 loader USB 不工作，取不到日志。新增内核 v10
+    （CI 17f07ab，patches/ci-panic-after.patch）：boot-arg
+    `panic_after=SECONDS`，第一个进程退出时挂一个一次性 timeout，
+    到点 panic；0 默认关闭。这样可让系统跑固定时长后自动回 loader
+    交日志。
+- run21 计划 cmdline：
+  `rootdev=md0 launchd_unsecure_cache=1 applog=2 cpus=1 fb_dcs=0
+  fb_dim=0 fb_flip=0 panic_on_crash_disabled=1 panic_after=600 -v`，
+  payload = v10 内核 + root12（rdres 0x1198AF000）。
+
+## 19. 十分钟存活 + CoreFoundation 空指针（2026-12-10 17:20）
+
+run21（v10 + root13，去掉 launchd 的 watchdogd job，
+`panic_on_crash_disabled=1 panic_after=600`）：
+
+- `panic_after` 生效（"panic_after: 600 seconds elapsed
+  @kern_exit.c:1670"），系统完整活了 10 分钟才回 loader；无 launchd
+  critical reboot，SpringBoard 全程未崩，backboardd/ReportCrash 在跑。
+- launchd 不启动 watchdogd 后不再 panic（hackios-mkjobs 的 DENY
+  做法有效）。
+- backboardd 的 window server 卡在 containermanagerd 的 container
+  lookup（"XPC connection to containermanagerd interrupted. Retry
+  attempt N of 6"），所以一直没打开 IOMobileFramebuffer。
+- containermanagerd / containermanagerd_system 反复 SIGSEGV（xstat 11），
+  内核 `P28FAULT: addr 8 pc ... esr 92000005`；lockdownd 另因
+  `/usr/lib/libramrod.dylib` 缺失（cryptex 文件，dyld cache 里没有）
+  以 ns=6 abort。
+- run22（v11 内核 + `usertrap=1`）拿到完整 CF 调用链：
+  - 崩溃指令 CF+0xF8CC `ldar x9,[x0+8]`，x0=NULL；
+  - 帧：CF+0xF8CC ← CF+0x60F74 ← CF+0xEB940 ← Foundation+0x163080;
+  - 用自写的 dyld cache 导出表 + LC_FUNCTION_STARTS 解析（ipsw 需要
+    我们裁掉的 .symbols）符号化：CF+0xEB940 在
+    _CFDateFormatterCreateISO8601Formatter，CF+0x60F74 在
+    _CFDateFormatterSetFormat（CF+0x60F3C 起）；反汇编验证
+    0xEB93C `bl 0x60F3C`，0x60F70 `bl 0xF8C8`（CFGetTypeID/
+    __CFGenericValidateType 路径）。
+  - 即 CFDateFormatterCreate 返回了 NULL，随后 SetFormat(NULL, ...)
+    里校验类型时空指针崩溃。chronod、biomed、CloudKeychainProxy、
+    nsurlsessiond 等都在同一路径崩溃（第一次 CFLog 时间戳格式化）。
+  - 疑因系统时区/zoneinfo 缺失：root 镜像里 /usr/share/zoneinfo 是
+    指向 /var/db/timezone/zoneinfo 的符号链接，而 data 侧数据库本来
+    应在 Data 卷；我们的 ramfs `/private/var` 完全为空。OS 卷
+    /usr/share/zoneinfo.default 有完整库（624 项，844 KB），原裁剪
+    时被 /usr/share/ 规则跳过。
+- 已做（等待验证）：把 zoneinfo.default 从 108 卷抽进
+  tree-build/usr/share/; CI（355d719）把 ramfs 桩改成
+  mkdir /private/var/db/timezone + symlink
+  zoneinfo→/usr/share/zoneinfo.default、localtime→.../US/Pacific。
+  新 ramfs_var_stub 签名后重建 root14 验证 CFDateFormatter 是否恢复。
+
+## 20. ICU 数据修复：containermanagerd 复活、backboardd 开始合成（2026-12-10 18:10）
+
+run23（root14，zoneinfo 生效）仍崩同一 CF 点，说明不是时区。日志时间戳
+变成 -0800（zoneinfo 解析正常），排除时区后继续查
+_CFDateFormatterCreateISO8601Formatter：它在 CFDateFormatterCreate
+返回 NULL 后调用 SetFormat(NULL,...)，而 CF 的
+__ResetUDateFormat 只在 __cficu_udat_open 失败时返回 NULL。
+
+根因：libicucore.A.dylib 在 cache 里只有 ~3 MB，iOS 的 ICU 数据是
+**独立文件 `/usr/share/icu/icudt78l.dat`（35 MB）**（cache 字符串里有
+/usr/share/icu 和 icudt78l）。root 裁剪时按 `/usr/share/` 整目录跳过，
+导致 udat_open 拿不到 locale/tz 数据而失败，所有第一次走
+CFLog/NSDateFormatter 格式化的进程都在这里 SIGSEGV。
+从 108 卷抽出 `/usr/share/icu/` 进 tree-build，重建 root15。
+
+run24（v11 + root15）：
+
+- **containermanagerd/chronod 不再崩**，container lookup 恢复。
+- **backboardd 打开 IOMobileFramebuffer**：
+  ```
+  MiniIOSurface: backboardd[61] created surface 3: 1125x2436 'BGRA', 4608 bytes per row
+  MiniIOMobileFramebuffer: swap 2 layer 0: surface 3 ... 1125x2436 -> 1125x2436
+  MiniIOMobileFramebuffer: 3 frames in 10110 ms ... 1066 panel rows drawn a frame
+  ```
+  SpringBoard 同时打开 AppleKeyStore/IOPMrootDomain，和 backboardd 交互。
+- 新问题：mobileactivation[116] brk #1（NSError "Migration failed"，
+  FunctionName=main），但不影响渲染；scheduler 对 backboardd/SpringBoard
+  报 "fail-safe by spinning 1s"（PAC 模拟慢，非致命）。
+- 远端看屏：loader 支持 `oem screenshot`（stage 原始 framebuffer）。
+  run24 panic 返回后截图是 1440x3200 BGRA（18,432,000 B），内容是内核
+  文本控制台——console 一直在往同一 framebuffer 画字，把 UI 盖掉。
+  （loader 优先用 kernel_live->screen 的 window surface，但那只在
+  othercore 模式有效，且 star 的 loader_live 结构还是旧布局，没有
+  screen 字段，所以退回到 SCREEN.base。）
+- 解决看屏：内核 v13（CI 458573a，patches/ci-vcquiet.patch）加
+  boot-arg `vc_quiet=1`，vcputc_options 直接返回，内核不再画字；
+  panic 返回后 framebuffer 保留 backboardd 最后合成的帧。
+  run25 用 root15 + vc_quiet=1，并在 loader 回来后**先** `oem
+  screenshot`/`get_staged`（再取 log），把 UI 原始帧抓回本地转 PNG。
+  等待逻辑改为轮询 `getvar product` 是否响应，不再 grep 设备序列号
+  （USB 异常时显示 `????????????`，旧脚本会白等满 10 分钟）。
+
+## 21. 第一次看到 iOS 用户态画面（2026-12-10 18:40）
+
+run25（v13 + root15 + vc_quiet=1）panic_after 到点后，loader 里
+`oem screenshot` 取回 1440x3200 BGRA 原始帧。转 PNG 后可见：
+**黑底 Apple logo + 启动进度条**（底部只有 loader 的 `[ooxsg] host:
+oem screenshot` 几行命令回显）。这说明：
+
+- vc_quiet 生效，内核不再把日志画在 framebuffer 上；
+- 画面是用户态（backboardd/CoreDisplay 的 boot UI）留在
+  0xEA600000 的帧；backboardd 的 swap 日志也显示进度条所在
+  行（source rows 1385–1396）在变。
+- 进度条几乎没走：SpringBoard 还停在早期。
+
+run26 用内核 ustacks（boot-arg `ustacks=SpringBoard ustacks_at=150
+ustacks_ms=60000 ustacks_count=3 ustacks_tname=*`，会把线程栈写进
+loader log）拿到 SpringBoard 的线程栈（slide 0xe818000）：
+
+- 主线程：`mach_msg2_trap` ← libdispatch ← libxpc
+  `_xpc_connection_send_message_with_reply_sync` ← Foundation 静态函数
+  ← CoreServices 静态函数 —— 卡在同步 XPC 等回复；
+- 另一个线程卡在 BoardServices/ChronoServices 的同步 XPC（widget
+  扩展），一个卡在 ulock。
+- SpringBoard 日志里明写：
+  `Database was seeding; client will retry and block.`，同时
+  `lsd[102]` 在跑 `MILaunchServicesDatabaseGatherer` 首次建
+  LaunchServices 数据库。即 SpringBoard 主线程在等 lsd 建库完成，
+  不是死锁；上一轮 300s 窗口太短。
+- hackios-mars 的经验：他们最终用注入 dylib 替换
+  SBLockdownManager `_setupActivationState`、拒绝 Setup Assistant
+  等（userland/src/inject_sb.c）；激活链依赖 Secure Enclave，本项目
+  的 MiniAppleKeyStore 也没有 UIK。
+
+下一步：run27 把窗口放到 15 分钟（`panic_after=900`，
+ustacks 在 240/360/480/600/720s 各打一次），看 lsd 建库完成后
+SpringBoard 是否继续、进度条是否前进。CI artifact 已改为本地脚本
+`fetch_ci.py` 自动等待+下载+解压（按 SHA），不再需要人工下载。
+
+## 22. SpringBoard 解阻、Setup Assistant 启动（2026-12-10 19:20）
+
+run27（root15 + v13 内核 7ca762…，panic_after=900，15 分钟）：
+
+- 结论先说：**SpringBoard 确实在 lsd 建库完成后解阻了**。日志尾部
+  02:57:37 datamigrator 与 02:58:24 `budd`（
+  /System/Library/PrivateFrameworks/SetupAssistant.framework/budd）
+  被 exec，budd 在 02:58:25 打 "budd running" 并注册
+  com.apple.purplebuddy.* 活动。屏幕（`oem screenshot`，ui27.raw）
+  只剩 Apple logo，进度条已消失 —— PUIProgressWindow 收掉了，
+  正处在切到 Setup Assistant 的过渡。
+- **内核常驻日志环形缓冲会吃掉中段**：loader 返回的 log 由
+  head 256KiB + ring 1MiB 组成（LOADER_LOG_SIZE 1.5MiB）；这次
+  applog=2 的输出 15 分钟把 ring 写满，日志时间戳只剩
+  02:43–02:45 和 02:56–02:58 两段，02:46–02:55 被覆盖。
+  run27 设置的 ustacks（240/360/480/600/720s）全落在被覆盖的
+  中段，所以一条也没留下 —— 不是 ustacks 没跑。
+- lsd 在 02:57:48 还在做 LSAppRestrictionsManager（restriction
+  state），02:58:24 SpringBoard 线程 491 再次分配
+  frontboard.systemappservices；SB 已越过同步 XPC 阻塞。
+- lockdownd 仍反复以 ns=6 "Library not loaded:
+  /usr/lib/libramrod.dylib" abort（"Corpse failure, too many 6"）。
+  OS cryptex 的 .aea 卷没有解密钥匙，抠不出来。它只 import
+  3 个 C 符号（llvm-nm -u）：
+  `_ramrod_device_has_baseband_legacy`、
+  `_ramrod_update_copy_ap_parameters_generating_nonces`、
+  `_ramrod_update_copy_deviceinfo`。
+  已做 root16：本地编一个 arm64e stub dylib
+  /usr/lib/libramrod.dylib（三个符号，bool→0、copy→NULL；
+  ld64.lld-14 后手工改 cpusubtype=0x80000002，ldid -Cadhoc 签名）。
+  root16 与 root15 同为 1,156,781 块（0x11A6AD000），payload 可复用。
+
+下一轮 run28：root16 + payload-ios26x（panic_after=1500，
+ustacks=SpringBoard ustacks_at=900 ustacks_ms=60000
+ustacks_count=9 tname=*；晚段采样保证落在 ring 保留区），
+目标是看到 budd/激活状态：若 lockdownd 正常起来，观察
+Setup Assistant 是否渲染，或卡在 mobileactivationd
+（仍 brk "Migration failed."）。

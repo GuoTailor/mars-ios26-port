@@ -1,0 +1,45 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 705816d..d85b937 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6986,7 +6986,7 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
+ 	size_t namelen, used;
+ 	bool any = false;
+ 
+-	if (*p == 0 || imgp->ip_ndp == NULL) {
++	if (imgp->ip_ndp == NULL) {
+ 		return false;
+ 	}
+ 	name = imgp->ip_ndp->ni_cnd.cn_nameptr;
+@@ -7033,7 +7033,7 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
+ 	 * QuartzCore picks a format -- without it nothing reaches the
+ 	 * framebuffer.  Gated by star_sbmetal=1. */
+ 	if (__improbable(star_sbmetal_enabled < 0)) {
+-		uint32_t v = 1;
++		uint32_t v = 0;         /* ci-sbinject: opt-in only (the K90 path does not exist here) */
+ 		(void) PE_parse_boot_argn("star_sbmetal", &v, sizeof(v));
+ 		star_sbmetal_enabled = v ? 1 : 0;
+ 	}
+@@ -7050,6 +7050,22 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
+ 		env[used] = 0;
+ 		any = true;
+ 	}
++	/* ci-sbinject: boot-arg sb_inject=PATH starts SpringBoard with
++	 * DYLD_INSERT_LIBRARIES=PATH (launchd refuses DYLD_* from jobs). */
++	if (namelen == 11 && strncmp(name, "SpringBoard", 11) == 0 && used + 300 < size) {
++		static char sb_inject[256];
++
++		if (sb_inject[0] == 0) {
++			(void) PE_parse_boot_argn("sb_inject", sb_inject, sizeof(sb_inject));
++		}
++		if (sb_inject[0] == '/' && used + 1 + strlen(sb_inject) < size) {
++			if (any) {
++				env[used++] = ':';
++			}
++			used += strlcpy(env + used, sb_inject, size - used);
++			any = true;
++		}
++	}
+ 	return any;
+ }
+ 

@@ -1,8 +1,8 @@
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
-index c2ef4d6..934ef6d 100644
+index c2ef4d6..0c4c222 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -2132,11 +2132,39 @@ handle_user_breakpoint(arm_saved_state_t *state, uint64_t esr __unused)
+@@ -2132,11 +2132,47 @@ handle_user_breakpoint(arm_saved_state_t *state, uint64_t esr __unused)
  	}
  	if (star_traplog_enabled && star_traplog_brk_count < 500) {
  		star_traplog_brk_count++;
@@ -12,8 +12,16 @@ index c2ef4d6..934ef6d 100644
 +		uint64_t caller = 0, c2 = 0, c3 = 0, c4 = 0;
 +		for (int i = 0; i < 4; i++) {
 +			uint64_t next = 0, lr = 0;
-+			if (f == 0 || COPYIN(f, &next, sizeof(next)) != 0 ||
-+			    COPYIN(f + 8, &lr, sizeof(lr)) != 0) {
++			if (f == 0) {
++				break;
++			}
++			if (f > 0x0000ffffffffffffULL) {
++				break;
++			}
++			if (copyin((user_addr_t)f, &next, sizeof(next)) != 0) {
++				break;
++			}
++			if (copyin((user_addr_t)(f + 8), &lr, sizeof(lr)) != 0) {
 +				break;
 +			}
 +			if (i == 0) {

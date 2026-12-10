@@ -1,5 +1,5 @@
 diff --git a/osfmk/arm64/user_exception_trace.c b/osfmk/arm64/user_exception_trace.c
-index f5b655a..a744aba 100644
+index d6fbc89..5e16b54 100644
 --- a/osfmk/arm64/user_exception_trace.c
 +++ b/osfmk/arm64/user_exception_trace.c
 @@ -30,6 +30,8 @@
@@ -8,10 +8,10 @@ index f5b655a..a744aba 100644
  extern char *proc_name_address(struct proc *p);
 +extern int snprintf(char *, size_t, const char *, ...);
 +extern void loader_log_line(const char *line);
+ extern int proc_pid(struct proc *p);
  
  void user_exception_trace(exception_type_t exception, mach_exception_data_t code, mach_msg_type_number_t count, thread_t thread);
- 
-@@ -129,29 +131,39 @@ user_abort_trace(void)
+@@ -130,29 +132,39 @@ user_abort_trace(void)
  	vm_shared_region_t region;
  	uint64_t frame[2], fp;
  	uint32_t slide = 0;

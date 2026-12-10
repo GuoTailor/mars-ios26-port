@@ -1,36 +1,55 @@
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
-index c2ef4d6..38b12c8 100644
+index c2ef4d6..aca52c8 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -2132,11 +2132,31 @@ handle_user_breakpoint(arm_saved_state_t *state, uint64_t esr __unused)
+@@ -2132,11 +2132,50 @@ handle_user_breakpoint(arm_saved_state_t *state, uint64_t esr __unused)
  	}
  	if (star_traplog_enabled && star_traplog_brk_count < 500) {
  		star_traplog_brk_count++;
 -		char note[160];
 +		uint64_t fp = get_saved_state_fp(state);
 +		uint64_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
-+		uint32_t callins = 0;
++		uint64_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
++		uint64_t a4 = 0, a5 = 0, a6 = 0, a7 = 0;
++		uint64_t c2 = 0;
 +		if (fp != 0 && fp <= 0x0000ffffffffffffULL &&
 +		    copyin((user_addr_t)fp, &q0, sizeof(q0)) == 0 &&
 +		    copyin((user_addr_t)(fp + 8), &q1, sizeof(q1)) == 0 &&
 +		    copyin((user_addr_t)(fp + 16), &q2, sizeof(q2)) == 0 &&
-+		    copyin((user_addr_t)(fp + 24), &q3, sizeof(q3)) == 0 &&
-+		    q1 != 0 && q1 <= 0x0000ffffffffffffULL) {
-+			(void) copyin((user_addr_t)(q1 - 4), &callins, sizeof(callins));
++		    copyin((user_addr_t)(fp + 24), &q3, sizeof(q3)) == 0) {
++			(void) copyin((user_addr_t)(fp - 0x40), &a0, sizeof(a0));
++			(void) copyin((user_addr_t)(fp - 0x38), &a1, sizeof(a1));
++			(void) copyin((user_addr_t)(fp - 0x30), &a2, sizeof(a2));
++			(void) copyin((user_addr_t)(fp - 0x28), &a3, sizeof(a3));
++			(void) copyin((user_addr_t)(fp - 0x20), &a4, sizeof(a4));
++			(void) copyin((user_addr_t)(fp - 0x18), &a5, sizeof(a5));
++			(void) copyin((user_addr_t)(fp - 0x10), &a6, sizeof(a6));
++			(void) copyin((user_addr_t)(fp - 0x8), &a7, sizeof(a7));
++			if (q0 != 0 && q0 <= 0x0000ffffffffffffULL) {
++				(void) copyin((user_addr_t)(q0 + 8), &c2, sizeof(c2));
++			}
 +		}
-+		char note[384];
++		char note[640];
  		snprintf(note, sizeof(note),
 -		    "\nStarTrapLog: brk tid %llu pc 0x%llx label 0x%x\n",
-+		    "\nStarTrapLog: brk tid %llu pc 0x%llx lr 0x%llx fp 0x%llx q0 0x%llx q1 0x%llx q2 0x%llx q3 0x%llx ins 0x%x x19 0x%llx x20 0x%llx label 0x%x\n",
++		    "\nStarTrapLog: brk tid %llu pc 0x%llx lr 0x%llx fp 0x%llx q0 0x%llx q1 0x%llx c2 0x%llx q2 0x%llx q3 0x%llx a0 0x%llx a1 0x%llx a2 0x%llx a3 0x%llx a4 0x%llx a5 0x%llx a6 0x%llx a7 0x%llx x19 0x%llx x20 0x%llx label 0x%x\n",
  		    (unsigned long long)thread_tid(current_thread()),
  		    (unsigned long long)get_saved_state_pc(state),
 +		    (unsigned long long)get_saved_state_lr(state),
 +		    (unsigned long long)fp,
 +		    (unsigned long long)q0,
 +		    (unsigned long long)q1,
++		    (unsigned long long)c2,
 +		    (unsigned long long)q2,
 +		    (unsigned long long)q3,
-+		    callins,
++		    (unsigned long long)a0,
++		    (unsigned long long)a1,
++		    (unsigned long long)a2,
++		    (unsigned long long)a3,
++		    (unsigned long long)a4,
++		    (unsigned long long)a5,
++		    (unsigned long long)a6,
++		    (unsigned long long)a7,
 +		    (unsigned long long)get_saved_state_reg(state, 19),
 +		    (unsigned long long)get_saved_state_reg(state, 20),
  		    (uint32_t)ISS_BRK_COMMENT(esr));

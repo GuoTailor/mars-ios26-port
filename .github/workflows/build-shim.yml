@@ -1,0 +1,27 @@
+name: build-shim
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  shim:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build libhakmars-sb.dylib
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos clang -target arm64e-apple-ios16.0 -isysroot "$SDK" \
+            -O2 -fPIC -dynamiclib -Wl,-undefined,dynamic_lookup \
+            -install_name /usr/lib/libhakmars-sb.dylib \
+            -o libhakmars-sb.dylib userland/libhakmars-sb.c
+          codesign -f -s - libhakmars-sb.dylib
+          otool -h libhakmars-sb.dylib | head -5
+          ls -l libhakmars-sb.dylib
+      - name: Upload shim
+        uses: actions/upload-artifact@v4
+        with:
+          name: sb-shim
+          path: libhakmars-sb.dylib
+          if-no-files-found: error

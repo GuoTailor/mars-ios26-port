@@ -282,6 +282,7 @@ jobs:
 
           extern int mount(const char *type, const char *dir, int flags, void *data);
           extern int mkdir(const char *path, mode_t mode);
+          extern int symlink(const char *target, const char *path);
           extern int chmod(const char *path, mode_t mode);
           extern int chown(const char *path, uid_t owner, gid_t group);
 
@@ -314,6 +315,11 @@ jobs:
               mkdir("/private/var/MobileAsset", 0755);
               mkdir("/private/var/MobileSoftwareUpdate", 0755);
               mkdir("/private/var/internal", 0755);
+              /* The timezone database lives outside the ramfs; CFTimeZoneCopySystem
+               * (and CFDateFormatter) need /var/db/timezone/zoneinfo to resolve. */
+              mkdir("/private/var/db/timezone", 0755);
+              symlink("/usr/share/zoneinfo.default", "/private/var/db/timezone/zoneinfo");
+              symlink("/var/db/timezone/zoneinfo/US/Pacific", "/private/var/db/timezone/localtime");
               chown("/private/var/mobile", 501, 501);
               chown("/private/var/mobile/Library", 501, 501);
               chown("/private/var/mobile/Library/Caches", 501, 501);

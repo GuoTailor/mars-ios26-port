@@ -226,3 +226,23 @@ cp /tmp/hello-signed tree/usr/libexec/tzinit
 ```
 
 然后重建 APFS 镜像。后续任何自建 stub（backboardd 等）都要先 ldid -S。
+
+## 12. launchd 校验签名标识（2026-12-10 08:55）
+
+用真实平台二进制 `/bin/df` 替换 tzinit 后，平台检查通过（df 是 arm64e、
+带平台标志），但 launchd 进一步校验 **签名标识**：
+
+```
+code signing identity mismatch for a boot-task (tzinit, /usr/libexec/tzinit)
+observed=com.apple.df expected=com.apple.tzinit
+```
+
+即关键 boot task 要求 CodeDirectory 的 identifier 与任务名一致。
+ldid 支持 `-I<identifier>` 指定：对 df 副本重新 ad-hoc 签名并设标识：
+
+```sh
+ldid -S -Icom.apple.tzinit /tmp/tzinit-df
+```
+
+（早先对 hello 直接 `ldid -S` 仍被判非平台二进制：hello 是 arm64、
+非 PIE（flags 1），未进入平台路径；stub 应选 arm64e 系统二进制。）

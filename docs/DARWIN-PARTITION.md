@@ -132,3 +132,31 @@ PANIC ... initproc failed to start -- ... failed to reserve stdin descriptor: /d
 未来 UFS 持久化路线（文章记录，未实施）：UniXNU 的 XNU 原生 UFS
 （`CONFIG_XNU_NATIVE_UFS`、`native-ufs-root=1`、驱动自读 GPT 与 SMMU
 takeover），可作为绕开 U-Boot UFS 的正式方案。
+
+## 8. launchd 全量启动 & restore 模式（2026-12-10 08:10）
+
+修正 `/dev` 后重传 root2（4.72 GB，18 块 CRC 全一致），`oem run`：
+
+- `BSD root: md0`、`milestone root-mounted/launchd`；
+- `EXECDBG: loading /sbin/launchd cputype 100000c subtype 80000002`；
+- launchd 3102.120.13 完整启动：libignition、XPC、boot tasks、
+  `notifyd`、`cfprefsd`、`UserEventAgent`、**SpringBoard** 都起来了；
+- 但日志出现 `Restore environment starting.`，随后各进程被 SIGTERM
+  （xpcproxy xstat 15）、系统 `kIOMessageSystemWillRestart`、
+  `GenericARMPE::haltRestart(1)` 重启。
+
+原因：loader 在 `rd_size != 0` 时自动追加 `rd=md0`；iOS 26 的 launchd
+把含 `rd=md0` 的 boot-args 当作 restore 环境，走完恢复流程后重启。
+
+修法（已实现，loader `mars25`）：`run.c` 的 `own_root` 判定同时接受
+`rootdev=`，即有 `rootdev=md0` 时不再自动追加 `rd=md0`：
+
+```
+own_root |= (starts_with(c, "rd=") || starts_with(c, "rootdev=")) && ...
+```
+
+内核仍用 rootdev=md0 挂根（`bsd_rooted_ramdisk()` 对 rootdev=md0 也成立），
+而 launchd 的 boot-args 里不再有 `rd=md0`，不再进入 restore。
+
+注意：空 token `rd=` 不可行——内核把 rd 的值当作根设备名，会
+`Still waiting for root device`。

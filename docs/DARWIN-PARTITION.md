@@ -303,3 +303,29 @@ slide=0x171d0000 时落在 FrontBoardServices `__TEXT+0x8f654`；该处是一个
 `patches/ci-traplog-lr.patch`：`StarTrapLog` 增加 `lr`、`x19`、`x20`。
 重建内核后用 LR 在 dyld cache 里符号化。注意 backboardd 没有打开
 IOMobileFramebuffer（只有 thermalmonitord 打开），显示链路仍未打通。
+
+## 14. 用户态继续：SpringBoard 崩溃定位（2026-12-10 11:40）
+
+- root9 = root8 + `/var -> private/var` 符号链接、`/private/var/containers/`
+  （Bundle/Data/System/Shared/SystemGroup/Temp）、`/private/var/keybags/persona.kb`
+  （hxu root26-darwin.sh 的空 manifest：UsePersonaManifestVersion 1 /
+  UsePersonaGenerationID 1 / UserPersonaDictionary {}，binary plist）。
+- run11/12/14 稳定到达 user/501，但 runningboardd 的 xpcproxy 只在
+  SOURCE_ATTACH 后卡住、从不 EXECDBG 加载/usr/libexec/runningboardd；SpringBoard
+  和 backboardd 会 exec（backboardd 未打开 IOMobileFramebuffer，只有
+  thermalmonitord 打开过）。root9 的 persona/containers 没有解除该卡点。
+- SpringBoard 每次崩在同一点：FBS assert 出口 `brk #0`。run14：
+  `pc 0x1be01a654`（slide 0x19ec0000 → FrontBoardServices+0x8f654），
+  caller 0x8f148，c2 SpringBoardHome+0x6a28c，c3/c4 落在
+  IntelligentTrackingCore；但 c2/c3/c4 前面的指令不是 BL，说明 fp 链解出的
+  “返回地址”不可直接当调用点用（或是 PAC/软件 PAuth 下的特殊帧）。
+- 诊断内核插曲：v3 用 `COPYIN` 宏走 fp 链，编译结果把 `f == 0` 分支送到
+  `copyin_kern(0)`，run13 在 boot 中 `_memcpy`/`far=0` 内核 data abort。
+  v4 改为直接 `copyin()` + 显式 f==0/地址范围守卫，panic 消失。
+- v5（CI 959e704）改为打印 fp 处 4 个 qword 与 caller-4 的指令字，
+  验证设备实际栈帧/代码与 dyld cache 文件是否一致。
+- 其它：`launchd_unsecure_cache=1` 确认生效；logd 仍 SIGTRAP（label 1，
+  pc 0x101386f30 不在 logd 主二进制内，疑似 pac_emu/JIT 区域，待查）。
+- APFS 驱动在 `apfs_vfsops.c:1231` 固定 `vfs_setflags(MNT_RDONLY|MNT_LOCAL)`，
+  所以 `/private/var` 永远只读（Data 卷挂载成功但 EROFS），CrashReporter/
+  launchd.log/containers 写入都失败。

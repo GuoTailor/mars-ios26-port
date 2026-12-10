@@ -14,6 +14,7 @@ jobs:
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           xcrun --sdk iphoneos clang -target arm64e-apple-ios16.0 -isysroot "$SDK" \
             -O2 -fPIC -dynamiclib -Wl,-undefined,dynamic_lookup \
+            -Wl,-not_for_dyld_shared_cache \
             -install_name /usr/lib/libhakmars-sb.dylib \
             -o libhakmars-sb.dylib userland/libhakmars-sb.c
           codesign -f -s - libhakmars-sb.dylib

@@ -98,6 +98,7 @@ jobs:
           cd star
           git apply -v "$GITHUB_WORKSPACE/patches/ci-xcode26-implicit-decls.patch"
           git apply -v "$GITHUB_WORKSPACE/patches/ci-traplog-lr.patch"
+          git apply -v "$GITHUB_WORKSPACE/patches/ci-abortlog.patch"
 
       - name: Provide private headers
         run: |

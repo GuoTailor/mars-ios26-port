@@ -103,6 +103,7 @@ jobs:
           git apply -v "$GITHUB_WORKSPACE/patches/ci-killabrt.patch"
           git apply -v "$GITHUB_WORKSPACE/patches/ci-panic-after.patch"
           git apply -v "$GITHUB_WORKSPACE/patches/ci-usertrap-log.patch"
+          git apply -v "$GITHUB_WORKSPACE/patches/ci-vcquiet.patch"
 
       - name: Provide private headers
         run: |

@@ -1,0 +1,25 @@
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+index 195151b..9d6aa2e 100644
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -110,6 +110,10 @@
+ 
+ #include "sys/msgbuf.h"
+ 
++/* Bring-up: boot-arg vc_quiet=1 keeps the kernel from drawing on the panel, so a frame the
++ * window server composed stays in the boot framebuffer for the loader's "oem screenshot". */
++static TUNABLE(bool, vc_quiet, "vc_quiet", false);
++
+ /*
+  * Generic Console (Front-End)
+  * ---------------------------
+@@ -1230,6 +1234,9 @@ gc_update_color(int color, boolean_t fore)
+ void
+ vcputc_options(char c, __unused bool poll)
+ {
++	if (vc_quiet) {
++		return;
++	}
+ 	if (gc_initialized && gc_enabled) {
+ 		VCPUTC_LOCK_LOCK();
+ 		if (gc_enabled) {

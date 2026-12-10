@@ -182,3 +182,25 @@ mars25 loader（rootdev 时不再补 rd=md0）+ root2 上传后：
 - 内核 panic 会 `haltRestart` 返回 loader，USB 服务自动恢复；
 - 只有换 loader/U-Boot 才需要一次 `fastboot reboot` → `adb reboot bootloader`
   → `fastboot boot out/mars-boot-v4m.img`。
+
+## 10. tzinit 与关键进程 panic（2026-12-10 08:35）
+
+补回 `usr/share/zoneinfo` 后 tzinit 能跑，但仍失败：
+
+```
+tzinit: Cannot parse version string .1.0, results.size() = 0: No such file or directory
+tzinit: Unable to locate data; resetting to system partition
+tzinit: Last resort force_system_dataset() failed
+PANIC ... tzinit[18] exited ... (signal 0, exit status 2)
+```
+
+tzinit 需要 APFS 卷组（System+Data 数据集）才能定位/更新时区数据；
+我们的单卷只读 RAM root 不具备。XNU 对关键进程（launchd 的 boot task）
+非零退出会 `proc_handle_critical_exit` → panic（`bsd/kern/kern_exit.c`
+1955-2025），tzinit 在关键名单里。
+
+Bring-up 对策：用 `/usr/libexec/tzinit` = hello stub（arm64、退出 0）
+替换真 tzinit，跳过时区初始化；后续再实现真正的卷组/数据集。
+
+同类风险：其他 boot task 若进关键名单且失败也会 panic，用同样方式
+逐个 stub 或补齐依赖。

@@ -160,3 +160,25 @@ own_root |= (starts_with(c, "rd=") || starts_with(c, "rootdev=")) && ...
 
 注意：空 token `rd=` 不可行——内核把 rd 的值当作根设备名，会
 `Still waiting for root device`。
+
+## 9. 非 restore 启动推进到 tzinit（2026-12-10 08:25）
+
+mars25 loader（rootdev 时不再补 rd=md0）+ root2 上传后：
+
+- 无 `Restore environment`；
+- launchd boot tasks 大幅推进：fsck、mount-phase-1/2、data-protection、
+  detect-installed-roots、select/commit-boot-mode、init-with-data-volume、
+  fixup-mobile-tmp、MSUEarlyBootTask、MobileAssetEarlyBootTask、fips、
+  keybagd、usermanagerd、dirs_cleaner、xpcroleaccountd、
+  init_featureflags、auearlyboot、tzinit；
+- 随后 `tzinit[18] exited ... (signal 0, exit status 2)` → kernel panic。
+
+原因：裁剪排除了 `/usr/share`，`tzinit` 找不到 `/usr/share/zoneinfo`，
+退出码 2。修复：把 `usr/share/zoneinfo` 加回树并重建镜像（root3）。
+
+远程迭代要点（用户不在时）：
+- loader 会话内可用 `fastboot stage`（≤4 GiB/次）+ `oem ramdisk append`
+  分段换镜像，无需 U-Boot 重启；
+- 内核 panic 会 `haltRestart` 返回 loader，USB 服务自动恢复；
+- 只有换 loader/U-Boot 才需要一次 `fastboot reboot` → `adb reboot bootloader`
+  → `fastboot boot out/mars-boot-v4m.img`。

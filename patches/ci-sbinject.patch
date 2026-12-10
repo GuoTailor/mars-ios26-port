@@ -1,5 +1,5 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 705816d..d85b937 100644
+index 705816d..16b1ece 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -6986,7 +6986,7 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
@@ -20,7 +20,7 @@ index 705816d..d85b937 100644
  		(void) PE_parse_boot_argn("star_sbmetal", &v, sizeof(v));
  		star_sbmetal_enabled = v ? 1 : 0;
  	}
-@@ -7050,6 +7050,22 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
+@@ -7050,6 +7050,28 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
  		env[used] = 0;
  		any = true;
  	}
@@ -38,8 +38,40 @@ index 705816d..d85b937 100644
 +			}
 +			used += strlcpy(env + used, sb_inject, size - used);
 +			any = true;
++			{
++				char line[288];
++
++				snprintf(line, sizeof(line), "ci-sbinject: SpringBoard env += %s\n", sb_inject);
++				loader_log_line(line);
++			}
 +		}
 +	}
  	return any;
  }
  
+@@ -9069,6 +9091,25 @@ process_signature(proc_t p, struct image_params *imgp)
+ 	const int vfexec = 0;
+ 	os_reason_t signature_failure_reason = OS_REASON_NULL;
+ 
++	/*
++	 * ci-sbinject: with sb_inject set, drop CS_RESTRICT from SpringBoard so
++	 * dyld honours DYLD_INSERT_LIBRARIES (it ignores DYLD_* for restricted
++	 * platform binaries).
++	 */
++	{
++		static int sb_inject_relax = -1;
++
++		if (sb_inject_relax < 0) {
++			char path[256];
++
++			sb_inject_relax = PE_parse_boot_argn("sb_inject", path, sizeof(path)) ? 1 : 0;
++		}
++		if (sb_inject_relax && strncmp(p->p_comm, "SpringBoard", 11) == 0 &&
++		    (imgp->ip_csflags & (CS_RESTRICT | CS_HARD)) != 0) {
++			imgp->ip_csflags &= ~(CS_RESTRICT | CS_HARD);
++			loader_log_line("ci-sbinject: SpringBoard csflags: cleared CS_RESTRICT|CS_HARD\n");
++		}
++	}
+ 	/*
+ 	 * Override inherited code signing flags with the
+ 	 * ones for the process that is being successfully

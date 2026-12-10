@@ -204,3 +204,25 @@ Bring-up 对策：用 `/usr/libexec/tzinit` = hello stub（arm64、退出 0）
 
 同类风险：其他 boot task 若进关键名单且失败也会 panic，用同样方式
 逐个 stub 或补齐依赖。
+
+## 11. 平台二进制要求与 ldid 签名（2026-12-10 08:40）
+
+用未签名 hello 替换 tzinit 后，launchd 直接 userspace panic：
+
+```
+boot task is not a platform binary (tzinit, /usr/libexec/tzinit)
+```
+
+star 内核的 MiniMAC/AMFI 替身（`bsd/kern/kern_minimac.c`）规则：
+只有带 ad-hoc 签名的二进制才被标为 `CS_PLATFORM_BINARY`（真机靠 trust
+cache，这里靠 CS_ADHOC）。未签名程序不算平台二进制，launchd 对关键
+boot task 严格检查。
+
+对策：用 ldid 对 stub 做 ad-hoc 签名：
+
+```sh
+ldid -S /tmp/hello-signed      # Procursus ldid v2.1.5 linux x86_64
+cp /tmp/hello-signed tree/usr/libexec/tzinit
+```
+
+然后重建 APFS 镜像。后续任何自建 stub（backboardd 等）都要先 ldid -S。

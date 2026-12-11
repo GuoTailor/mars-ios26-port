@@ -763,3 +763,26 @@ run29 正在跑，目标：确认注入是否被 dyld 接受（日志出现
 - 下一步：冷启动链加载 mars26.hkub，cmdline 加 `ufs=2 ufs_write=1`，
   先跑 root27 一次长窗口让 `/private/var` 落盘；重启后确认 lsd 库
   保留、SpringBoard 不再等首次建库。
+
+## 26. U-Boot UFS 调试与 GPU/触摸现状（2026-12-11 09:40）
+
+- U-Boot 重编的 boot 镜像必须用 **raw v3**：`kernel = u-boot.bin +
+  device-tree.dtb`（未压缩），ramdisk 一个零页。mkubootimg.py 的
+  `--no-ramdisk` 路径会 gzip kernel，ABL 不解压，U-Boot 从未执行
+  （表现为 fastboot boot OKAY 后直接回 ABL）。v4m 即 raw v3。
+- U-Boot UFS：源码已有 sm8350 PHY 表（sm8350_ufsphy_*），但 match
+  表缺 `qcom,sm8350-qmp-ufs-phy`；mars DTS 原先借用 sm8250 表导致
+  PHY 超时。已加 sm8350 cfg（v5 regs）、DTS 改 compatible、补
+  `GCC_UFS_1_CLKREF_EN` 门控（0x8c000 bit0）与 qref 时钟
+  （v4t 镜像）。真机验证因设备离线暂停。
+- GPU/触摸路线确定：hackios-mars（iOS16）的 mars 状态显示 GPU
+  （Adreno 660，21 步，Mesa freedreno）与触摸（FocalTech FTM5 /
+  st_fts_k2）都已在 mars 上工作。star（iOS26）树的
+  `annibale_goodix.c` 已含 STM FTS K2（"st,spi"）协议路径，且默认
+  SE 0xa8c000、GPIO 48-51/22/23、ldoc2、AVDD GPIO132 都与 mars
+  一致；唯一差异是 star 会驱动 VDD GPIO154。已加 boot-arg
+  `touch_vdd_gpio=N`（CI 4113456），mars 用 `touch_vdd_gpio=0`。
+  GPU 可参考 hackios `drivers/gpu/hakios.adreno.c` 与 star 的
+  `annibale_adreno.c`（redwood 版）对照移植。
+- 存储：hackios-mars 在 mars 上也是 "var_store / UFS writes not
+  enabled"；本项目的 darwin-tail 持久化是新路线。

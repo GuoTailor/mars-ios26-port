@@ -786,3 +786,26 @@ run29 正在跑，目标：确认注入是否被 dyld 接受（日志出现
   `annibale_adreno.c`（redwood 版）对照移植。
 - 存储：hackios-mars 在 mars 上也是 "var_store / UFS writes not
   enabled"；本项目的 darwin-tail 持久化是新路线。
+
+## 27. run45–48：裁剪 root 与日志容量（2026-12-11 21:00）
+
+- U-Boot 实验代价：v4u（带 sm8350 PHY 改动）真机硬挂，需人工复位。
+  重编“原始源码”raw v3（v4w）与 v4m 文件尺寸完全一致（1,496,088 B），
+  说明重编路径本身没问题；v4u 差异仅 +376B 的 PHY/时钟/DTS 改动。
+  已做 v4x：运行时 env `ufs_phy=skip|sm8350|默认(sm8250)`，可在一次
+  U-Boot 会话内切换 PHY 模式。U-Boot UFS 暂缓，避免反复硬挂。
+- run45/46（v4m + payload-am 4113456 + 裁剪 root28，900s）：
+  run45 内核跑满 900s 后 panic，但 loader 返回时 USB 未枚举，日志丢；
+  run46 内核约 35 秒即复位。二者都带 touchscreen=1。
+- run47（30 秒探针，无 touch）：panic 后 loader 45 秒内返回，
+  证明 panic→loader→USB 取日志链路正常；短窗口可靠。
+- run48（900s，无 touch，ustacks_at=420）：loader 916 秒返回，
+  日志 2MB 取回。系统确实起来了：SpringBoard pid 29 从 16:06:56
+  运行到约 16:18:10，随后重启为 pid 433（budd 同时活跃）。
+  但日志中段 16:07–16:18 被环形缓冲吃掉：4MiB ring 只够约 2.5 分钟
+  applog=2 输出，且 loader 的 staged 缓冲只有 2MiB 会截断。
+  pid29 退出原因与 ustacks 样本都在丢失段内。
+- 修复：内核 ring 提到 64MiB（CI 345d60a），loader out_buf 提到
+  64MiB（本地重编 loader.efi，打包 out/mars27.hkub.gz）。
+  下一步 run49：v4m → mars27 → payload（64MiB 内核，900s，
+  ustacks_at=420）→ root28，拿完整生命周期日志。

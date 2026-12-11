@@ -1,0 +1,77 @@
+diff --git a/bsd/dev/star/annibale_ufs_rw.inc b/bsd/dev/star/annibale_ufs_rw.inc
+--- a/bsd/dev/star/annibale_ufs_rw.inc
++++ b/bsd/dev/star/annibale_ufs_rw.inc
+@@ -122,7 +122,9 @@
+ 	uint64_t nbs, per;
+ 	int error = 0;
+ 
+-	if (!ufs_ready || part >= ufs_parts || ufs_darwin_var_part < 0 || part != (uint32_t)ufs_darwin_var_part) {
++	if (!ufs_ready || part >= ufs_parts ||
++	    !((ufs_darwin_var_part >= 0 && part == (uint32_t)ufs_darwin_var_part) ||
++	      (ufs_var_in_darwin && part == (uint32_t)ufs_darwin_part))) {
+ 		ufs_write_refused++;
+ 		return EROFS;
+ 	}
+@@ -384,13 +386,20 @@
+ bool
+ annibale_ufs_var_info(uint64_t *size_bytes_out)
+ {
+-	int part = ufs_darwin_var_part;
+-
+-	if (!ufs_ready || part < 0 || (uint32_t)part >= ufs_parts) {
++	uint64_t bytes;
++
++	if (!ufs_ready) {
+ 		return false;
+ 	}
++	if (ufs_darwin_var_part >= 0 && (uint32_t)ufs_darwin_var_part < ufs_parts) {
++		bytes = ufs_part_bytes((uint32_t)ufs_darwin_var_part);
++	} else if (ufs_var_in_darwin) {
++		bytes = ufs_var_bytes;
++	} else {
++		return false;
++	}
+ 	if (size_bytes_out != NULL) {
+-		*size_bytes_out = ufs_part_bytes((uint32_t)part);
++		*size_bytes_out = bytes;
+ 	}
+ 	return true;
+ }
+@@ -400,18 +409,32 @@
+ int
+ annibale_ufs_var_io(bool write, uint64_t offset, void *buf, uint64_t len)
+ {
+-	int part = ufs_darwin_var_part;
++	int part;
++	uint64_t base = 0, bytes;
+ 
+ 	if (!ml_get_interrupts_enabled()) {
+ 		return EBUSY;
+ 	}
+-	if (!ufs_ready || part < 0 || (uint32_t)part >= ufs_parts) {
++	if (!ufs_ready) {
+ 		return ENXIO;
+ 	}
++	if (ufs_darwin_var_part >= 0 && (uint32_t)ufs_darwin_var_part < ufs_parts) {
++		part = ufs_darwin_var_part;
++		bytes = ufs_part_bytes((uint32_t)part);
++	} else if (ufs_var_in_darwin) {
++		part = ufs_darwin_part;
++		base = ufs_var_base_bytes;
++		bytes = ufs_var_bytes;
++	} else {
++		return ENXIO;
++	}
++	if (offset > bytes || len > bytes - offset) {
++		return EINVAL;
++	}
+ 	if (write) {
+-		return ufs_write((uint32_t)part, offset, (const uint8_t *)buf, len);
+-	}
+-	return ufs_read((uint32_t)part, offset, (uint8_t *)buf, len);
++		return ufs_write((uint32_t)part, base + offset, (const uint8_t *)buf, len);
++	}
++	return ufs_read((uint32_t)part, base + offset, (uint8_t *)buf, len);
+ }
+ 
+ int

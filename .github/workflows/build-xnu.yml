@@ -107,6 +107,8 @@ jobs:
           git apply -v "$GITHUB_WORKSPACE/patches/ci-sbinject.patch"
           git apply -v "$GITHUB_WORKSPACE/patches/ci-logring.patch"
           git apply -v "$GITHUB_WORKSPACE/patches/ci-vnodes.patch"
+          git apply -v "$GITHUB_WORKSPACE/patches/ci-var-darwin-ufs.patch"
+          git apply -v "$GITHUB_WORKSPACE/patches/ci-var-darwin-rw.patch"
 
       - name: Provide private headers
         run: |

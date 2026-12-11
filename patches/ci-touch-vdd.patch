@@ -1,0 +1,37 @@
+diff --git a/bsd/dev/star/annibale_goodix.c b/bsd/dev/star/annibale_goodix.c
+--- a/bsd/dev/star/annibale_goodix.c
++++ b/bsd/dev/star/annibale_goodix.c
+@@ -1880,6 +1880,8 @@
+ 
+ /* The two supply switches, set from the phone the serial engine belongs to (bring_up()). */
+ static unsigned pin_avdd = PIN_AVDD_STAR, pin_vdd = PIN_VDD_STAR;
++/* boot-arg touch_vdd_gpio=N overrides the VDD switch; 0 means the phone has none. */
++static int vdd_gpio_override = -1;
+ 
+ static void
+ show_state(const char *when)
+@@ -2159,6 +2161,9 @@
+ 		pin_avdd = PIN_AVDD_REDWOOD;
+ 		pin_vdd = 0;
+ 	}
++	if (vdd_gpio_override >= 0) {
++		pin_vdd = (unsigned)vdd_gpio_override;   /* touch_vdd_gpio=0: no VDD switch on this phone */
++	}
+ 
+ 	show_state("as found");
+ 	touch_chip = touch_chip_detect();
+@@ -2252,6 +2257,14 @@
+ 	{
+ 		uint32_t tlmm_phys = TLMM_PHYS_STAR, se_phys = 0, fts_x = 0, fts_y = 0;
+ 
++		/* boot-arg touch_vdd_gpio=N: the VDD switch, when the phone has none (0) or another one */
++		{
++			uint32_t vdd_gpio = 0;
++
++			if (PE_parse_boot_argn("touch_vdd_gpio", &vdd_gpio, sizeof(vdd_gpio)) && vdd_gpio <= 200) {
++				vdd_gpio_override = (int)vdd_gpio;
++			}
++		}
+ 		/* boot-arg touch_tlmm=<hex>, touch_se=<hex>: the two bases, when they are not the star's */
+ 		PE_parse_boot_argn("touch_tlmm", &tlmm_phys, sizeof(tlmm_phys));
+ 		if (tlmm_phys == 0) {

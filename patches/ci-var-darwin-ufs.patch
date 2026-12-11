@@ -25,7 +25,7 @@ diff --git a/bsd/dev/star/annibale_ufs.c b/bsd/dev/star/annibale_ufs.c
 +			ufs_var_base_bytes = base;
 +			ufs_var_bytes = ufs_darwin_bytes - base;
 +			ufs_darwin_var_bytes = ufs_var_bytes;
-+			printf("ufs: no darwin_var partition: darwin blocks %llu.. are the data volume (write-first %u)\n", UFS_VAR_FIRST_BLOCKS, ufs_page->write_first);
++			printf("ufs: no darwin_var partition: darwin blocks %llu.. are the data volume (write-first %llu)\n", UFS_VAR_FIRST_BLOCKS, (unsigned long long)ufs_page->write_first);
 +		}
 +	}
  	ufs_ready = true;

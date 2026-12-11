@@ -737,3 +737,29 @@ run29 正在跑，目标：确认注入是否被 dyld 接受（日志出现
   登记。计划 root28：`cp -al tree-build tree-trim` 后删全部 .appex
   与 /private/var/staged_system_apps，再 mkapfs。root28 构建因宿主
   内存低被后台管理终止，尚未完成（tree-trim 已生成，tree-build 未动）。
+
+## 25. 路线修正：持久化 /private/var（2026-12-11 08:20）
+
+- 裁剪 appex 只是诊断/绕过，长期目标是持久化数据卷，让 lsd 库只
+  建一次；完整 app/appex 必须保留。root28 裁剪实验暂停。
+- 硬件基础：GPT 逻辑块 4096 B；darwin 分区 LBA 55552768..61844223
+  （24 GiB，type `1b81e7e6-f50d-419b-a739-2aeef8da3335`，unique
+  `069c4332-a917-466b-80a1-1d0a87e20294`）。APFS 系统镜像占前
+  2,335,232 块（约 9.1 GB，实测 9,565,110,272 B）。
+- loader 侧：mars board.dts 增加 `storage { }`，`write-first =
+  3145728`（12 GiB）；用 clang-15 重编 loader.efi（clang-14 的
+  integrated assembler 报 `fixup value out of range`），打包为
+  `out/mars26.hkub.gz`。boot-arg `ufs_write=1` 时 loader 只允许写
+  darwin 的 `>= write-first` 块。
+- 内核侧（CI a807fdb）：没有 GPT `darwin_var` 分区时，若 loader 的
+  `write_part_plus_one == darwin+1` 且 `write_first <= 3145728`，
+  annibale_ufs.c 把 darwin 尾部第 3145728 块起当作数据卷：
+  `annibale_ufs_var_info/var_io` 返回 12 GiB 区域并把 offset 加
+  12 GiB 基址；ramfs 自动以它作为 `/private/var` 的磁盘后端，
+  `ramfs_disk_flush_all()` 在返回 loader 前落盘。
+- 同时生效的 CI 修改：loader log ring 4 MiB（HEAD 256K +
+  RING 3840K）；`desiredvnodes` 下限 65536（BCM2837 的
+  CONFIG_VNODES=1024 导致 vnode 表满、memorystatus 杀进程）。
+- 下一步：冷启动链加载 mars26.hkub，cmdline 加 `ufs=2 ufs_write=1`，
+  先跑 root27 一次长窗口让 `/private/var` 落盘；重启后确认 lsd 库
+  保留、SpringBoard 不再等首次建库。

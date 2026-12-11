@@ -47,7 +47,7 @@ jobs:
           m = pathlib.Path('ul/userland/src/inject/sb_metal_experiment.m')
           s = m.read_text()
           assert '"Adreno (TM) 830"' in s
-          s = s.replace('"Adreno (TM) 830"', '"Adreno (TM) 660"')
+          s = s.replace('"Adreno (TM) 830"', '"FD660"')
           m.write_text(s)
           inc = pathlib.Path('ul/userland/src/inject/sb_metal_registration_sequence.inc')
           s = inc.read_text()

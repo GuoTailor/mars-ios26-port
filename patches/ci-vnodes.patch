@@ -1,0 +1,18 @@
+diff --git a/bsd/dev/unix_startup.c b/bsd/dev/unix_startup.c
+--- a/bsd/dev/unix_startup.c
++++ b/bsd/dev/unix_startup.c
+@@ -181,10 +181,13 @@
+ 			 */
+ 			desiredvnodes  = (int)(sane_size / 65536) + 1024;
+ #ifdef CONFIG_VNODES
+-			if (desiredvnodes > CONFIG_VNODES) {
++			if (desiredvnodes > CONFIG_VNODES && CONFIG_VNODES > 65536) {
+ 				desiredvnodes = CONFIG_VNODES;
+ 			}
+ #endif
++			if (desiredvnodes < 65536) {
++				desiredvnodes = 65536;
++			}
+ 		}
+ 		vnodes_sized = 1;
+ 	}

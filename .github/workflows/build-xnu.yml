@@ -285,6 +285,7 @@ jobs:
           cat > "$RUNNER_TEMP/ramfs_var_stub.c" <<'EOF'
           #include <sys/stat.h>
           #include <errno.h>
+          #include <fcntl.h>
           #include <unistd.h>
 
           extern int mount(const char *type, const char *dir, int flags, void *data);
@@ -292,6 +293,9 @@ jobs:
           extern int symlink(const char *target, const char *path);
           extern int chmod(const char *path, mode_t mode);
           extern int chown(const char *path, uid_t owner, gid_t group);
+          extern int open(const char *path, int flags, ...);
+          extern long write(int fd, const void *buf, unsigned long len);
+          extern int close(int fd);
 
           int main(int argc, char **argv) {
               int r = mount("ramfs", "/private/var", 0, 0);
@@ -332,6 +336,25 @@ jobs:
               chown("/private/var/mobile/Library/Caches", 501, 501);
               chown("/private/var/mobile/Library/Preferences", 501, 501);
               chown("/private/var/mobile/tmp", 501, 501);
+              /* datamigrator: DMEnvironment compares its buildVersion with
+               * lastBuildVersionPref from this plist. Record the build so the
+               * comparison matches and the migration plugins (one of which
+               * hangs and panics) are skipped. O_EXCL: keep any newer value. */
+              const char dm_plist[] =
+                  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                  "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+                  "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                  "<plist version=\"1.0\">\n<dict>\n"
+                  "\t<key>LastSystemVersion</key>\n"
+                  "\t<string>23F84</string>\n"
+                  "</dict>\n</plist>\n";
+              int fd = open("/private/var/mobile/Library/Preferences/com.apple.DataMigration.plist",
+                  O_WRONLY | O_CREAT | O_EXCL, 0644);
+              if (fd >= 0) {
+                  (void)write(fd, dm_plist, sizeof(dm_plist) - 1);
+                  close(fd);
+                  chown("/private/var/mobile/Library/Preferences/com.apple.DataMigration.plist", 501, 501);
+              }
               return 0;
           }
           EOF

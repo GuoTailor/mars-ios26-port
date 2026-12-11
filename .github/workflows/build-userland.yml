@@ -48,6 +48,14 @@ jobs:
           s = m.read_text()
           assert '"Adreno (TM) 830"' in s
           s = s.replace('"Adreno (TM) 830"', '"FD660"')
+          # First bring-up runs the Metal stack on Mesa's softpipe: the Adreno
+          # submission path hard-resets the phone, and this isolates the
+          # userland/UI side from it.
+          old_call = 'held_device=register_device("/annibale/lib/libannibalemetal.dylib",NO);'
+          assert old_call in s
+          s = s.replace(old_call,
+              'setenv("RWA_SOFTWARE","1",1);\n'
+              '    held_device=register_device("/annibale/lib/libannibalemetal.dylib",YES);')
           m.write_text(s)
           inc = pathlib.Path('ul/userland/src/inject/sb_metal_registration_sequence.inc')
           s = inc.read_text()

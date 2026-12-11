@@ -6,10 +6,10 @@ diff --git a/osfmk/arm64/loader_return.c b/osfmk/arm64/loader_return.c
   * buffer, a panic's text). loader_log_linearize() puts the pieces in order before returning.
   */
 -#define LOADER_LOG_SIZE (1536 * 1024)
-+#define LOADER_LOG_SIZE (65536 * 1024)
++#define LOADER_LOG_SIZE (16384 * 1024)
  #define LOADER_LOG_HEAD (256 * 1024)
 -#define LOADER_LOG_RING (1024 * 1024)
-+#define LOADER_LOG_RING (65280 * 1024)
++#define LOADER_LOG_RING (16128 * 1024)
  
  #if defined(GENERIC_GIC_V3_IRQ)
  extern void gic_v3_irq_quiesce(void);

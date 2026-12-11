@@ -72,7 +72,12 @@ jobs:
             -framework Foundation -framework Metal -framework UIKit -framework IOKit -lobjc \
             -o out/libannibale-sbmetal-experiment.dylib \
             ul/userland/src/inject/sb_metal_experiment.m
-          for f in out/libannibalemetal.dylib out/libannibale-sbmetal-experiment.dylib; do
+          "${C[@]}" -O1 -fno-objc-arc -bundle \
+            -framework Foundation -framework IOKit -framework Metal -lobjc \
+            -o out/AnnibaleMetal \
+            k/tools/userland-driver/annibalemetal.m k/tools/userland-driver/annibaledrawable.m
+          cp ul/userland/src/gfx/metal_plugin.plist out/metal_plugin.plist
+          for f in out/libannibalemetal.dylib out/libannibale-sbmetal-experiment.dylib out/AnnibaleMetal; do
             codesign --force --sign - "$f"
             file "$f"
           done
@@ -144,5 +149,7 @@ jobs:
           name: userland-annibale
           path: |
             out/*.dylib
+            out/AnnibaleMetal
+            out/metal_plugin.plist
             ul/tools/mesa/rebase-26/README.md
           if-no-files-found: warn

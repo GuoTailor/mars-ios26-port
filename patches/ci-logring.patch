@@ -1,4 +1,6 @@
 diff --git a/osfmk/arm64/loader_return.c b/osfmk/arm64/loader_return.c
+--- a/osfmk/arm64/loader_return.c
++++ b/osfmk/arm64/loader_return.c
 @@ -33,9 +33,9 @@
   * recent part (a ring); room is left for what is appended on the way out (the kernel message
   * buffer, a panic's text). loader_log_linearize() puts the pieces in order before returning.

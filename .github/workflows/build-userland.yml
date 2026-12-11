@@ -85,6 +85,7 @@ jobs:
           export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
           python3 -m venv venv
           venv/bin/pip -q install mako pyyaml packaging "meson==1.12.1"
+          export PATH="$PWD/venv/bin:$PATH"
           curl -sL --fail -o mesa-26.2.5.tar.xz https://archive.mesa3d.org/mesa-26.2.5.tar.xz
           echo "794b3d1729075dae7ebd47c7283b7ca0cdb5dec668f7f11cc0a5d82f6138a0a5  mesa-26.2.5.tar.xz" | shasum -a 256 -c
           tar xJf mesa-26.2.5.tar.xz

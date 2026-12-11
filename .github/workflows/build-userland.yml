@@ -1,0 +1,147 @@
+name: build-userland
+
+# Builds the annibale Metal userland for iOS 26 arm64e from the public K90 sources
+# (iola1999/hackios-xnu-userland + hackios-xnu-kernel tools/userland-driver), patched for
+# mars (Adreno 660, build 23F84), plus libannibaleair from Mesa 26.2.5 with the K90
+# rebase-26 patch set. Artifacts are installed at /annibale/lib in the root image and
+# injected into SpringBoard/backboardd with boot-arg star_sbmetal=1.
+on:
+  workflow_dispatch:
+    inputs:
+      mesa:
+        description: "1: also build libannibaleair (Mesa 26.2.5)"
+        required: false
+        default: "1"
+
+permissions:
+  contents: read
+
+jobs:
+  userland:
+    runs-on: macos-15-intel
+    timeout-minutes: 150
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Get userland and kernel sources
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch k90-port https://github.com/iola1999/hackios-xnu-userland.git ul
+          git -C ul fetch --depth 1 origin ff4360323d22b10f922b494c8bfcff4fed2320bc
+          git -C ul checkout --detach ff4360323d22b10f922b494c8bfcff4fed2320bc
+          git clone --depth 1 --branch k90-port https://github.com/iola1999/hackios-xnu-kernel.git k
+          git -C k fetch --depth 1 origin f29b768341a4a2c121ba28f07b81d075ef720b8f
+          git -C k checkout --detach f29b768341a4a2c121ba28f07b81d075ef720b8f
+          git -C ul log --oneline -1
+          git -C k log --oneline -1
+          ls k/tools/userland-driver/annibalemetal.m k/tools/userland-driver/annibaledrawable.m
+          ls ul/userland/src/inject/sb_metal_experiment.m ul/userland/src/inject/sb_metal_registration_sequence.inc
+
+      - name: Patch for mars (Adreno 660, 23F84)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          m = pathlib.Path('ul/userland/src/inject/sb_metal_experiment.m')
+          s = m.read_text()
+          assert '"Adreno (TM) 830"' in s
+          s = s.replace('"Adreno (TM) 830"', '"Adreno (TM) 660"')
+          m.write_text(s)
+          inc = pathlib.Path('ul/userland/src/inject/sb_metal_registration_sequence.inc')
+          s = inc.read_text()
+          old = 'if (build && !strcmp(build, "23G90") && flag && !strcmp(flag, "1")) {'
+          assert old in s
+          s = s.replace(old, 'if (build && !strcmp(build, "23F84")) {')
+          inc.write_text(s)
+          print('patched backend name and build gate')
+          PY
+
+      - name: Build Metal dylibs
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          C=(xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -isysroot "$SDK")
+          "${C[@]}" -O1 -fno-objc-arc -dynamiclib -install_name /annibale/lib/libannibalemetal.dylib \
+            -framework Foundation -framework IOKit -framework Metal -lobjc \
+            -o out/libannibalemetal.dylib \
+            k/tools/userland-driver/annibalemetal.m k/tools/userland-driver/annibaledrawable.m
+          "${C[@]}" -Os -fno-objc-arc -dynamiclib -install_name /annibale/lib/libannibale-sbmetal-experiment.dylib \
+            -framework Foundation -framework Metal -framework UIKit -framework IOKit -lobjc \
+            -o out/libannibale-sbmetal-experiment.dylib \
+            ul/userland/src/inject/sb_metal_experiment.m
+          for f in out/libannibalemetal.dylib out/libannibale-sbmetal-experiment.dylib; do
+            codesign --force --sign - "$f"
+            file "$f"
+          done
+
+      - name: Build libannibaleair (Mesa 26.2.5)
+        if: ${{ github.event.inputs.mesa == '1' }}
+        run: |
+          set -euo pipefail
+          brew install gpatch bison flex ninja >/dev/null 2>&1 || brew install gpatch bison flex ninja
+          export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
+          python3 -m venv venv
+          venv/bin/pip -q install mako pyyaml packaging "meson==1.12.1"
+          curl -sL --fail -o mesa-26.2.5.tar.xz https://archive.mesa3d.org/mesa-26.2.5.tar.xz
+          echo "794b3d1729075dae7ebd47c7283b7ca0cdb5dec668f7f11cc0a5d82f6138a0a5  mesa-26.2.5.tar.xz" | shasum -a 256 -c
+          tar xJf mesa-26.2.5.tar.xz
+          for p in ul/tools/mesa/*.patch ul/tools/mesa/rebase-26/*.patch; do
+            gpatch -s --fuzz=0 --batch --no-backup-if-mismatch -d mesa-26.2.5 -p1 < "$p"
+          done
+          test -z "$(find mesa-26.2.5 -name '*.rej')"
+          rm -rf mesa-26.2.5/src/annibale-drm
+          cp -r ul/tools/mesa/annibale-drm mesa-26.2.5/src/annibale-drm
+          rm -rf mesa-26.2.5/src/compiler/air
+          cp -r ul/tools/mesa/air mesa-26.2.5/src/compiler/air
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          CLANG="$(xcrun --find clang)"; CLANGXX="$(xcrun --find clang++)"
+          AR="$(xcrun --find ar)"; RANLIB="$(xcrun --find ranlib)"; STRIP="$(xcrun --find strip)"
+          cat > cross.ini <<INI
+          [binaries]
+          bison = '$(brew --prefix bison)/bin/bison'
+          c = ['$CLANG', '-arch', 'arm64e', '-isysroot', '$SDK', '-miphoneos-version-min=26.0']
+          cpp = ['$CLANGXX', '-arch', 'arm64e', '-isysroot', '$SDK', '-miphoneos-version-min=26.0', '-fuse-cxa-atexit']
+          objc = ['$CLANG', '-arch', 'arm64e', '-isysroot', '$SDK', '-miphoneos-version-min=26.0']
+          ar = '$AR'
+          ranlib = '$RANLIB'
+          strip = '$STRIP'
+          pkg-config = '/usr/bin/false'
+
+          [host_machine]
+          system = 'darwin'
+          subsystem = 'ios'
+          cpu_family = 'aarch64'
+          cpu = 'arm64e'
+          endian = 'little'
+
+          [properties]
+          needs_exe_wrapper = true
+          INI
+          PATH="$PWD/venv/bin:$PATH" venv/bin/meson setup build mesa-26.2.5 --cross-file cross.ini \
+            --wrap-mode=nofallback --prefix=/annibale --libdir=lib --buildtype=release -Db_ndebug=true \
+            -Dplatforms= -Dgallium-drivers=softpipe,freedreno -Dfreedreno-kmds=msm -Dvulkan-drivers= \
+            -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dosmesa=true -Dllvm=disabled \
+            -Dshared-glapi=enabled -Dgles1=disabled -Dgles2=enabled -Dopengl=true \
+            -Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=enabled \
+            -Dvalgrind=disabled -Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= \
+            -Dgallium-va=disabled -Dlmsensors=disabled -Dbuild-tests=false
+          ninja -C build src/gallium/drivers/freedreno/libannibaleair.dylib
+          cp build/src/gallium/drivers/freedreno/libannibaleair.dylib out/libannibaleair.dylib
+          strip -x out/libannibaleair.dylib
+          install_name_tool -id /annibale/lib/libannibaleair.dylib out/libannibaleair.dylib
+          codesign --force --sign - out/libannibaleair.dylib
+          nm -gU out/libannibaleair.dylib | grep -c ' _rwa_' || true
+          file out/libannibaleair.dylib
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: userland-annibale
+          path: |
+            out/*.dylib
+            ul/tools/mesa/rebase-26/README.md
+          if-no-files-found: warn

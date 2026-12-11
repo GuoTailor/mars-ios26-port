@@ -55,7 +55,18 @@ jobs:
           assert old in s
           s = s.replace(old, 'if (build && !strcmp(build, "23F84")) {')
           inc.write_text(s)
-          print('patched backend name and build gate')
+          # The compression policy hardcodes a 23G90 QuartzCore offset and byte pattern;
+          # 23F84's QuartzCore differs. Skip the policy so registration can proceed.
+          pol = pathlib.Path('ul/userland/src/inject/sb_metal_compression_policy.inc')
+          pol.write_text(
+              '#include <ptrauth.h>\n'
+              'static BOOL prepare_uncompressed_policy(const char *want)\n'
+              '{\n'
+              '    fprintf(stderr, "sbmetal26: compression policy skipped (mars 23F84)\\n");\n'
+              '    (void)want;\n'
+              '    return YES;\n'
+              '}\n')
+          print('patched backend name, build gate, compression policy')
           PY
 
       - name: Build Metal dylibs

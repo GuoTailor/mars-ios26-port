@@ -658,3 +658,82 @@ ustacks_count=9 tname=*；晚段采样保证落在 ring 保留区），
 目标是看到 budd/激活状态：若 lockdownd 正常起来，观察
 Setup Assistant 是否渲染，或卡在 mobileactivationd
 （仍 brk "Migration failed."）。
+
+## 23. run28：libramrod stub 生效但 dyld 内崩（2026-12-10 20:05）
+
+run28（root16 + payload-ios26x，panic_after=1500）：budd 又被
+launchd/UserEventAgent 拉起（03:40:46 purplebuddy activities，
+03:41:19 budd pendingFollowUpItems），但 lsd 建库到 03:41 还在
+跑（clipserviced/passd/fitcored 都在 "Database was seeding"），
+SpringBoard 线程 0xd7 在晚段采样里仍停在
+mach_msg2_trap ← libdispatch ← libxpc 同步 reply ←
+CoreServices（与 run26 相同）。本轮窗口里 seeding 比 run27 慢
+（1 CPU + applog=2 的日志开销），没等到完成。
+
+lockdownd 变化：不再 dlopen abort，launch 后直接
+`P28FAULT: pid 450 addr 0x1005df300 pc 0x1865d879c lr 0x1865d85d8
+esr 92000006`，usertrap exc 1 code 1，xstat 11。fault 地址在
+lockdownd 自己的低 4GB 映射附近，pc 按 cache slide 算落在
+0x18014479c（dyld 区域，但 dyld 的 slide 与 cache 不同，
+符号化不可靠）。fp 链全在 0x1865d… 段。stub dylib 本身无外部
+引用（3 个纯函数，LC_DYLD_INFO_ONLY），它的 export 被 dyld 采用
+后才可能继续崩；也可能是 dyld 继续加载别的依赖时的问题。
+
+内核侧新增（CI 5b1657d，patches/ci-sbinject.patch）：
+star 内核本来就有 `kern.exec_inject` + `exec_inject_env()`
+（按程序名把库塞进 DYLD_INSERT_LIBRARIES），但本移植里没人填
+exec_inject_conf。补丁加 boot-arg `sb_inject=PATH`：SpringBoard
+启动时 env += PATH；并顺手把闲置的 star_sbmetal 路径默认值
+1→0（否则它会去插不存在的 /annibale/lib 库）。
+本地建了 root17 = root16 + /usr/lib/libhakmars-sb.dylib
+（arm64e、ld64.lld-14、手改 cpusubtype、ldid adhoc）：构造函数里
+按名字取 SBLockdownManager/SBSetupManager，枚举 ivar/方法写
+/dev/console，然后 swizzle `_setupActivationState`（按 ivar 名找
+activationState 偏移，写 2）和 `_setSetupRequiredReason:`（强制 0）；
+用 _dyld_register_func_for_add_image 兜底重试。root17 因多 2 块，
+rdres 变为 0x11A6AF000。
+payload-ios26y = 新内核 4f040c88（含 sb_inject）+ 该 cmdline。
+run29 正在跑，目标：确认注入是否被 dyld 接受（日志出现
+"hakmars-sb:" 行）以及激活/SetupAssistant 门是否被绕过。
+
+下一批候选改动（视 run29）：
+- loader_log 环形缓冲从 1MiB 加大（LOADER_LOG_SIZE 1.5MiB→4MiB），
+  长跑保留全部 ustacks；
+- cpus=4 试 SMP，加速 lsd 首次建库（当前 1 CPU 下 20+ 分钟）；
+- 若注入的库在 launch 时同 lockdownd 一样在 dyld 内崩，
+  则问题在 ld64.lld 产物/arm64e 处理，需要换构建方式或
+  改走内核路径（清 CS_RESTRICT / 直接 patch 方法）。
+
+## 24. LC_LOAD_DYLIB 内联成功；run40/41 与 lsd 建库瓶颈（2026-12-11 01:30）
+
+- run30–34：DYLD_INSERT_LIBRARIES、amfi_get_out_of_my_way、objc
+  trampolines 三个通道都静默失效（内核 env 行出现但 dyld 不载），放弃。
+- 决定性通道：直接改 SpringBoard Mach-O 加 LC_LOAD_DYLIB。头部仅剩
+  16B，做法是把 __TEXT 内 __text/__auth_stubs/__unwind_info 三个
+  section 在其 14KB 填充区里右移 56B，LC_LOAD_DYLIB 写 0x558，
+  所有 segment fileoff 保持页对齐。关键坑：LC_MAIN.entryoff 是
+  __TEXT 内文件偏移，必须一起 +56（0x568→0x5A0），否则 dyld 从原
+  偏移执行注入的路径字符串（run39：usertrap pc=base+0x568，
+  x8="/libhakmars-sb.dylib"）。同时随机化 LC_UUID、LC 版本清零，
+  用原 entitlements `ldid -S ... -Cadhoc` 重签。工具：
+  Temp/add_load_dylib_intext.py（备份 SpringBoard.orig-ios26）。
+- shim 必须由 Apple ld64 生成（arm64e + LC_DYLD_CHAINED_FIXUPS）；
+  lld 的 classic fixups 被 dyld 按 arm64e 解析会跳字符串。
+  CI build-shim.yml 用 `xcrun --sdk iphoneos clang
+  -target arm64e-apple-ios16.0 -dynamiclib -Wl,-undefined,dynamic_lookup
+  -Wl,-not_for_dyld_shared_cache` 构建并 adhoc 签名。
+- run40（root27 + payload-ios26ag，panic_after=300）：SpringBoard
+  真正进入 main，全程无 usertrap、无 pid 29 P28EXIT；hakmars-sb
+  构造函数执行并 swizzle `-[SBLockdownManager _setupActivationState]`
+  与 `-[SBSetupManager _setSetupRequiredReason:]`，但 5 分钟内这两个
+  方法都没有被调用。FBSystemShellInitialize 连 runningboard 后静默；
+  lsd 仍在登记 appex，panic_after 到期。截图仍只有 Apple logo。
+- run41（payload-ios26ah，panic_after=1200，ustacks at
+  600/750/900/1050）：1200s 时 lsd 仍在注册 `.appex`（最后一条
+  com.apple.iCloudQuotaUI.RemoteiCloudQuotaUI），budd 未启动，
+  激活 swizzle 仍未调用。loader log 环形缓冲把 ustacks 和
+  SpringBoard 中段日志全部覆盖，样本没留下。
+- 结论：当前首启瓶颈是 lsd 对 470 个 .appex + 82 个 .app 的首次
+  登记。计划 root28：`cp -al tree-build tree-trim` 后删全部 .appex
+  与 /private/var/staged_system_apps，再 mkapfs。root28 构建因宿主
+  内存低被后台管理终止，尚未完成（tree-trim 已生成，tree-build 未动）。

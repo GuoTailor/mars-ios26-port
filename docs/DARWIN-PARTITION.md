@@ -809,3 +809,44 @@ run29 正在跑，目标：确认注入是否被 dyld 接受（日志出现
   64MiB（本地重编 loader.efi，打包 out/mars27.hkub.gz）。
   下一步 run49：v4m → mars27 → payload（64MiB 内核，900s，
   ustacks_at=420）→ root28，拿完整生命周期日志。
+
+## 28. run49–50：64MiB 内核与 SpringBoard 退出的真正原因（2026-12-11 23:00）
+
+- 64MiB ring（345d60a）首次启动被 loader 拒绝：
+  `kernel and ramdisk overlap the resident image`。原因：内核
+  `loader_log[64MiB]` + `loader_log_scratch[63.75MiB]` 让 BSS 增长
+  ~128MiB，内核 PA 越过 resident 基址 0xfc000000。改 16MiB ring
+  （c24fa04）：内核 PA f7004000..fad4c000，resident 0xfc000000，
+  余量约 18MiB。
+- run49 脚本 bug：`oem run` 后 loader 尚未跳转，3 秒轮询第一拍就
+  误判“loader 返回”，取到空日志；run50 改为先等 loader 消失再等
+  返回。
+- run50（16MiB 环，900s，无 touch，root28）：完整日志 14.8 万行。
+  16MiB 环覆盖约 9 分钟（16:23:04–16:32:14），head 256KiB 覆盖
+  16:02–16:18:34，中段 4.5 分钟仍丢。
+- **SpringBoard 退出原因**（决定性）：
+  `SpringBoard[29] [SystemShell] checkin started` →
+  `checkIn(first): (waits for migration:YES)` →
+  backboardd[146] `[DataMigrationCheckIn] unknown system shell` →
+  `checkIn(first): exiting due to XPC error` → pid 29 退出（xstat 0）。
+  判定函数（zword 反编译）：
+  `-[BKSystemShellSentinel auditTokenRepresentsSystemApp:]` 只查
+  `_lock_pidToClient`——进程必须先连上
+  `com.apple.backboard.system-app-server` 完成
+  “System shell connected” 注册，DataMigrationCheckIn 才认。
+- 为什么没注册：backboardd 第一次实例 pid 61 在 16:18:30 连
+  runningboardd 后停在同步 handshake（日志最后一行
+  `Creating connection to com.apple.runningboard`），runningboardd
+  直到 16:23:22 才处理第一个 handshake——被 lsd 建库阻塞约 4.5 分钟。
+  backboardd 61 随后被重启为 pid 146（16:23:07 起日志），
+  SpringBoard 29 的注册随旧实例丢失。
+- 自愈：launchd 重启 SpringBoard 为 pid 431（16:26:38），它与
+  backboardd 146 完成 `System shell connected: SpringBoard.431`，
+  checkIn 通过；migrationpluginwrapper 运行，16:26:53
+  `setSystemAppMigrationComplete`；Control Center 模块开始加载。
+  panic 时（16:32）SpringBoard 431 仍在启动，截图仍是 Apple logo。
+- 结论：启动慢的根链是 lsd 建库 → runningboardd 阻塞 →
+  backboardd/SpringBoard 握手失败与重启（约 8 分钟），而不是 CPU
+  数量。持久化 `/private/var`（lsd 库只建一次）仍是主解。
+- run51（进行中）：panic_after=1800，无 touch，看 SpringBoard 431
+  能否走完启动到锁屏。

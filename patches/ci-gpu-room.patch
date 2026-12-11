@@ -1,0 +1,23 @@
+--- a/bsd/dev/star/annibale_adreno.c	2026-12-12 07:15:06.458401965 +0800
++++ b/bsd/dev/star/annibale_adreno.c	2026-12-12 07:15:06.468187934 +0800
+@@ -3923,6 +3923,9 @@
+  * Linux's a6xx_submit puts them in the ring. Returns the submission's number; 0: the ring is
+  * full and the core is not reading it.
+  */
++void annibale_gpu_report(const char *why);
++bool annibale_gpu_recover(void);
++
+ uint32_t
+ annibale_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
+ {
+@@ -3936,6 +3939,10 @@
+ 		sleep_us(100);
+ 	}
+ 	if (room < wanted) {
++		/* mars: the ring did not drain: say what the core and its SMMU context hold, and
++		 * reset the core if gpu_recover=1, so a fault storm does not take the machine down. */
++		annibale_gpu_report("ring full");
++		(void)annibale_gpu_recover();
+ 		return 0;
+ 	}
+ 	gpu_times();

@@ -1,0 +1,19 @@
+--- a/bsd/dev/star/annibale_adreno.c
++++ b/bsd/dev/star/annibale_adreno.c
+@@ -2059,8 +2059,14 @@
+ 	    "touched before)");
+ 	get(&pdc, "gpu_enable", PDC_GPU_ENABLE);
+ 	get(&pdc, "gpu_seq_start_addr", PDC_GPU_SEQ_START_ADDR);
+-	put(&pdc, "gpu_seq_start_addr", PDC_GPU_SEQ_START_ADDR, 0);
+-	put(&pdc, "gpu_enable", PDC_GPU_ENABLE, 0x80000001);
++	/* Bring-up: gpu_pdc=0 leaves the sequencer disabled. Its power transitions are a suspect in
++	 * the loader's USB dying about a minute into the run, when the GPU first idles. */
++	uint32_t pdc_on = 1;
++	PE_parse_boot_argn("gpu_pdc", &pdc_on, sizeof(pdc_on));
++	if (pdc_on) {
++		put(&pdc, "gpu_seq_start_addr", PDC_GPU_SEQ_START_ADDR, 0);
++		put(&pdc, "gpu_enable", PDC_GPU_ENABLE, 0x80000001);
++	}
+ 	get(&pdc, "gpu_enable", PDC_GPU_ENABLE);
+ 
+ 	announce("give the GMU's RPMh channel its sleep and wake program (rscc, 0x3de0000), unless it has it");

@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/star/annibale_adreno.c b/bsd/dev/star/annibale_adreno.c
-index c75836e..a430b6e 100644
+index c75836e..2e993e8 100644
 --- a/bsd/dev/star/annibale_adreno.c
 +++ b/bsd/dev/star/annibale_adreno.c
 @@ -95,6 +95,7 @@
@@ -27,7 +27,48 @@ index c75836e..a430b6e 100644
  static void gpu_block_stop(void);
  
  /*
-@@ -3675,6 +3679,98 @@ attach_gpu_completion_irq(void)
+@@ -3564,10 +3568,28 @@ annibale_gpu_map(uint64_t address, uint64_t phys, bool read_only)
+ 	return space_map(&core_space, address, phys, PTE_CORE | (read_only ? PTE_READ_ONLY : 0));
+ }
+ 
++/*
++ * The SMMU's copies of the tables, dropped: a buffer mapped while the core runs is at an address
++ * the SMMU may have looked up before -- a stale entry, or the absence of one -- and a lookup that
++ * finds nothing is a fault the core may not come back from. Linux's qcom SMMU driver invalidates
++ * after every map for the same reason.
++ */
++static void
++smmu_tlb_invalidate(void)
++{
++	uint32_t context = smmu_context(&core_space);
++
++	wr(smmu.base + context + SMMU_CB_TLBIASID, core_space.context);
++	wr(smmu.base + context + SMMU_CB_TLBSYNC, 1);
++	for (int i = 0; i < 1000 && (rd(smmu.base + context + SMMU_CB_TLBSTATUS) & 1); i++) {
++	}
++}
++
+ bool
+ annibale_gpu_mapped(void)
+ {
+ 	space_commit(&core_space);
++	smmu_tlb_invalidate();
+ 	return true;
+ }
+ 
+@@ -3580,10 +3602,7 @@ annibale_gpu_unmap(uint64_t address, uint64_t size)
+ 		space_map(&core_space, address + offset, 0, 0);
+ 	}
+ 	space_commit(&core_space);
+-	wr(smmu.base + context + SMMU_CB_TLBIASID, core_space.context);
+-	wr(smmu.base + context + SMMU_CB_TLBSYNC, 1);
+-	for (int i = 0; i < 1000 && (rd(smmu.base + context + SMMU_CB_TLBSTATUS) & 1); i++) {
+-	}
++	smmu_tlb_invalidate();
+ 	return true;
+ }
+ 
+@@ -3675,6 +3694,98 @@ attach_gpu_completion_irq(void)
  	}
  }
  
@@ -126,7 +167,7 @@ index c75836e..a430b6e 100644
  uint32_t
  annibale_gpu_last(void)
  {
-@@ -3923,20 +4019,39 @@ star_gpu_speed_tick(void)
+@@ -3923,20 +4034,39 @@ star_gpu_speed_tick(void)
   * Linux's a6xx_submit puts them in the ring. Returns the submission's number; 0: the ring is
   * full and the core is not reading it.
   */
@@ -171,7 +212,7 @@ index c75836e..a430b6e 100644
  	}
  	gpu_times();
  	star_gpu_speed_tick();
-@@ -3965,26 +4080,84 @@ annibale_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t c
+@@ -3965,26 +4095,84 @@ annibale_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t c
  	ring(0);
  	ring(gpu_fence);
  	ring_send();
@@ -204,10 +245,6 @@ index c75836e..a430b6e 100644
 +	{
 +		uint32_t n = RING_WORDS < 256 ? RING_WORDS : 256;
 +		uint32_t from = (ring_at + RING_WORDS - n) % RING_WORDS;
-+
-+		for (uint32_t i = 0; i < n; i += 8) {
-+			char line[128];
-+			int off = snprintf(line, sizeof(line), "adreno: gpu:   ring %u:", (from + i) % RING_WORDS);
  
 -	printf("adreno: gpu: %s: submission %u is the last, the core has done %u; ring: read up to %u, written up to %u; status "
 -	    "%#x, interrupts %#x; command processor: fault %#x, interrupts %#x, protection %#x\n", why, gpu_fence,
@@ -217,6 +254,10 @@ index c75836e..a430b6e 100644
 -	printf("adreno: gpu:   in the first command buffer at %#llx, %u words to go; in the second at %#llx, %u to go\n",
 -	    (uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE), rd(gpu.base + CP_IB1_REM_SIZE),
 -	    (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE), rd(gpu.base + CP_IB2_REM_SIZE));
++		for (uint32_t i = 0; i < n; i += 8) {
++			char line[128];
++			int off = snprintf(line, sizeof(line), "adreno: gpu:   ring %u:", (from + i) % RING_WORDS);
++
 +			for (uint32_t j = 0; j < 8 && off > 0 && (size_t)off < sizeof(line) - 12; j++) {
 +				off += snprintf(line + off, sizeof(line) - (size_t)off, " %08x",
 +				    ((volatile uint32_t *)core_ring.memory)[(from + i + j) % RING_WORDS]);
@@ -268,7 +309,7 @@ index c75836e..a430b6e 100644
  	}
  }
  
-@@ -4419,6 +4592,7 @@ annibale_adreno_init(void)
+@@ -4419,6 +4607,7 @@ annibale_adreno_init(void)
  			}
  			attach_gpu_completion_irq();
  			AnnibaleGPUStartReal();

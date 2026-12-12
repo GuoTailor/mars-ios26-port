@@ -1,6 +1,6 @@
 --- a/bsd/dev/star/annibale_ufshc.c
 +++ b/bsd/dev/star/annibale_ufshc.c
-@@ -772,3 +772,349 @@
+@@ -772,3 +772,377 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -200,6 +200,16 @@
 +#define GCC_UFS_PHY_PHY_AUX_CMD 0x770a0 /* the aux RCG's command register: update bit 0 */
 +#define GCC_UFS_PHY_PHY_AUX_CFG 0x770a4 /* src [10:8], divider [4:0] as 2*div-1 */
 +
++/* The PHY's own soft reset is not in the PHY: it is the UFS host controller's REG_UFS_CFG1
++ * bit 1 (Linux's UFS_PHY_SOFT_RESET, ufs-qcom.h), and the device tree gives the PHY that
++ * reset (<&ufs_mem_hc 0>). Linux asserts it around qmp_ufs_init_registers and deasserts it
++ * before the serdes start. A PHY held in that reset takes no register writes and never
++ * comes ready. */
++#define UFSHC_BASE          0x1d84000ULL
++#define UFSHC_SIZE          0x3000
++#define UFSHC_REG_CFG1      0xdc
++#define UFSHC_PHY_SOFT_RESET 0x2u
++
 +/* The UFS PHY's power domain: the UFS host node's power-domains in the device tree, which
 + * Linux's genpd powers before the PHY is touched. U-Boot's device model does the same through
 + * qcom_power (clock-qcom.c): clear SW_COLLAPSE, poll the status for POWER_UP_COMPLETE or
@@ -283,7 +293,7 @@
 +void
 +annibale_ufsphy_probe(void)
 +{
-+	volatile uint32_t *pcs, *serdes;
++	volatile uint32_t *pcs, *serdes, *ufshc;
 +	uint32_t ready = 0;
 +	int ms;
 +
@@ -295,12 +305,24 @@
 +	ufsphy_gcc_on();
 +	pcs = (volatile uint32_t *)(ufsphy_base + UFS_PHY_PCS);
 +	serdes = (volatile uint32_t *)(ufsphy_base + UFS_PHY_SERDES);
++	ufshc = (volatile uint32_t *)ml_io_map_unmappable(UFSHC_BASE, UFSHC_SIZE, VM_WIMG_DEFAULT);
 +	ufsphy_log("ufsphy: at %llx: PWR %x, SW_RESET %x, START %x, READY %x, serdes 178 %x (before)\n",
 +	    UFS_PHY_BASE, pcs[UFS_PHY_REG_PWR / 4], pcs[UFS_PHY_REG_SW_RESET / 4],
 +	    pcs[UFS_PHY_REG_START / 4], pcs[UFS_PHY_REG_READY / 4], serdes[0x178 / 4]);
++	if (ufshc == 0) {
++		ufsphy_log("ufsphy: no mapping for the UFS controller; its PHY soft reset stays as it is\n");
++	} else {
++		ufsphy_log("ufsphy: ufshc cfg1 %x (before), PHY soft reset %s\n", ufshc[UFSHC_REG_CFG1 / 4],
++		    (ufshc[UFSHC_REG_CFG1 / 4] & UFSHC_PHY_SOFT_RESET) ? "asserted" : "released");
++	}
 +
 +	pcs[UFS_PHY_REG_PWR / 4] |= UFS_PHY_SW_PWRDN;
 +	__builtin_arm_dsb(15);
++	if (ufshc != 0) {
++		ufshc[UFSHC_REG_CFG1 / 4] |= UFSHC_PHY_SOFT_RESET;
++		__builtin_arm_dsb(15);
++		IOSleep(1);
++	}
 +	ufsphy_write(UFS_PHY_SERDES, sm8350_ufsphy_serdes, sizeof(sm8350_ufsphy_serdes) / sizeof(sm8350_ufsphy_serdes[0]));
 +	ufsphy_write(UFS_PHY_SERDES, sm8350_ufsphy_hs_b_serdes,
 +	    sizeof(sm8350_ufsphy_hs_b_serdes) / sizeof(sm8350_ufsphy_hs_b_serdes[0]));
@@ -309,6 +331,12 @@
 +	ufsphy_write(UFS_PHY_RX, sm8350_ufsphy_rx, sizeof(sm8350_ufsphy_rx) / sizeof(sm8350_ufsphy_rx[0]));
 +	ufsphy_write(UFS_PHY_RX + 0x400, sm8350_ufsphy_rx, sizeof(sm8350_ufsphy_rx) / sizeof(sm8350_ufsphy_rx[0]));
 +	ufsphy_write(UFS_PHY_PCS, sm8350_ufsphy_pcs, sizeof(sm8350_ufsphy_pcs) / sizeof(sm8350_ufsphy_pcs[0]));
++	if (ufshc != 0) {
++		ufshc[UFSHC_REG_CFG1 / 4] &= ~UFSHC_PHY_SOFT_RESET;
++		__builtin_arm_dsb(15);
++		IOSleep(1);             /* the ref clocks, voltage and current settle before the serdes start */
++		ufsphy_log("ufsphy: ufshc cfg1 %x (the PHY reset released)\n", ufshc[UFSHC_REG_CFG1 / 4]);
++	}
 +
 +	pcs[UFS_PHY_REG_SW_RESET / 4] &= ~UFS_PHY_SW_RESET;
 +	__builtin_arm_dsb(15);

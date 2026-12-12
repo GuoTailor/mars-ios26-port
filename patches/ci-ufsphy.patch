@@ -1,6 +1,6 @@
 --- a/bsd/dev/star/annibale_ufshc.c
 +++ b/bsd/dev/star/annibale_ufshc.c
-@@ -772,3 +772,285 @@
+@@ -772,3 +772,349 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -192,6 +192,60 @@
 +#define GCC_UFS_PHY_PHY_AUX_CLK 0x7709c
 +#define GCC_UFS_PHY_PHY_AUX_CMD_RCGR 0x770a0
 +#define GCC_UFS_CLKREF      0x8c000     /* GCC_UFS_1_CLKREF_EN, bit 0 (bring-up note in docs) */
++#define GCC_UFS_PHY_GDSC    0x77004     /* UFS_PHY_GDSC: SW_COLLAPSE bit 0, 1 = collapsed */
++#define GCC_UFS_PHY_GDSC_STATUS 0x77008 /* the GDSC's status: PWR_ON bit 31, POWER_UP_COMPLETE bit 16 */
++#define GCC_GDSC_SW_COLLAPSE    0x1u
++#define GCC_GDSC_POWER_UP_COMPLETE 0x00010000u
++#define GCC_GDSC_PWR_ON     0x80000000u
++#define GCC_UFS_PHY_PHY_AUX_CMD 0x770a0 /* the aux RCG's command register: update bit 0 */
++#define GCC_UFS_PHY_PHY_AUX_CFG 0x770a4 /* src [10:8], divider [4:0] as 2*div-1 */
++
++/* The UFS PHY's power domain: the UFS host node's power-domains in the device tree, which
++ * Linux's genpd powers before the PHY is touched. U-Boot's device model does the same through
++ * qcom_power (clock-qcom.c): clear SW_COLLAPSE, poll the status for POWER_UP_COMPLETE or
++ * PWR_ON. Without it the PHY has no power and never comes ready. */
++static void
++ufsphy_gdsc_on(volatile uint32_t *gcc)
++{
++	uint32_t status = 0;
++	int ms;
++
++	ufsphy_log("ufsphy: gdsc before: CTL %x, STATUS %x\n",
++	    gcc[GCC_UFS_PHY_GDSC / 4], gcc[GCC_UFS_PHY_GDSC_STATUS / 4]);
++	gcc[GCC_UFS_PHY_GDSC / 4] &= ~GCC_GDSC_SW_COLLAPSE;
++	__builtin_arm_dsb(15);
++	for (ms = 0; ms < 200; ms += 1) {
++		status = gcc[GCC_UFS_PHY_GDSC_STATUS / 4];
++		if (status & (GCC_GDSC_POWER_UP_COMPLETE | GCC_GDSC_PWR_ON)) {
++			break;
++		}
++		IOSleep(1);
++	}
++	ufsphy_log("ufsphy: gdsc on: %s after %d ms: CTL %x, STATUS %x\n",
++	    (status & (GCC_GDSC_POWER_UP_COMPLETE | GCC_GDSC_PWR_ON)) ? "on" : "NOT ON", ms,
++	    gcc[GCC_UFS_PHY_GDSC / 4], status);
++}
++
++/* The PHY's ref_aux clock: gcc_ufs_phy_phy_aux_clk_src in Linux's gcc driver, whose only
++ * parent is CXO (source 0) and whose 19.2 MHz entry divides by 1 (2*1-1 = 1). The gate was
++ * enabled above; the root itself was never programmed. */
++static void
++ufsphy_aux_rcg_on(volatile uint32_t *gcc)
++{
++	int ms;
++
++	gcc[GCC_UFS_PHY_PHY_AUX_CFG / 4] = 1u;
++	__builtin_arm_dsb(15);
++	gcc[GCC_UFS_PHY_PHY_AUX_CMD / 4] |= 1u;
++	for (ms = 0; ms < 10; ms += 1) {
++		if (!(gcc[GCC_UFS_PHY_PHY_AUX_CMD / 4] & 1u)) {
++			break;
++		}
++		IOSleep(1);
++	}
++	ufsphy_log("ufsphy: aux rcg: CMD %x, CFG %x\n",
++	    gcc[GCC_UFS_PHY_PHY_AUX_CMD / 4], gcc[GCC_UFS_PHY_PHY_AUX_CFG / 4]);
++}
 +
 +static void
 +ufsphy_gcc_on(void)
@@ -218,15 +272,18 @@
 +	}
 +	gcc[GCC_UFS_CLKREF / 4] |= 1u;          /* the reference clock buffer */
 +	__builtin_arm_dsb(15);
-+	ufsphy_log("ufsphy: gcc on: BCR %x, AXI %x, AHB %x, UNIPRO %x, AUX %x, CLKREF %x\n",
++	ufsphy_gdsc_on(gcc);
++	ufsphy_aux_rcg_on(gcc);
++	ufsphy_log("ufsphy: gcc on: BCR %x, AXI %x, AHB %x, UNIPRO %x, AUX %x, CLKREF %x, GDSC %x/%x\n",
 +	    gcc[GCC_UFS_PHY_BCR / 4], gcc[GCC_UFS_PHY_AXI_CLK / 4], gcc[GCC_UFS_PHY_AHB_CLK / 4],
-+	    gcc[GCC_UFS_PHY_UNIPRO_CORE_CLK / 4], gcc[GCC_UFS_PHY_PHY_AUX_CLK / 4], gcc[GCC_UFS_CLKREF / 4]);
++	    gcc[GCC_UFS_PHY_UNIPRO_CORE_CLK / 4], gcc[GCC_UFS_PHY_PHY_AUX_CLK / 4], gcc[GCC_UFS_CLKREF / 4],
++	    gcc[GCC_UFS_PHY_GDSC / 4], gcc[GCC_UFS_PHY_GDSC_STATUS / 4]);
 +}
 +
 +void
 +annibale_ufsphy_probe(void)
 +{
-+	volatile uint32_t *pcs;
++	volatile uint32_t *pcs, *serdes;
 +	uint32_t ready = 0;
 +	int ms;
 +
@@ -237,9 +294,10 @@
 +	}
 +	ufsphy_gcc_on();
 +	pcs = (volatile uint32_t *)(ufsphy_base + UFS_PHY_PCS);
-+	ufsphy_log("ufsphy: at %llx: PWR %x, SW_RESET %x, START %x, READY %x (before)\n", UFS_PHY_BASE,
-+	    pcs[UFS_PHY_REG_PWR / 4], pcs[UFS_PHY_REG_SW_RESET / 4], pcs[UFS_PHY_REG_START / 4],
-+	    pcs[UFS_PHY_REG_READY / 4]);
++	serdes = (volatile uint32_t *)(ufsphy_base + UFS_PHY_SERDES);
++	ufsphy_log("ufsphy: at %llx: PWR %x, SW_RESET %x, START %x, READY %x, serdes 178 %x (before)\n",
++	    UFS_PHY_BASE, pcs[UFS_PHY_REG_PWR / 4], pcs[UFS_PHY_REG_SW_RESET / 4],
++	    pcs[UFS_PHY_REG_START / 4], pcs[UFS_PHY_REG_READY / 4], serdes[0x178 / 4]);
 +
 +	pcs[UFS_PHY_REG_PWR / 4] |= UFS_PHY_SW_PWRDN;
 +	__builtin_arm_dsb(15);
@@ -264,15 +322,21 @@
 +		}
 +		IOSleep(10);
 +	}
-+	ufsphy_log("ufsphy: %s after %d ms: READY %x, PWR %x, START %x\n", ready ? "READY" : "NOT READY", ms,
-+	    pcs[UFS_PHY_REG_READY / 4], pcs[UFS_PHY_REG_PWR / 4], pcs[UFS_PHY_REG_START / 4]);
++	ufsphy_log("ufsphy: %s after %d ms: READY %x, PWR %x, START %x, serdes 178 %x, PCS 184 %x, 188 %x\n",
++	    ready ? "READY" : "NOT READY", ms, pcs[UFS_PHY_REG_READY / 4], pcs[UFS_PHY_REG_PWR / 4],
++	    pcs[UFS_PHY_REG_START / 4], serdes[0x178 / 4], pcs[0x184 / 4], pcs[0x188 / 4]);
 +
 +	/*
-+	 * U-Boot's sequence sets SW_PWRDN and never clears it; Linux clears it before the serdes
-+	 * start. If the first try did not come ready, take it out of power-down and look again.
++	 * A pulse on the PCS's own reset, then the serdes start again: the probe tells a reset
++	 * latch from a clock or power problem. Linux does not do this; a READY after it would mean
++	 * the first sequence had left a stale latch.
 +	 */
 +	if (!ready) {
-+		pcs[UFS_PHY_REG_PWR / 4] &= ~UFS_PHY_SW_PWRDN;
++		pcs[UFS_PHY_REG_SW_RESET / 4] |= UFS_PHY_SW_RESET;
++		__builtin_arm_dsb(15);
++		IOSleep(1);
++		pcs[UFS_PHY_REG_SW_RESET / 4] &= ~UFS_PHY_SW_RESET;
++		pcs[UFS_PHY_REG_START / 4] |= UFS_PHY_SERDES_START;
 +		__builtin_arm_dsb(15);
 +		for (ms = 0; ms < 2000; ms += 10) {
 +			ready = pcs[UFS_PHY_REG_READY / 4] & UFS_PHY_PCS_READY;
@@ -281,9 +345,9 @@
 +			}
 +			IOSleep(10);
 +		}
-+		ufsphy_log("ufsphy: after SW_PWRDN cleared: %s after %d ms: READY %x, PWR %x, START %x\n",
++		ufsphy_log("ufsphy: after a SW_RESET pulse: %s after %d ms: READY %x, PWR %x, START %x, serdes 178 %x\n",
 +		    ready ? "READY" : "NOT READY", ms, pcs[UFS_PHY_REG_READY / 4], pcs[UFS_PHY_REG_PWR / 4],
-+		    pcs[UFS_PHY_REG_START / 4]);
++		    pcs[UFS_PHY_REG_START / 4], serdes[0x178 / 4]);
 +	}
 +}
 --- a/bsd/dev/star/annibale_ufshc.h

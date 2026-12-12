@@ -1,6 +1,6 @@
 --- a/bsd/dev/star/annibale_ufshc.c
 +++ b/bsd/dev/star/annibale_ufshc.c
-@@ -772,3 +772,219 @@
+@@ -772,3 +772,285 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -177,6 +177,52 @@
 +	__builtin_arm_dsb(15);
 +}
 +
++/*
++ * The GCC side of the UFS PHY: its gates (U-Boot's clock-sm8350.c has the same offsets) and the
++ * block reset. Without the PHY aux clock the PHY cannot lock -- which is what "NOT READY" with
++ * the tables written looks like. The register values are logged before anything is written.
++ */
++#define GCC_BASE            0x100000ULL
++#define GCC_UFS_PHY_BCR     0x77000     /* block reset: 0 out of reset */
++#define GCC_UFS_PHY_AXI_CLK 0x77010
++#define GCC_UFS_PHY_AHB_CLK 0x77018
++#define GCC_UFS_PHY_TX_SYMBOL_0_CLK 0x7701c
++#define GCC_UFS_PHY_RX_SYMBOL_0_CLK 0x77020
++#define GCC_UFS_PHY_UNIPRO_CORE_CLK 0x7705c
++#define GCC_UFS_PHY_PHY_AUX_CLK 0x7709c
++#define GCC_UFS_PHY_PHY_AUX_CMD_RCGR 0x770a0
++#define GCC_UFS_CLKREF      0x8c000     /* GCC_UFS_1_CLKREF_EN, bit 0 (bring-up note in docs) */
++
++static void
++ufsphy_gcc_on(void)
++{
++	volatile uint32_t *gcc = (volatile uint32_t *)ml_io_map_unmappable(GCC_BASE, 0x200000, VM_WIMG_DEFAULT);
++	static const uint32_t gates[] = {
++		GCC_UFS_PHY_AXI_CLK, GCC_UFS_PHY_AHB_CLK, GCC_UFS_PHY_TX_SYMBOL_0_CLK, GCC_UFS_PHY_RX_SYMBOL_0_CLK,
++		GCC_UFS_PHY_UNIPRO_CORE_CLK, GCC_UFS_PHY_PHY_AUX_CLK,
++	};
++
++	if (gcc == 0) {
++		ufsphy_log("ufsphy: no mapping for GCC\n");
++		return;
++	}
++	ufsphy_log("ufsphy: gcc: BCR %x, AXI %x, AHB %x, UNIPRO %x, AUX %x, RCGR %x/%x/%x/%x/%x, CLKREF %x\n",
++	    gcc[GCC_UFS_PHY_BCR / 4], gcc[GCC_UFS_PHY_AXI_CLK / 4], gcc[GCC_UFS_PHY_AHB_CLK / 4],
++	    gcc[GCC_UFS_PHY_UNIPRO_CORE_CLK / 4], gcc[GCC_UFS_PHY_PHY_AUX_CLK / 4],
++	    gcc[GCC_UFS_PHY_PHY_AUX_CMD_RCGR / 4], gcc[GCC_UFS_PHY_PHY_AUX_CMD_RCGR / 4 + 1],
++	    gcc[GCC_UFS_PHY_PHY_AUX_CMD_RCGR / 4 + 2], gcc[GCC_UFS_PHY_PHY_AUX_CMD_RCGR / 4 + 3],
++	    gcc[GCC_UFS_PHY_PHY_AUX_CMD_RCGR / 4 + 4], gcc[GCC_UFS_CLKREF / 4]);
++	gcc[GCC_UFS_PHY_BCR / 4] = 0;           /* out of reset */
++	for (size_t i = 0; i < sizeof(gates) / sizeof(gates[0]); i++) {
++		gcc[gates[i] / 4] |= 1u;        /* the branch's CLK_EN bit */
++	}
++	gcc[GCC_UFS_CLKREF / 4] |= 1u;          /* the reference clock buffer */
++	__builtin_arm_dsb(15);
++	ufsphy_log("ufsphy: gcc on: BCR %x, AXI %x, AHB %x, UNIPRO %x, AUX %x, CLKREF %x\n",
++	    gcc[GCC_UFS_PHY_BCR / 4], gcc[GCC_UFS_PHY_AXI_CLK / 4], gcc[GCC_UFS_PHY_AHB_CLK / 4],
++	    gcc[GCC_UFS_PHY_UNIPRO_CORE_CLK / 4], gcc[GCC_UFS_PHY_PHY_AUX_CLK / 4], gcc[GCC_UFS_CLKREF / 4]);
++}
++
 +void
 +annibale_ufsphy_probe(void)
 +{
@@ -189,6 +235,7 @@
 +		ufsphy_log("ufsphy: no mapping for the PHY at %llx\n", UFS_PHY_BASE);
 +		return;
 +	}
++	ufsphy_gcc_on();
 +	pcs = (volatile uint32_t *)(ufsphy_base + UFS_PHY_PCS);
 +	ufsphy_log("ufsphy: at %llx: PWR %x, SW_RESET %x, START %x, READY %x (before)\n", UFS_PHY_BASE,
 +	    pcs[UFS_PHY_REG_PWR / 4], pcs[UFS_PHY_REG_SW_RESET / 4], pcs[UFS_PHY_REG_START / 4],
@@ -219,6 +266,25 @@
 +	}
 +	ufsphy_log("ufsphy: %s after %d ms: READY %x, PWR %x, START %x\n", ready ? "READY" : "NOT READY", ms,
 +	    pcs[UFS_PHY_REG_READY / 4], pcs[UFS_PHY_REG_PWR / 4], pcs[UFS_PHY_REG_START / 4]);
++
++	/*
++	 * U-Boot's sequence sets SW_PWRDN and never clears it; Linux clears it before the serdes
++	 * start. If the first try did not come ready, take it out of power-down and look again.
++	 */
++	if (!ready) {
++		pcs[UFS_PHY_REG_PWR / 4] &= ~UFS_PHY_SW_PWRDN;
++		__builtin_arm_dsb(15);
++		for (ms = 0; ms < 2000; ms += 10) {
++			ready = pcs[UFS_PHY_REG_READY / 4] & UFS_PHY_PCS_READY;
++			if (ready) {
++				break;
++			}
++			IOSleep(10);
++		}
++		ufsphy_log("ufsphy: after SW_PWRDN cleared: %s after %d ms: READY %x, PWR %x, START %x\n",
++		    ready ? "READY" : "NOT READY", ms, pcs[UFS_PHY_REG_READY / 4], pcs[UFS_PHY_REG_PWR / 4],
++		    pcs[UFS_PHY_REG_START / 4]);
++	}
 +}
 --- a/bsd/dev/star/annibale_ufshc.h
 +++ b/bsd/dev/star/annibale_ufshc.h

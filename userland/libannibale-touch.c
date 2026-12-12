@@ -114,8 +114,8 @@ static void (*hid_event_set_int)(IOHIDEventRef, uint32_t, CFIndex);
 #define EDGE_TOP        (16.0 / 812)
 #define EDGE_BOTTOM     (34.0 / 812)
 
-/* The lines go to the unified log (what the port's loader log shows, as os_log lines) and to
- * stderr. fd 2 of a launchd job is usually /dev/null; the unified log is the one that is read. */
+/* The lines go to the unified log, which is what the port's loader log shows. Not to stderr:
+ * backboardd's fd 2 is the kernel console, and a write there can block the calling thread. */
 static os_log_t log_handle;
 
 static void
@@ -132,7 +132,6 @@ say(const char *format, ...)
 		n = (int)sizeof(line) - 1;
 	}
 	if (n > 0) {
-		write(2, line, (size_t)n);
 		if (log_handle == NULL) {
 			log_handle = os_log_create("annibale", "input");
 		}
@@ -453,6 +452,7 @@ input_thread(__unused void *arg)
 	}
 	say("annibale: input: %s is open\n", ANNIBALE_TOUCH_DEVICE);
 	sleep(3);                       /* let backboardd get as far as starting its event server */
+	say("annibale: input: making the HID client now\n");
 	for (unsigned i = 0; screen == NULL && i < sizeof(types) / sizeof(types[0]); i++) {
 		say("annibale: input: making a HID client of type %d\n", types[i]);
 		client = hid_client_create(NULL, types[i], NULL);

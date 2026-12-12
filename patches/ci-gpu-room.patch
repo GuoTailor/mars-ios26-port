@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/star/annibale_adreno.c b/bsd/dev/star/annibale_adreno.c
-index c75836e..13c6b74 100644
+index c75836e..5c3627a 100644
 --- a/bsd/dev/star/annibale_adreno.c
 +++ b/bsd/dev/star/annibale_adreno.c
 @@ -3923,6 +3923,9 @@ star_gpu_speed_tick(void)
@@ -30,7 +30,7 @@ index c75836e..13c6b74 100644
  	}
  	gpu_times();
  	star_gpu_speed_tick();
-@@ -3982,6 +3994,19 @@ annibale_gpu_report(const char *why)
+@@ -3982,6 +3994,18 @@ annibale_gpu_report(const char *why)
  	printf("adreno: gpu:   in the first command buffer at %#llx, %u words to go; in the second at %#llx, %u to go\n",
  	    (uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE), rd(gpu.base + CP_IB1_REM_SIZE),
  	    (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE), rd(gpu.base + CP_IB2_REM_SIZE));
@@ -44,8 +44,7 @@ index c75836e..13c6b74 100644
 +			off += snprintf(line + off, sizeof(line) - (size_t)off, " %08x",
 +			    ((volatile uint32_t *)core_ring.memory)[(at + i) % RING_WORDS]);
 +		}
-+		printf("%s
-+", line);
++		printf("%s\n", line);
 +	}
  	step = 0;
  	if (space_faulted(&core_space)) {

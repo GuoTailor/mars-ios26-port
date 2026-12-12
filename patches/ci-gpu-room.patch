@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/star/annibale_adreno.c b/bsd/dev/star/annibale_adreno.c
-index c75836e..a1eba78 100644
+index c75836e..db12079 100644
 --- a/bsd/dev/star/annibale_adreno.c
 +++ b/bsd/dev/star/annibale_adreno.c
 @@ -95,6 +95,7 @@
@@ -27,7 +27,7 @@ index c75836e..a1eba78 100644
  static void gpu_block_stop(void);
  
  /*
-@@ -3675,6 +3679,92 @@ attach_gpu_completion_irq(void)
+@@ -3675,6 +3679,96 @@ attach_gpu_completion_irq(void)
  	}
  }
  
@@ -59,15 +59,19 @@ index c75836e..a1eba78 100644
 +			return;
 +		}
 +		/*
-+		 * Every five seconds: this thread is alive, and what the last submission looks like. A
-+		 * submission that is done when the core then stops on its own is a different fault
-+		 * from one that never came back, and the two are told apart here.
++		 * Every second: this thread is alive, what the last submission looks like, and what the
++		 * core and the GMU say about themselves. The phone resets some seconds after the core
++		 * stops; this line is what says whether it stopped, or went on and the reset came from
++		 * somewhere else.
 +		 */
-+		if (tick % (5000 / watch_ms) == 0) {
++		if (tick % (1000 / watch_ms) == 0) {
 +			fence = gpu_fence;
-+			printf("adreno: gpu: watcher: submission %u is %s; %u stop%s reported\n"
-+			    , fence, fence == 0 ? "not yet given" : (annibale_gpu_done(fence) ? "done" : "OUTSTANDING"),
-+			    gpu_watch_reported != 0 ? 1 : 0, gpu_watch_reported != 0 ? "" : "s");
++			printf("adreno: gpu: t%u: submission %u is %s; status %#x; GMU power %#x, RPMh %#x; SMMU %#x/%#x\n",
++			    tick * watch_ms / 1000, fence,
++			    fence == 0 ? "not yet given" : (annibale_gpu_done(fence) ? "done" : "OUTSTANDING"),
++			    rd(gpu.base + RBBM_STATUS), rd(gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS),
++			    rd(gmu.base + GMU_RPMH_POWER_STATE), rd(smmu.base + SMMU_SGFSR),
++			    rd(smmu.base + smmu_context(&core_space) + SMMU_CB_FSR));
 +		}
 +		/*
 +		 * The SMMU's record of a request it could not serve, as it happens: a fault that keeps
@@ -120,7 +124,7 @@ index c75836e..a1eba78 100644
  uint32_t
  annibale_gpu_last(void)
  {
-@@ -3923,20 +4013,39 @@ star_gpu_speed_tick(void)
+@@ -3923,20 +4017,39 @@ star_gpu_speed_tick(void)
   * Linux's a6xx_submit puts them in the ring. Returns the submission's number; 0: the ring is
   * full and the core is not reading it.
   */
@@ -165,7 +169,7 @@ index c75836e..a1eba78 100644
  	}
  	gpu_times();
  	star_gpu_speed_tick();
-@@ -3965,26 +4074,84 @@ annibale_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t c
+@@ -3965,26 +4078,84 @@ annibale_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t c
  	ring(0);
  	ring(gpu_fence);
  	ring_send();
@@ -262,7 +266,7 @@ index c75836e..a1eba78 100644
  	}
  }
  
-@@ -4419,6 +4586,7 @@ annibale_adreno_init(void)
+@@ -4419,6 +4590,7 @@ annibale_adreno_init(void)
  			}
  			attach_gpu_completion_irq();
  			AnnibaleGPUStartReal();

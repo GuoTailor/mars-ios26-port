@@ -1,8 +1,8 @@
 diff --git a/bsd/dev/star/annibale_adreno.c b/bsd/dev/star/annibale_adreno.c
-index c75836e..5c3627a 100644
+index c75836e..c965354 100644
 --- a/bsd/dev/star/annibale_adreno.c
 +++ b/bsd/dev/star/annibale_adreno.c
-@@ -3923,6 +3923,9 @@ star_gpu_speed_tick(void)
+@@ -3923,20 +3923,39 @@ star_gpu_speed_tick(void)
   * Linux's a6xx_submit puts them in the ring. Returns the submission's number; 0: the ring is
   * full and the core is not reading it.
   */
@@ -12,43 +12,113 @@ index c75836e..5c3627a 100644
  uint32_t
  annibale_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
  {
-@@ -3936,7 +3939,16 @@ annibale_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t c
+-	uint32_t wanted = 26 + 4 * count, room = 0;
++	uint32_t wanted = 26 + 4 * count;
++	bool free_ring = false;
+ 
++	/*
++	 * Is there room? The ring holds one submission at a time: the next is written only when the
++	 * last one is done, which the core says by writing its fence into memory of ours (a word
++	 * of DRAM, safe to read whatever the core is doing). The core's own read pointer is not
++	 * looked at: when the core has stopped answering, a read of its registers never completes
++	 * and takes this processor with it -- and the loader, seeing no heartbeat, then resets the
++	 * phone. That is how a stuck core used to cost the run; a fence that does not come back
++	 * now costs one submission and a line in the log instead.
++	 */
+ 	for (int i = 0; i < 20000; i++) {
+-		room = (rd(gpu.base + CP_RB_RPTR) + RING_WORDS - ring_at - 1) % RING_WORDS;
+-		if (room >= wanted) {
++		if (gpu_fence == 0 || annibale_gpu_done(gpu_fence)) {
++			free_ring = true;
+ 			break;
+ 		}
  		sleep_us(100);
  	}
- 	if (room < wanted) {
+-	if (room < wanted) {
 -		return 0;
-+		/* mars: the ring did not drain: say what the core and its SMMU context hold, and
-+		 * reset the core if gpu_recover=1, so a fault storm does not take the machine down.
-+		 * The reset empties the ring, so after it the same submission is given as it is. */
-+		annibale_gpu_report("ring full");
-+		if (annibale_gpu_recover()) {
-+			room = (rd(gpu.base + CP_RB_RPTR) + RING_WORDS - ring_at - 1) % RING_WORDS;
-+		}
-+		if (room < wanted) {
++	if (!free_ring || wanted > RING_WORDS - 1) {
++		/* The last submission never came back: say what memory of ours holds, and reset the
++		 * core if gpu_recover=1; after a reset the ring is empty and this submission is given
++		 * as it is. */
++		annibale_gpu_report("the last submission did not come back");
++		if (!gpu_recover || !annibale_gpu_recover()) {
 +			return 0;
 +		}
  	}
  	gpu_times();
  	star_gpu_speed_tick();
-@@ -3982,6 +3994,18 @@ annibale_gpu_report(const char *why)
- 	printf("adreno: gpu:   in the first command buffer at %#llx, %u words to go; in the second at %#llx, %u to go\n",
- 	    (uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE), rd(gpu.base + CP_IB1_REM_SIZE),
- 	    (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE), rd(gpu.base + CP_IB2_REM_SIZE));
-+	/* The ring words from where the core has stopped: the command it is on (hackios-mars). */
-+	{
-+		uint32_t at = rd(gpu.base + CP_RB_RPTR) % RING_WORDS;
-+		char line[160];
-+		int off = snprintf(line, sizeof(line), "adreno: gpu:   ring from %u (written up to %u):", at, ring_at % RING_WORDS);
+@@ -3968,23 +3987,59 @@ annibale_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t c
+ 	return gpu_fence;
+ }
+ 
+-/* A submission does not come back: what the 3D core and its SMMU context say. */
++/*
++ * A submission does not come back: what memory of ours holds of it. Nothing here reads the
++ * core's registers: a read of a block whose clock is gone never completes, and that used to
++ * take this processor with it. boot-arg gpu_report_regs=1 asks for them anyway, after the
++ * dump of the ring.
++ */
+ void
+ annibale_gpu_report(const char *why)
+ {
+-	uint32_t context = smmu_context(&core_space);
++	uint32_t regs = 0;
++	uint32_t done;
 +
-+		for (unsigned i = 0; i < 16 && off > 0 && (size_t)off < sizeof(line) - 12; i++) {
-+			off += snprintf(line + off, sizeof(line) - (size_t)off, " %08x",
-+			    ((volatile uint32_t *)core_ring.memory)[(at + i) % RING_WORDS]);
++	to_memory((vm_offset_t)(core_scratch.memory + GPU_FENCE_AT), 4);
++	done = *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
++	printf("adreno: gpu: %s: submission %u is the last, the core has done %u; ring: written up to %u of %u words\n",
++	    why, gpu_fence, done, ring_at, RING_WORDS);
++	/*
++	 * The ring words before where the next submission would go: the command the core was on is
++	 * among them (256 words cover the last submission and part of the one before it).
++	 */
++	{
++		uint32_t n = RING_WORDS < 256 ? RING_WORDS : 256;
++		uint32_t from = (ring_at + RING_WORDS - n) % RING_WORDS;
+ 
+-	printf("adreno: gpu: %s: submission %u is the last, the core has done %u; ring: read up to %u, written up to %u; status "
+-	    "%#x, interrupts %#x; command processor: fault %#x, interrupts %#x, protection %#x\n", why, gpu_fence,
+-	    *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT), rd(gpu.base + CP_RB_RPTR), ring_at,
+-	    rd(gpu.base + RBBM_STATUS), rd(gpu.base + RBBM_INT_0_STATUS), rd(gpu.base + CP_HW_FAULT),
+-	    rd(gpu.base + CP_INTERRUPT_STATUS), rd(gpu.base + CP_PROTECT_STATUS));
+-	printf("adreno: gpu:   in the first command buffer at %#llx, %u words to go; in the second at %#llx, %u to go\n",
+-	    (uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE), rd(gpu.base + CP_IB1_REM_SIZE),
+-	    (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE), rd(gpu.base + CP_IB2_REM_SIZE));
++		for (uint32_t i = 0; i < n; i += 8) {
++			char line[128];
++			int off = snprintf(line, sizeof(line), "adreno: gpu:   ring %u:", (from + i) % RING_WORDS);
++
++			for (uint32_t j = 0; j < 8 && off > 0 && (size_t)off < sizeof(line) - 12; j++) {
++				off += snprintf(line + off, sizeof(line) - (size_t)off, " %08x",
++				    ((volatile uint32_t *)core_ring.memory)[(from + i + j) % RING_WORDS]);
++			}
++			printf("%s\n", line);
 +		}
-+		printf("%s\n", line);
 +	}
  	step = 0;
- 	if (space_faulted(&core_space)) {
- 		wr(smmu.base + context + SMMU_CB_FSR, SMMU_FSR_ALL);    /* so that the next one shows */
+-	if (space_faulted(&core_space)) {
+-		wr(smmu.base + context + SMMU_CB_FSR, SMMU_FSR_ALL);    /* so that the next one shows */
++	PE_parse_boot_argn("gpu_report_regs", &regs, sizeof(regs));
++	if (!regs) {
++		return;
++	}
++	{
++		uint32_t context = smmu_context(&core_space);
++
++		printf("adreno: gpu:   the core: status %#x, interrupts %#x; command processor: fault %#x, interrupts %#x, "
++		    "protection %#x, ring read up to %u\n", rd(gpu.base + RBBM_STATUS), rd(gpu.base + RBBM_INT_0_STATUS),
++		    rd(gpu.base + CP_HW_FAULT), rd(gpu.base + CP_INTERRUPT_STATUS), rd(gpu.base + CP_PROTECT_STATUS),
++		    rd(gpu.base + CP_RB_RPTR));
++		printf("adreno: gpu:   in the first command buffer at %#llx, %u words to go; in the second at %#llx, %u to go\n",
++		    (uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE), rd(gpu.base + CP_IB1_REM_SIZE),
++		    (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE), rd(gpu.base + CP_IB2_REM_SIZE));
++		if (space_faulted(&core_space)) {
++			wr(smmu.base + context + SMMU_CB_FSR, SMMU_FSR_ALL);    /* so that the next one shows */
++		}
+ 	}
+ }
+ 
 diff --git a/iokit/Kernel/AnnibaleGPU.cpp b/iokit/Kernel/AnnibaleGPU.cpp
 index 8c4af0c..47f84bb 100644
 --- a/iokit/Kernel/AnnibaleGPU.cpp
@@ -86,7 +156,7 @@ index 8c4af0c..47f84bb 100644
  class AnnibaleGPUUserClient : public IOUserClient
  {
 diff --git a/iokit/Kernel/AnnibaleGPUSubmit.inc b/iokit/Kernel/AnnibaleGPUSubmit.inc
-index 4bcb9ef..4b57f19 100644
+index 4bcb9ef..aba251b 100644
 --- a/iokit/Kernel/AnnibaleGPUSubmit.inc
 +++ b/iokit/Kernel/AnnibaleGPUSubmit.inc
 @@ -73,6 +73,36 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request)
@@ -126,3 +196,25 @@ index 4bcb9ef..4b57f19 100644
  	/*
  	 * The GPU reads memory and writes memory. What this processor's cache holds of an IOSurface
  	 * (somebody has written it, or has read it, as the display's driver does, and the GPU is to
+@@ -112,18 +142,10 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request)
+ 	gGPUStat.buffers += request->nr_bos;
+ 	request->fence = annibale_gpu_submit(addresses, words, count);
+ 	/*
+-	 * The ring is full and the core is not reading it: it has stopped. With gpu_recover=1 it is
+-	 * reset and given this submission again -- after a reset the ring is empty, so there is
+-	 * room for it. (A wait of a second or more notices a stopped core first, as a rule; this is
+-	 * for a program that submits without waiting.)
++	 * No submission: the last one never came back, and annibale_gpu_submit() has already said
++	 * what memory of ours holds of it and tried to reset the core (with gpu_recover=1). A GPU
++	 * that may yet write memory of ours is given nothing more in this run.
+ 	 */
+-	if (request->fence == 0 && !gGPUReported) {
+-		annibale_gpu_report("the ring is full");
+-		gGPUReported = !annibale_gpu_recover();
+-		if (!gGPUReported) {
+-			request->fence = annibale_gpu_submit(addresses, words, count);
+-		}
+-	}
+ 	if (request->fence == 0) {
+ 		/* The backend may have published commands before the failure. Keep every mapped
+ 		 * descriptor, including buffers still carrying their previous fence. */

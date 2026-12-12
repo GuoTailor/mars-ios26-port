@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/star/annibale_adreno.c b/bsd/dev/star/annibale_adreno.c
-index c75836e..feee1ab 100644
+index c75836e..a1eba78 100644
 --- a/bsd/dev/star/annibale_adreno.c
 +++ b/bsd/dev/star/annibale_adreno.c
 @@ -95,6 +95,7 @@
@@ -23,11 +23,11 @@ index c75836e..feee1ab 100644
  extern void AnnibaleGPUStart(void);
  extern bool AnnibaleGPUStartReal(void);
  extern void AnnibaleGPUStop(void);       /* takes the clients' lock, then calls annibale_gpu_stop() */
-+extern void AnnibaleGPUWatchdog(void);   /* the watcher below: report and reset a core that has stopped */
++extern bool AnnibaleGPUWatchdog(void);   /* the watcher below: report and reset a core that has stopped */
  static void gpu_block_stop(void);
  
  /*
-@@ -3675,6 +3679,63 @@ attach_gpu_completion_irq(void)
+@@ -3675,6 +3679,92 @@ attach_gpu_completion_irq(void)
  	}
  }
  
@@ -50,13 +50,41 @@ index c75836e..feee1ab 100644
 +	if (patience_ms < 50) patience_ms = 50;
 +	printf("adreno: gpu: a watcher of the last submission runs every %u ms; %u ms without it is a stop\n",
 +	    watch_ms, patience_ms);
-+	for (;;) {
++	for (uint32_t tick = 1;; tick++) {
 +		uint32_t fence;
 +		uint64_t since;
 +
 +		sleep_ms(watch_ms);
 +		if (!gpu_kept) {
 +			return;
++		}
++		/*
++		 * Every five seconds: this thread is alive, and what the last submission looks like. A
++		 * submission that is done when the core then stops on its own is a different fault
++		 * from one that never came back, and the two are told apart here.
++		 */
++		if (tick % (5000 / watch_ms) == 0) {
++			fence = gpu_fence;
++			printf("adreno: gpu: watcher: submission %u is %s; %u stop%s reported\n"
++			    , fence, fence == 0 ? "not yet given" : (annibale_gpu_done(fence) ? "done" : "OUTSTANDING"),
++			    gpu_watch_reported != 0 ? 1 : 0, gpu_watch_reported != 0 ? "" : "s");
++		}
++		/*
++		 * The SMMU's record of a request it could not serve, as it happens: a fault that keeps
++		 * coming is what takes the phone down some seconds later, and its address is what says
++		 * which buffer was not there.
++		 */
++		{
++			uint32_t context = smmu_context(&core_space);
++			uint32_t fsr = rd(smmu.base + context + SMMU_CB_FSR);
++
++			if (fsr & SMMU_FSR_ALL) {
++				printf("adreno: gpu: THE SMMU REFUSED A REQUEST: status %#x, address %#llx, syndrome %#x\n"
++				    , fsr,
++				    (uint64_t)rd(smmu.base + context + SMMU_CB_FAR + 4) << 32 | rd(smmu.base + context + SMMU_CB_FAR),
++				    rd(smmu.base + context + SMMU_CB_FSYNR0));
++				wr(smmu.base + context + SMMU_CB_FSR, SMMU_FSR_ALL);
++			}
 +		}
 +		fence = gpu_fence;
 +		if (fence == 0 || gpu_submitted_at == 0 || annibale_gpu_done(fence)) {
@@ -69,8 +97,9 @@ index c75836e..feee1ab 100644
 +		if (gpu_watch_reported == fence) {
 +			continue;               /* (this stop has been reported already) */
 +		}
-+		gpu_watch_reported = fence;
-+		AnnibaleGPUWatchdog();
++		if (AnnibaleGPUWatchdog()) {
++			gpu_watch_reported = fence;
++		}
 +	}
 +}
 +
@@ -91,7 +120,7 @@ index c75836e..feee1ab 100644
  uint32_t
  annibale_gpu_last(void)
  {
-@@ -3923,20 +3984,39 @@ star_gpu_speed_tick(void)
+@@ -3923,20 +4013,39 @@ star_gpu_speed_tick(void)
   * Linux's a6xx_submit puts them in the ring. Returns the submission's number; 0: the ring is
   * full and the core is not reading it.
   */
@@ -136,7 +165,7 @@ index c75836e..feee1ab 100644
  	}
  	gpu_times();
  	star_gpu_speed_tick();
-@@ -3965,26 +4045,84 @@ annibale_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t c
+@@ -3965,26 +4074,84 @@ annibale_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t c
  	ring(0);
  	ring(gpu_fence);
  	ring_send();
@@ -233,7 +262,7 @@ index c75836e..feee1ab 100644
  	}
  }
  
-@@ -4419,6 +4557,7 @@ annibale_adreno_init(void)
+@@ -4419,6 +4586,7 @@ annibale_adreno_init(void)
  			}
  			attach_gpu_completion_irq();
  			AnnibaleGPUStartReal();
@@ -242,7 +271,7 @@ index c75836e..feee1ab 100644
  		}
  		if (!by_itself) {
 diff --git a/iokit/Kernel/AnnibaleGPU.cpp b/iokit/Kernel/AnnibaleGPU.cpp
-index 8c4af0c..064e10d 100644
+index 8c4af0c..bec4e2b 100644
 --- a/iokit/Kernel/AnnibaleGPU.cpp
 +++ b/iokit/Kernel/AnnibaleGPU.cpp
 @@ -271,14 +271,16 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
@@ -269,31 +298,35 @@ index 8c4af0c..064e10d 100644
  		annibale_gpu_report("no answer");
  		gGPUReported = !annibale_gpu_recover();
  	}
-@@ -483,6 +485,23 @@ AnnibaleGPUStop(void)
+@@ -483,6 +485,27 @@ AnnibaleGPUStop(void)
  	IOLockUnlock(gGPULock);
  }
  
 +/*
 + * The core has stopped answering (bsd/dev/star/annibale_adreno.c's watcher): what memory of
 + * ours holds of the last submission is put down, and the core is reset if boot-arg
-+ * gpu_recover=1. The lock is taken because a submission may be in flight.
++ * gpu_recover=1. The lock is tried, not waited for: a submission in flight holds it, and
++ * the watcher's next tick is soon enough (the phone takes seconds to reset). False: the
++ * lock was not to be had, nothing was done.
 + */
-+extern "C" void
++extern "C" bool
 +AnnibaleGPUWatchdog(void)
 +{
-+	if (gGPULock == NULL) return;
-+	IOLockLock(gGPULock);
++	if (gGPULock == NULL || !IOLockTryLock(gGPULock)) {
++		return false;
++	}
 +	if (!gGPUReported && annibale_gpu_ready()) {
 +		annibale_gpu_report("the core has stopped");
 +		gGPUReported = !annibale_gpu_recover();
 +	}
 +	IOLockUnlock(gGPULock);
++	return true;
 +}
 +
  /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
  
  struct gpu_buffer {
-@@ -536,6 +555,7 @@ struct gpu_kept {
+@@ -536,6 +559,7 @@ struct gpu_kept {
  #define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
  #define GPU_KEEP_FROM           (256u << 10)    /* bytes: smaller ones are not worth it */
  static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */

@@ -342,26 +342,16 @@ index 8c4af0c..b4571fc 100644
  class AnnibaleGPUUserClient : public IOUserClient
  {
 diff --git a/iokit/Kernel/AnnibaleGPUSubmit.inc b/iokit/Kernel/AnnibaleGPUSubmit.inc
-index 4bcb9ef..5fccf33 100644
+index 4bcb9ef..023702e 100644
 --- a/iokit/Kernel/AnnibaleGPUSubmit.inc
 +++ b/iokit/Kernel/AnnibaleGPUSubmit.inc
-@@ -19,6 +19,15 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request)
- 		IOLog("AnnibaleGPU: a submission of %u command buffers in %u buffers: not taken\n", request->nr_cmds, request->nr_bos);
- 		return kIOReturnBadArgument;
- 	}
-+	/* boot-arg gpu_max_submits=N: what the phone does with the first N submissions and no more */
-+	if (gGpuMaxSubmits != 0 && fSubmits >= gGpuMaxSubmits) {
-+		static unsigned said;
-+
-+		if (said++ < 4) {
-+			IOLog("AnnibaleGPU: submission %u refused: gpu_max_submits=%u (a test)\n", fSubmits + 1, gGpuMaxSubmits);
-+		}
-+		return kIOReturnNotReady;
-+	}
- 	bos = IONew(struct msm_gem_submit_bo, request->nr_bos);
- 	cmds = IONew(struct msm_gem_submit_cmd, request->nr_cmds);
- 	if (bos == NULL || cmds == NULL) {
-@@ -73,6 +82,36 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request)
+@@ -1,4 +1,5 @@
+ /* Submission validation precedes cache maintenance and backend publication. */
++extern "C" void loader_log_putc(char c);   /* the loader's log, written as it happens (survives the kernel) */
+ IOReturn
+ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request)
+ {
+@@ -73,6 +74,51 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request)
  		IOLockUnlock(gGPULock);
  		goto out;
  	}
@@ -391,14 +381,29 @@ index 4bcb9ef..5fccf33 100644
 +				for (uint32_t j = k; j < k + 8 && j < n && at > 0 && (size_t)at < sizeof(line) - 12; j++) {
 +					at += snprintf(line + at, sizeof(line) - (size_t)at, " %08x", w[j]);
 +				}
-+				IOLog("%s\n", line);
++				for (const char *c = line; *c != 0; c++) {
++					loader_log_putc(*c);
++				}
++				loader_log_putc(\n);
 +			}
 +		}
++	}
++	/* boot-arg gpu_max_submits=N: what the phone does with the first N submissions and no more.
++	 * After the dump above, so that a submission that is refused is still read back here (a test). */
++	if (gGpuMaxSubmits != 0 && fSubmits >= gGpuMaxSubmits) {
++		static unsigned said;
++
++		if (said++ < 4) {
++			IOLog("AnnibaleGPU: submission %u refused: gpu_max_submits=%u (a test)\n", fSubmits + 1, gGpuMaxSubmits);
++		}
++		IOLockUnlock(gGPULock);
++		ret = kIOReturnNotReady;
++		goto out;
 +	}
  	/*
  	 * The GPU reads memory and writes memory. What this processor's cache holds of an IOSurface
  	 * (somebody has written it, or has read it, as the display's driver does, and the GPU is to
-@@ -112,18 +151,10 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request)
+@@ -112,18 +158,10 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request)
  	gGPUStat.buffers += request->nr_bos;
  	request->fence = annibale_gpu_submit(addresses, words, count);
  	/*

@@ -20,9 +20,23 @@ jobs:
           codesign -f -s - libhakmars-sb.dylib
           otool -h libhakmars-sb.dylib | head -5
           ls -l libhakmars-sb.dylib
+      - name: Build libannibale-touch.dylib
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos clang -target arm64e-apple-ios16.0 -isysroot "$SDK" \
+            -O2 -fPIC -dynamiclib -Wl,-undefined,dynamic_lookup \
+            -Wl,-not_for_dyld_shared_cache \
+            -install_name /annibale/lib/libannibale-touch.dylib \
+            -o libannibale-touch.dylib userland/libannibale-touch.c
+          codesign -f -s - libannibale-touch.dylib
+          otool -h libannibale-touch.dylib | head -5
+          ls -l libannibale-touch.dylib
       - name: Upload shim
         uses: actions/upload-artifact@v4
         with:
           name: sb-shim
-          path: libhakmars-sb.dylib
+          path: |
+            libhakmars-sb.dylib
+            libannibale-touch.dylib
           if-no-files-found: error

@@ -24,6 +24,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
+#include <os/log.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -113,6 +114,10 @@ static void (*hid_event_set_int)(IOHIDEventRef, uint32_t, CFIndex);
 #define EDGE_TOP        (16.0 / 812)
 #define EDGE_BOTTOM     (34.0 / 812)
 
+/* The lines go to the unified log (what the port's loader log shows, as os_log lines) and to
+ * stderr. fd 2 of a launchd job is usually /dev/null; the unified log is the one that is read. */
+static os_log_t log_handle;
+
 static void
 say(const char *format, ...)
 {
@@ -128,6 +133,10 @@ say(const char *format, ...)
 	}
 	if (n > 0) {
 		write(2, line, (size_t)n);
+		if (log_handle == NULL) {
+			log_handle = os_log_create("annibale", "input");
+		}
+		os_log_with_type(log_handle, OS_LOG_TYPE_DEFAULT, "%{public}s", line);
 	}
 }
 
@@ -487,6 +496,7 @@ annibale_touch_init(void)
 	if (name == NULL || strcmp(name, "backboardd") != 0) {
 		return;
 	}
+	say("annibale: input: the library is in backboardd\n");
 	if (pthread_create(&thread, NULL, input_thread, NULL) == 0) {
 		pthread_detach(thread);
 	}

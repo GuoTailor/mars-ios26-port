@@ -1,6 +1,8 @@
---- a/bsd/dev/star/annibale_adreno.c	2026-12-12 07:15:06.458401965 +0800
-+++ b/bsd/dev/star/annibale_adreno.c	2026-12-12 07:15:06.468187934 +0800
-@@ -3923,6 +3923,9 @@
+diff --git a/bsd/dev/star/annibale_adreno.c b/bsd/dev/star/annibale_adreno.c
+index c75836e..13c6b74 100644
+--- a/bsd/dev/star/annibale_adreno.c
++++ b/bsd/dev/star/annibale_adreno.c
+@@ -3923,6 +3923,9 @@ star_gpu_speed_tick(void)
   * Linux's a6xx_submit puts them in the ring. Returns the submission's number; 0: the ring is
   * full and the core is not reading it.
   */
@@ -10,14 +12,69 @@
  uint32_t
  annibale_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
  {
-@@ -3936,6 +3939,10 @@
+@@ -3936,7 +3939,16 @@ annibale_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t c
  		sleep_us(100);
  	}
  	if (room < wanted) {
+-		return 0;
 +		/* mars: the ring did not drain: say what the core and its SMMU context hold, and
-+		 * reset the core if gpu_recover=1, so a fault storm does not take the machine down. */
++		 * reset the core if gpu_recover=1, so a fault storm does not take the machine down.
++		 * The reset empties the ring, so after it the same submission is given as it is. */
 +		annibale_gpu_report("ring full");
-+		(void)annibale_gpu_recover();
- 		return 0;
++		if (annibale_gpu_recover()) {
++			room = (rd(gpu.base + CP_RB_RPTR) + RING_WORDS - ring_at - 1) % RING_WORDS;
++		}
++		if (room < wanted) {
++			return 0;
++		}
  	}
  	gpu_times();
+ 	star_gpu_speed_tick();
+@@ -3982,6 +3994,19 @@ annibale_gpu_report(const char *why)
+ 	printf("adreno: gpu:   in the first command buffer at %#llx, %u words to go; in the second at %#llx, %u to go\n",
+ 	    (uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE), rd(gpu.base + CP_IB1_REM_SIZE),
+ 	    (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE), rd(gpu.base + CP_IB2_REM_SIZE));
++	/* The ring words from where the core has stopped: the command it is on (hackios-mars). */
++	{
++		uint32_t at = rd(gpu.base + CP_RB_RPTR) % RING_WORDS;
++		char line[160];
++		int off = snprintf(line, sizeof(line), "adreno: gpu:   ring from %u (written up to %u):", at, ring_at % RING_WORDS);
++
++		for (unsigned i = 0; i < 16 && off > 0 && (size_t)off < sizeof(line) - 12; i++) {
++			off += snprintf(line + off, sizeof(line) - (size_t)off, " %08x",
++			    ((volatile uint32_t *)core_ring.memory)[(at + i) % RING_WORDS]);
++		}
++		printf("%s
++", line);
++	}
+ 	step = 0;
+ 	if (space_faulted(&core_space)) {
+ 		wr(smmu.base + context + SMMU_CB_FSR, SMMU_FSR_ALL);    /* so that the next one shows */
+diff --git a/iokit/Kernel/AnnibaleGPU.cpp b/iokit/Kernel/AnnibaleGPU.cpp
+index 8c4af0c..c15b4c1 100644
+--- a/iokit/Kernel/AnnibaleGPU.cpp
++++ b/iokit/Kernel/AnnibaleGPU.cpp
+@@ -271,14 +271,16 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
+ 		IOLockLock(gGPULock);
+ 	}
+ 	/*
+-	 * A wait of a second or more that came to nothing: the core has stopped answering. What it
+-	 * and its SMMU context say is put down, and then, with boot-arg gpu_recover=1, the core is
+-	 * reset and started again, which gives up the submission that hung and leaves later ones
+-	 * the core's own. Without that -- or if it does not work -- nothing is waited for again in
+-	 * this run: a GPU that may yet write memory of ours is given nothing more. Either way this
+-	 * wait has failed, and says so: the submission did not finish.
++	 * A wait of a quarter of a second or more that came to nothing: the core has stopped
++	 * answering. What it and its SMMU context say is put down, and then, with boot-arg
++	 * gpu_recover=1, the core is reset and started again, which gives up the submission that
++	 * hung and leaves later ones the core's own. Without that -- or if it does not work --
++	 * nothing is waited for again in this run: a GPU that may yet write memory of ours is
++	 * given nothing more. Either way this wait has failed, and says so: the submission did
++	 * not finish. (hackios-mars recovers at 200 ms as well; the display's swap waits 500 ms,
++	 * which the old one-second gate never let recover.)
+ 	 */
+-	if (milliseconds >= 1000 && !gGPUReported && annibale_gpu_ready()) {
++	if (milliseconds >= 200 && !gGPUReported && annibale_gpu_ready()) {
+ 		annibale_gpu_report("no answer");
+ 		gGPUReported = !annibale_gpu_recover();
+ 	}

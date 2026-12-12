@@ -48,6 +48,9 @@ jobs:
           echo "::notice title=toolchain::${XC} | iphoneos=${SDKV} | iig=${IIG} | mig=${MIG} | arch=$(uname -m)"
 
       - name: Install host tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_ANALYTICS: "1"
         run: brew install bison flex cmake ninja unifdef
 
       - name: Build availability.pl and provide nproc

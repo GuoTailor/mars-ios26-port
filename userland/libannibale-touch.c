@@ -273,7 +273,9 @@ make_service(IOHIDEventSystemClientRef client, const char *product, int page, in
 	made->properties = properties;          /* the dictionary stays: service_copy_property() answers from it */
 	for (int attempt = 1; attempt <= 20; attempt++) {
 		made->opened = false;
+		say("annibale: input: virtual create attempt %d\n", attempt);
 		service = hid_virtual_create(client, properties, &service_callbacks, NULL, made);
+		say("annibale: input: virtual create returned %p\n", (void *)service);
 		if (service == NULL) {
 			break;
 		}
@@ -460,6 +462,7 @@ input_thread(__unused void *arg)
 			continue;
 		}
 		hid_client_schedule(client, dispatch_queue_create("annibale.input", NULL));
+		say("annibale: input: the HID client of type %d is scheduled\n", types[i]);
 		screen = make_service(client, "Annibale touch screen", HID_PAGE_DIGITIZER, HID_USAGE_TOUCH_SCREEN, true);
 		if (screen == NULL) {
 			say("annibale: input: a HID client of type %d may not create services\n", types[i]);

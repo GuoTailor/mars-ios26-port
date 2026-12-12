@@ -231,17 +231,7 @@
  #endif
 --- a/bsd/dev/star/annibale_ufs.c
 +++ b/bsd/dev/star/annibale_ufs.c
-@@ -146,9 +146,6 @@
- static LCK_MTX_DECLARE(ufs_lock, &ufs_lck_grp);
- 
- static int ufs_darwin_part = -1, ufs_darwin_var_part = -1;
--#define UFS_VAR_FIRST_BLOCKS 3145728ULL   /* darwin blocks 12 GiB in: the iOS data volume start */
--static bool ufs_var_in_darwin;                  /* no darwin_var partition: darwin tail is the volume */
--static uint64_t ufs_var_base_bytes, ufs_var_bytes;
- uint64_t ufs_darwin_bytes, ufs_darwin_var_bytes;
- extern void StarDiskStart(uint64_t size_bytes);
- extern void IOLog(const char *format, ...);
-@@ -887,6 +884,12 @@
+@@ -887,6 +887,12 @@
  annibale_ufs_init(void)
  {
  	uint64_t pa = 0, buffer_pa;
@@ -254,39 +244,3 @@
  	uint32_t check = 0, made = 0;
  	vm_offset_t base;
  
-@@ -941,19 +944,6 @@
- 		(void)devfs_make_node(makedev(ufs_cmajor, i), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "%s", name);
- 		made++;
- 	}
--	if (ufs_darwin_var_part < 0 && ufs_darwin_part >= 0 &&
--	    ufs_page->write_part_plus_one == (uint32_t)ufs_darwin_part + 1 &&
--	    ufs_page->write_first <= UFS_VAR_FIRST_BLOCKS) {
--		uint64_t base = UFS_VAR_FIRST_BLOCKS * ufs_bsize[ufs_darwin_part];
--
--		if (ufs_darwin_bytes > base) {
--			ufs_var_in_darwin = true;
--			ufs_var_base_bytes = base;
--			ufs_var_bytes = ufs_darwin_bytes - base;
--			ufs_darwin_var_bytes = ufs_var_bytes;
--			printf("ufs: no darwin_var partition: darwin blocks %llu.. are the data volume (write-first %llu)\n", UFS_VAR_FIRST_BLOCKS, (unsigned long long)ufs_page->write_first);
--		}
--	}
- 	ufs_ready = true;
- 	uint64_t star_bytes = star_disk_capacity_bytes();
- 	if (star_bytes != 0) {
-@@ -1015,15 +1005,6 @@
- 				printf("ufs: /dev/ufs_darwin_var (LUN %u, LBAs %llu..%llu) enabled for native hardware block writes\n",
- 				    lun, start_lba, end_lba - 1);
- 			}
--			else if (ufs_var_in_darwin && ufs_lun[ufs_darwin_part] != 0xff) {
--				uint8_t lun = ufs_lun[ufs_darwin_part];
--				uint64_t start_lba = ufs_lun_offset[ufs_darwin_part] / 4096 + UFS_VAR_FIRST_BLOCKS;
--				uint64_t end_lba = ufs_lun_offset[ufs_darwin_part] / 4096 +
--				    ufs_page->part[ufs_darwin_part].blocks;
--				ufshc_set_write_range(lun, start_lba, end_lba);
--				printf("ufs: darwin tail (LUN %u, LBAs %llu..%llu) enabled for native hardware block writes\n",
--				    lun, start_lba, end_lba - 1);
--			}
- 			compare = 0;
- 			if (PE_parse_boot_argn("ufs_native_bench", &compare, sizeof(compare)) && compare != 0) {
- 				ufs_native_bench();

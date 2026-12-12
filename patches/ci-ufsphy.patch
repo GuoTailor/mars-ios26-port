@@ -1,6 +1,6 @@
 --- a/bsd/dev/star/annibale_ufshc.c
 +++ b/bsd/dev/star/annibale_ufshc.c
-@@ -772,3 +772,202 @@
+@@ -772,3 +772,219 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -149,6 +149,23 @@
 +};
 +static vm_offset_t ufsphy_base;
 +
++/* CONFIG_NO_PRINTF_STRINGS makes printf() empty in this build: the loader's log ring is the
++ * channel (the same one star_trace and the touch driver's lines use). */
++extern int vsnprintf(char *, size_t, const char *, va_list);
++extern void loader_log_line(const char *line);
++
++static void
++ufsphy_log(const char *format, ...)
++{
++	char line[192];
++	va_list ap;
++
++	va_start(ap, format);
++	vsnprintf(line, sizeof(line), format, ap);
++	va_end(ap);
++	loader_log_line(line);
++}
++
 +static void
 +ufsphy_write(uint32_t block, const struct ufsphy_reg *t, size_t n)
 +{
@@ -169,11 +186,11 @@
 +
 +	ufsphy_base = ml_io_map_unmappable(UFS_PHY_BASE, 0x1000, VM_WIMG_DEFAULT);
 +	if (ufsphy_base == 0) {
-+		printf("ufsphy: no mapping for the PHY at %llx\n", UFS_PHY_BASE);
++		ufsphy_log("ufsphy: no mapping for the PHY at %llx\n", UFS_PHY_BASE);
 +		return;
 +	}
 +	pcs = (volatile uint32_t *)(ufsphy_base + UFS_PHY_PCS);
-+	printf("ufsphy: at %llx: PWR %x, SW_RESET %x, START %x, READY %x (before)\n", UFS_PHY_BASE,
++	ufsphy_log("ufsphy: at %llx: PWR %x, SW_RESET %x, START %x, READY %x (before)\n", UFS_PHY_BASE,
 +	    pcs[UFS_PHY_REG_PWR / 4], pcs[UFS_PHY_REG_SW_RESET / 4], pcs[UFS_PHY_REG_START / 4],
 +	    pcs[UFS_PHY_REG_READY / 4]);
 +
@@ -200,7 +217,7 @@
 +		}
 +		IOSleep(10);
 +	}
-+	printf("ufsphy: %s after %d ms: READY %x, PWR %x, START %x\n", ready ? "READY" : "NOT READY", ms,
++	ufsphy_log("ufsphy: %s after %d ms: READY %x, PWR %x, START %x\n", ready ? "READY" : "NOT READY", ms,
 +	    pcs[UFS_PHY_REG_READY / 4], pcs[UFS_PHY_REG_PWR / 4], pcs[UFS_PHY_REG_START / 4]);
 +}
 --- a/bsd/dev/star/annibale_ufshc.h

@@ -1,0 +1,275 @@
+--- a/bsd/dev/star/annibale_ufshc.c
++++ b/bsd/dev/star/annibale_ufshc.c
+@@ -772,3 +772,202 @@
+ 	hc_put_back_print("at the end", &r, true);
+ 	hc_report("at the end", true);
+ }
++
++
++/* ---- the UFS PHY on this SoC, woken from this kernel ------------------------------------------
++ *
++ * ufs_phy_probe=1: the SM8350 QMP UFS PHY's tables and sequence, taken from U-Boot's
++ * drivers/phy/qcom/phy-qcom-qmp-ufs.c (the sm8350 cfg, v5 registers; the phone's device tree
++ * borrows the sm8250 compatible because U-Boot has no sm8350 entry). It runs here rather than in
++ * U-Boot: a wrong sequence that wedges this kernel ends in a panic and a reset by the loader,
++ * where the same sequence in U-Boot left the phone to be reset by hand.
++ *
++ * The controller itself (0x1d84000) is not touched here; this is only the PHY: power down,
++ * the serdes/tx/rx/pcs tables (both lanes), out of reset, serdes start, then PCS ready.
++ * The PHY's reference clocks (CXO 19.2 MHz and GCC's UFS PHY aux) are assumed as the boot
++ * loader left them; a timeout with them off is what a missing clock enable looks like.
++ */
++struct ufsphy_reg { uint32_t off; uint32_t val; };
++#define UFS_PHY_BASE 0x1d87000ULL
++#define UFS_PHY_SERDES 0x000
++#define UFS_PHY_TX 0x400
++#define UFS_PHY_RX 0x600
++#define UFS_PHY_PCS 0xc00
++#define UFS_PHY_REG_START 0x0
++#define UFS_PHY_REG_READY 0x180
++#define UFS_PHY_REG_SW_RESET 0x8
++#define UFS_PHY_REG_PWR 0x4
++#define UFS_PHY_SW_PWRDN 0x1
++#define UFS_PHY_SW_RESET 0x1
++#define UFS_PHY_SERDES_START 0x1
++#define UFS_PHY_PCS_READY 0x1
++static const struct ufsphy_reg sm8350_ufsphy_serdes[] = {
++	{ 0x94, 0xd9 },
++	{ 0x158, 0x11 },
++	{ 0x15c, 0x0 },
++	{ 0xa4, 0x42 },
++	{ 0x10c, 0x2 },
++	{ 0x58, 0xf },
++	{ 0x124, 0x0 },
++	{ 0x1bc, 0x11 },
++	{ 0xbc, 0x82 },
++	{ 0x74, 0x14 },
++	{ 0x7c, 0x18 },
++	{ 0x84, 0x18 },
++	{ 0xac, 0xff },
++	{ 0xb0, 0x19 },
++	{ 0x1ac, 0xac },
++	{ 0x1b0, 0x1e },
++	{ 0xc4, 0x98 },
++	{ 0x78, 0x14 },
++	{ 0x80, 0x18 },
++	{ 0x88, 0x18 },
++	{ 0xb4, 0x65 },
++	{ 0xb8, 0x1e },
++	{ 0x1b4, 0xdd },
++	{ 0x1b8, 0x23 },
++};
++static const struct ufsphy_reg sm8350_ufsphy_hs_b_serdes[] = {
++	{ 0x10c, 0x6 },
++};
++static const struct ufsphy_reg sm8350_ufsphy_tx[] = {
++	{ 0x178, 0x6 },
++	{ 0x17c, 0x3 },
++	{ 0x180, 0x1 },
++	{ 0x184, 0x0 },
++	{ 0x84, 0xf5 },
++	{ 0x8c, 0x3f },
++	{ 0x3c, 0x9 },
++	{ 0x40, 0x9 },
++	{ 0xc0, 0xc },
++};
++static const struct ufsphy_reg sm8350_ufsphy_rx[] = {
++	{ 0x120, 0x24 },
++	{ 0x11c, 0xf },
++	{ 0x124, 0x1e },
++	{ 0x128, 0x18 },
++	{ 0x30, 0xa },
++	{ 0x34, 0x5a },
++	{ 0x44, 0xf1 },
++	{ 0x3c, 0x80 },
++	{ 0x48, 0x80 },
++	{ 0x8, 0xe },
++	{ 0x14, 0x4 },
++	{ 0x80, 0x1b },
++	{ 0xe8, 0x4 },
++	{ 0xec, 0x6 },
++	{ 0xf0, 0x4 },
++	{ 0xf4, 0x1a },
++	{ 0x110, 0x17 },
++	{ 0x114, 0x0 },
++	{ 0x100, 0x10 },
++	{ 0xf8, 0xc0 },
++	{ 0xfc, 0x0 },
++	{ 0x15c, 0x6d },
++	{ 0x160, 0x6d },
++	{ 0x164, 0xed },
++	{ 0x168, 0x3b },
++	{ 0x16c, 0x3c },
++	{ 0x170, 0xe0 },
++	{ 0x174, 0xc8 },
++	{ 0x178, 0xc8 },
++	{ 0x17c, 0x3b },
++	{ 0x180, 0xb7 },
++	{ 0x184, 0xe0 },
++	{ 0x188, 0xc8 },
++	{ 0x18c, 0xc8 },
++	{ 0x190, 0x3b },
++	{ 0x194, 0xb7 },
++	{ 0x1a8, 0xc },
++};
++static const struct ufsphy_reg sm8350_ufsphy_pcs[] = {
++	{ 0x158, 0x6d },
++	{ 0x30, 0xa },
++	{ 0x38, 0x2 },
++	{ 0x1d8, 0x43 },
++	{ 0x124, 0x1f },
++	{ 0x150, 0xff },
++	{ 0x154, 0xe },
++	{ 0x1e0, 0x2 },
++};
++static const struct ufsphy_reg sm8350_ufsphy_g4_tx[] = {
++	{ 0x84, 0xe5 },
++};
++static const struct ufsphy_reg sm8350_ufsphy_g4_rx[] = {
++	{ 0x48, 0x81 },
++	{ 0x80, 0x6f },
++	{ 0xec, 0x0 },
++	{ 0xf0, 0x4a },
++	{ 0xf4, 0xa },
++	{ 0x100, 0x20 },
++	{ 0xf8, 0x80 },
++	{ 0xfc, 0x1 },
++	{ 0x15c, 0xbf },
++	{ 0x160, 0xbf },
++	{ 0x164, 0x7f },
++	{ 0x168, 0x7f },
++	{ 0x16c, 0x2d },
++	{ 0x170, 0x6d },
++	{ 0x174, 0x6d },
++	{ 0x178, 0xed },
++	{ 0x180, 0x3c },
++};
++static const struct ufsphy_reg sm8350_ufsphy_g4_pcs[] = {
++	{ 0x60, 0xa },
++};
++static vm_offset_t ufsphy_base;
++
++static void
++ufsphy_write(uint32_t block, const struct ufsphy_reg *t, size_t n)
++{
++	volatile uint32_t *base = (volatile uint32_t *)(ufsphy_base + block);
++
++	for (size_t i = 0; i < n; i++) {
++		base[t[i].off / 4] = t[i].val;
++	}
++	__builtin_arm_dsb(15);
++}
++
++void
++annibale_ufsphy_probe(void)
++{
++	volatile uint32_t *pcs;
++	uint32_t ready = 0;
++	int ms;
++
++	ufsphy_base = ml_io_map_unmappable(UFS_PHY_BASE, 0x1000, VM_WIMG_DEFAULT);
++	if (ufsphy_base == 0) {
++		printf("ufsphy: no mapping for the PHY at %llx\n", UFS_PHY_BASE);
++		return;
++	}
++	pcs = (volatile uint32_t *)(ufsphy_base + UFS_PHY_PCS);
++	printf("ufsphy: at %llx: PWR %x, SW_RESET %x, START %x, READY %x (before)\n", UFS_PHY_BASE,
++	    pcs[UFS_PHY_REG_PWR / 4], pcs[UFS_PHY_REG_SW_RESET / 4], pcs[UFS_PHY_REG_START / 4],
++	    pcs[UFS_PHY_REG_READY / 4]);
++
++	pcs[UFS_PHY_REG_PWR / 4] |= UFS_PHY_SW_PWRDN;
++	__builtin_arm_dsb(15);
++	ufsphy_write(UFS_PHY_SERDES, sm8350_ufsphy_serdes, sizeof(sm8350_ufsphy_serdes) / sizeof(sm8350_ufsphy_serdes[0]));
++	ufsphy_write(UFS_PHY_SERDES, sm8350_ufsphy_hs_b_serdes,
++	    sizeof(sm8350_ufsphy_hs_b_serdes) / sizeof(sm8350_ufsphy_hs_b_serdes[0]));
++	ufsphy_write(UFS_PHY_TX, sm8350_ufsphy_tx, sizeof(sm8350_ufsphy_tx) / sizeof(sm8350_ufsphy_tx[0]));
++	ufsphy_write(UFS_PHY_TX + 0x400, sm8350_ufsphy_tx, sizeof(sm8350_ufsphy_tx) / sizeof(sm8350_ufsphy_tx[0]));
++	ufsphy_write(UFS_PHY_RX, sm8350_ufsphy_rx, sizeof(sm8350_ufsphy_rx) / sizeof(sm8350_ufsphy_rx[0]));
++	ufsphy_write(UFS_PHY_RX + 0x400, sm8350_ufsphy_rx, sizeof(sm8350_ufsphy_rx) / sizeof(sm8350_ufsphy_rx[0]));
++	ufsphy_write(UFS_PHY_PCS, sm8350_ufsphy_pcs, sizeof(sm8350_ufsphy_pcs) / sizeof(sm8350_ufsphy_pcs[0]));
++
++	pcs[UFS_PHY_REG_SW_RESET / 4] &= ~UFS_PHY_SW_RESET;
++	__builtin_arm_dsb(15);
++	pcs[UFS_PHY_REG_START / 4] |= UFS_PHY_SERDES_START;
++	__builtin_arm_dsb(15);
++
++	for (ms = 0; ms < 2000; ms += 10) {
++		ready = pcs[UFS_PHY_REG_READY / 4] & UFS_PHY_PCS_READY;
++		if (ready) {
++			break;
++		}
++		IOSleep(10);
++	}
++	printf("ufsphy: %s after %d ms: READY %x, PWR %x, START %x\n", ready ? "READY" : "NOT READY", ms,
++	    pcs[UFS_PHY_REG_READY / 4], pcs[UFS_PHY_REG_PWR / 4], pcs[UFS_PHY_REG_START / 4]);
++}
+--- a/bsd/dev/star/annibale_ufshc.h
++++ b/bsd/dev/star/annibale_ufshc.h
+@@ -30,5 +30,6 @@
+ int ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len);
+ void ufshc_report(const char *when);
+ void annibale_ufs_quiesce(void);
++void annibale_ufsphy_probe(void);
+ 
+ #endif
+--- a/bsd/dev/star/annibale_ufs.c
++++ b/bsd/dev/star/annibale_ufs.c
+@@ -146,9 +146,6 @@
+ static LCK_MTX_DECLARE(ufs_lock, &ufs_lck_grp);
+ 
+ static int ufs_darwin_part = -1, ufs_darwin_var_part = -1;
+-#define UFS_VAR_FIRST_BLOCKS 3145728ULL   /* darwin blocks 12 GiB in: the iOS data volume start */
+-static bool ufs_var_in_darwin;                  /* no darwin_var partition: darwin tail is the volume */
+-static uint64_t ufs_var_base_bytes, ufs_var_bytes;
+ uint64_t ufs_darwin_bytes, ufs_darwin_var_bytes;
+ extern void StarDiskStart(uint64_t size_bytes);
+ extern void IOLog(const char *format, ...);
+@@ -887,6 +884,12 @@
+ annibale_ufs_init(void)
+ {
+ 	uint64_t pa = 0, buffer_pa;
++	uint32_t phy_probe = 0;
++
++	/* ufs_phy_probe=1: the PHY alone, from this kernel (annibale_ufshc.c). */
++	if (PE_parse_boot_argn("ufs_phy_probe", &phy_probe, sizeof(phy_probe)) && phy_probe) {
++		annibale_ufsphy_probe();
++	}
+ 	uint32_t check = 0, made = 0;
+ 	vm_offset_t base;
+ 
+@@ -941,19 +944,6 @@
+ 		(void)devfs_make_node(makedev(ufs_cmajor, i), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "%s", name);
+ 		made++;
+ 	}
+-	if (ufs_darwin_var_part < 0 && ufs_darwin_part >= 0 &&
+-	    ufs_page->write_part_plus_one == (uint32_t)ufs_darwin_part + 1 &&
+-	    ufs_page->write_first <= UFS_VAR_FIRST_BLOCKS) {
+-		uint64_t base = UFS_VAR_FIRST_BLOCKS * ufs_bsize[ufs_darwin_part];
+-
+-		if (ufs_darwin_bytes > base) {
+-			ufs_var_in_darwin = true;
+-			ufs_var_base_bytes = base;
+-			ufs_var_bytes = ufs_darwin_bytes - base;
+-			ufs_darwin_var_bytes = ufs_var_bytes;
+-			printf("ufs: no darwin_var partition: darwin blocks %llu.. are the data volume (write-first %llu)\n", UFS_VAR_FIRST_BLOCKS, (unsigned long long)ufs_page->write_first);
+-		}
+-	}
+ 	ufs_ready = true;
+ 	uint64_t star_bytes = star_disk_capacity_bytes();
+ 	if (star_bytes != 0) {
+@@ -1015,15 +1005,6 @@
+ 				printf("ufs: /dev/ufs_darwin_var (LUN %u, LBAs %llu..%llu) enabled for native hardware block writes\n",
+ 				    lun, start_lba, end_lba - 1);
+ 			}
+-			else if (ufs_var_in_darwin && ufs_lun[ufs_darwin_part] != 0xff) {
+-				uint8_t lun = ufs_lun[ufs_darwin_part];
+-				uint64_t start_lba = ufs_lun_offset[ufs_darwin_part] / 4096 + UFS_VAR_FIRST_BLOCKS;
+-				uint64_t end_lba = ufs_lun_offset[ufs_darwin_part] / 4096 +
+-				    ufs_page->part[ufs_darwin_part].blocks;
+-				ufshc_set_write_range(lun, start_lba, end_lba);
+-				printf("ufs: darwin tail (LUN %u, LBAs %llu..%llu) enabled for native hardware block writes\n",
+-				    lun, start_lba, end_lba - 1);
+-			}
+ 			compare = 0;
+ 			if (PE_parse_boot_argn("ufs_native_bench", &compare, sizeof(compare)) && compare != 0) {
+ 				ufs_native_bench();

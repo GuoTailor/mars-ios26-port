@@ -115,6 +115,7 @@ jobs:
           git apply -v "$GITHUB_WORKSPACE/patches/ci-touch-vdd.patch"
           git apply -v "$GITHUB_WORKSPACE/patches/ci-gpu-room.patch"
           git apply -v "$GITHUB_WORKSPACE/patches/ci-gpu-pdc.patch"
+          git apply -v "$GITHUB_WORKSPACE/patches/ci-ufsphy.patch"
           git apply -v "$GITHUB_WORKSPACE/patches/ci-touch-inject.patch"
 
       - name: Provide private headers

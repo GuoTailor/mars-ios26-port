@@ -365,6 +365,62 @@ send_button(IOHIDServiceClientRef buttons, const struct annibale_touch *t)
 	CFRelease(event);
 }
 
+/*
+ * boot-arg annibale_touch_replay=1|2: post a tap (1) or a swipe up from the bottom edge (2)
+ * to /dev/annibale-touch once the service is up -- a touch the system can be seen to take
+ * without a finger on the panel. The kernel stamps the samples and its driver posts them
+ * back; this thread reads them like any other.
+ */
+static int
+replay_mode(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	const char *at;
+
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) {
+		return 0;
+	}
+	at = strstr(arguments, "annibale_touch_replay=");
+	return at != NULL ? atoi(at + sizeof("annibale_touch_replay=") - 1) : 0;
+}
+
+static void
+replay_touches(int device)
+{
+	struct annibale_touch t = { .finger = 0 };
+	int mode = replay_mode();
+
+	if (mode == 0) {
+		return;
+	}
+	usleep(2000000);
+	t.time = mach_absolute_time();
+	if (mode == 1) {
+		t.type = ANNIBALE_TOUCH_DOWN;
+		t.x = 32768;
+		t.y = 32768;
+		write(device, &t, sizeof(t));
+		usleep(80000);
+		t.type = ANNIBALE_TOUCH_UP;
+		write(device, &t, sizeof(t));
+	} else {
+		t.type = ANNIBALE_TOUCH_DOWN;
+		t.x = 32768;
+		t.y = 64000;
+		write(device, &t, sizeof(t));
+		for (int i = 1; i <= 12; i++) {
+			t.type = ANNIBALE_TOUCH_MOVE;
+			t.y = (uint32_t)(64000 - (64000 - 26000) * i / 12);
+			write(device, &t, sizeof(t));
+			usleep(12000);
+		}
+		t.type = ANNIBALE_TOUCH_UP;
+		write(device, &t, sizeof(t));
+	}
+	say("annibale: input: replay %d posted\n", mode);
+}
+
 static void *
 input_thread(__unused void *arg)
 {
@@ -404,6 +460,7 @@ input_thread(__unused void *arg)
 	if (screen == NULL) {
 		return NULL;
 	}
+	replay_touches(device);
 	while (read(device, &t, sizeof(t)) == (ssize_t)sizeof(t)) {
 		if (count++ < 4) {
 			say("annibale: input: sample type %u finger %u at %u %u\n", t.type, t.finger, t.x, t.y);

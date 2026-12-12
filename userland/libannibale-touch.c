@@ -14,15 +14,19 @@
  *
  * Injected into backboardd with DYLD_INSERT_LIBRARIES by the kernel's exec_inject (the same
  * channel that loads libannibale-sbmetal-experiment.dylib); the constructor checks the program
- * name and does nothing anywhere else.
+ * name and does nothing anywhere else. The private symbols are resolved at run time: on a
+ * userland where one of them is gone, the touch screen is not made, and backboardd -- into
+ * which this library is loaded -- goes on.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -69,22 +73,19 @@ struct virtual_service_callbacks {
 	CFTypeRef (*copyMatchingEvent)(void *target, void *refcon, IOHIDServiceClientRef service, CFDictionaryRef matching);
 };
 
-extern IOHIDEventSystemClientRef IOHIDEventSystemClientCreateWithType(CFAllocatorRef allocator, int type, CFDictionaryRef attributes);
-extern void IOHIDEventSystemClientScheduleWithDispatchQueue(IOHIDEventSystemClientRef client, dispatch_queue_t queue);
-extern IOHIDServiceClientRef IOHIDVirtualServiceClientCreateWithCallbacks(IOHIDEventSystemClientRef client, CFDictionaryRef attributes,
-    const struct virtual_service_callbacks *callbacks, void *target, void *refcon);
-extern Boolean IOHIDVirtualServiceClientRemove(IOHIDServiceClientRef service);
-extern Boolean IOHIDVirtualServiceClientDispatchEvent(IOHIDServiceClientRef service, IOHIDEventRef event);
-extern IOHIDEventRef IOHIDEventCreateDigitizerEvent(CFAllocatorRef allocator, uint64_t time, uint32_t transducer, uint32_t index,
-    uint32_t identity, uint32_t event_mask, uint32_t button_mask, double x, double y, double z, double tip_pressure,
-    double barrel_pressure, double twist, Boolean range, Boolean touch, uint32_t options);
-extern IOHIDEventRef IOHIDEventCreateDigitizerFingerEvent(CFAllocatorRef allocator, uint64_t time, uint32_t index, uint32_t identity,
-    uint32_t event_mask, double x, double y, double z, double tip_pressure, double twist, Boolean range, Boolean touch,
-    uint32_t options);
-extern IOHIDEventRef IOHIDEventCreateKeyboardEvent(CFAllocatorRef allocator, uint64_t time, uint32_t usage_page, uint32_t usage,
-    Boolean down, uint32_t options);
-extern void IOHIDEventAppendEvent(IOHIDEventRef parent, IOHIDEventRef child, uint32_t options);
-extern void IOHIDEventSetIntegerValue(IOHIDEventRef event, uint32_t field, CFIndex value);
+static IOHIDEventSystemClientRef (*hid_client_create)(CFAllocatorRef, int, CFDictionaryRef);
+static void (*hid_client_schedule)(IOHIDEventSystemClientRef, dispatch_queue_t);
+static IOHIDServiceClientRef (*hid_virtual_create)(IOHIDEventSystemClientRef, CFDictionaryRef,
+    const struct virtual_service_callbacks *, void *, void *);
+static Boolean (*hid_virtual_remove)(IOHIDServiceClientRef);
+static Boolean (*hid_virtual_dispatch)(IOHIDServiceClientRef, IOHIDEventRef);
+static IOHIDEventRef (*hid_event_digitizer)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+    double, double, double, double, double, double, Boolean, Boolean, uint32_t);
+static IOHIDEventRef (*hid_event_finger)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, double, double, double,
+    double, double, Boolean, Boolean, uint32_t);
+static IOHIDEventRef (*hid_event_keyboard)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, Boolean, uint32_t);
+static void (*hid_event_append)(IOHIDEventRef, IOHIDEventRef, uint32_t);
+static void (*hid_event_set_int)(IOHIDEventRef, uint32_t, CFIndex);
 
 #define HID_CLIENT_SIMPLE               4
 #define HID_CLIENT_RATE_CONTROLLED      3
@@ -128,6 +129,35 @@ say(const char *format, ...)
 	if (n > 0) {
 		write(2, line, (size_t)n);
 	}
+}
+
+static bool
+symbol(void *where, void **slot, const char *name)
+{
+	*slot = dlsym(where, name);
+	if (*slot == NULL) {
+		say("annibale: input: %s is not in IOKit; no touch screen\n", name);
+		return false;
+	}
+	return true;
+}
+
+static bool
+resolve_hid(void)
+{
+	void *handle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW | RTLD_GLOBAL);
+	void *where = handle != NULL ? handle : RTLD_DEFAULT;
+
+	return symbol(where, (void **)&hid_client_create, "IOHIDEventSystemClientCreateWithType") &&
+	    symbol(where, (void **)&hid_client_schedule, "IOHIDEventSystemClientScheduleWithDispatchQueue") &&
+	    symbol(where, (void **)&hid_virtual_create, "IOHIDVirtualServiceClientCreateWithCallbacks") &&
+	    symbol(where, (void **)&hid_virtual_remove, "IOHIDVirtualServiceClientRemove") &&
+	    symbol(where, (void **)&hid_virtual_dispatch, "IOHIDVirtualServiceClientDispatchEvent") &&
+	    symbol(where, (void **)&hid_event_digitizer, "IOHIDEventCreateDigitizerEvent") &&
+	    symbol(where, (void **)&hid_event_finger, "IOHIDEventCreateDigitizerFingerEvent") &&
+	    symbol(where, (void **)&hid_event_keyboard, "IOHIDEventCreateKeyboardEvent") &&
+	    symbol(where, (void **)&hid_event_append, "IOHIDEventAppendEvent") &&
+	    symbol(where, (void **)&hid_event_set_int, "IOHIDEventSetIntegerValue");
 }
 
 static struct {
@@ -194,9 +224,9 @@ make_service(IOHIDEventSystemClientRef client, const char *product, int page, in
 {
 	struct service *made = calloc(1, sizeof(*made));
 	IOHIDServiceClientRef service = NULL;
-	CFMutableDictionaryRef properties, pair;
-	CFStringRef name;
-	CFNumberRef page_number, usage_number, zero;
+	CFMutableDictionaryRef properties = NULL, pair = NULL;
+	CFStringRef name = NULL;
+	CFNumberRef page_number = NULL, usage_number = NULL, zero = NULL;
 	CFArrayRef pairs;
 
 	if (made == NULL) {
@@ -235,7 +265,7 @@ make_service(IOHIDEventSystemClientRef client, const char *product, int page, in
 	made->properties = properties;          /* the dictionary stays: service_copy_property() answers from it */
 	for (int attempt = 1; attempt <= 20; attempt++) {
 		made->opened = false;
-		service = IOHIDVirtualServiceClientCreateWithCallbacks(client, properties, &service_callbacks, NULL, made);
+		service = hid_virtual_create(client, properties, &service_callbacks, NULL, made);
 		if (service == NULL) {
 			break;
 		}
@@ -246,7 +276,7 @@ make_service(IOHIDEventSystemClientRef client, const char *product, int page, in
 			break;
 		}
 		say("annibale: input: the event server has not opened \"%s\" (attempt %d): making it again\n", product, attempt);
-		IOHIDVirtualServiceClientRemove(service);
+		hid_virtual_remove(service);
 		CFRelease(service);
 		service = NULL;
 	}
@@ -291,27 +321,27 @@ send_touch(IOHIDServiceClientRef screen, const struct annibale_touch *t)
 	for (unsigned i = 0; i < MAX_FINGERS; i++) {
 		any |= fingers[i].touching;
 	}
-	hand = IOHIDEventCreateDigitizerEvent(NULL, t->time, DIGITIZER_HAND, 0, 0, change & ~DIGITIZER_RANGE, 0,
+	hand = hid_event_digitizer(NULL, t->time, DIGITIZER_HAND, 0, 0, change & ~DIGITIZER_RANGE, 0,
 	    fingers[f].x, fingers[f].y, 0, 0, 0, 0, any, any, 0);
 	if (hand == NULL) {
 		return;
 	}
-	IOHIDEventSetIntegerValue(hand, FIELD_DIGITIZER_DISPLAY_INTEGRATED, 1);
-	IOHIDEventSetIntegerValue(hand, FIELD_IS_BUILT_IN, 1);
+	hid_event_set_int(hand, FIELD_DIGITIZER_DISPLAY_INTEGRATED, 1);
+	hid_event_set_int(hand, FIELD_IS_BUILT_IN, 1);
 	for (unsigned i = 0; i < MAX_FINGERS; i++) {
 		if (!fingers[i].touching && i != f) {
 			continue;
 		}
-		finger = IOHIDEventCreateDigitizerFingerEvent(NULL, t->time, i + 1, i + 2,
+		finger = hid_event_finger(NULL, t->time, i + 1, i + 2,
 		    (i == f ? change : 0) | (fingers[i].edge ? DIGITIZER_FROM_EDGE_TIP : 0), fingers[i].x, fingers[i].y, 0,
 		    fingers[i].touching ? 1.0 : 0.0, 0, fingers[i].touching, fingers[i].touching, 0);
 		if (finger != NULL) {
-			IOHIDEventSetIntegerValue(finger, FIELD_DIGITIZER_DISPLAY_INTEGRATED, 1);
-			IOHIDEventAppendEvent(hand, finger, 0);
+			hid_event_set_int(finger, FIELD_DIGITIZER_DISPLAY_INTEGRATED, 1);
+			hid_event_append(hand, finger, 0);
 			CFRelease(finger);
 		}
 	}
-	IOHIDVirtualServiceClientDispatchEvent(screen, hand);
+	hid_virtual_dispatch(screen, hand);
 	CFRelease(hand);
 }
 
@@ -326,12 +356,12 @@ send_button(IOHIDServiceClientRef buttons, const struct annibale_touch *t)
 	if (usage == 0) {
 		return;
 	}
-	event = IOHIDEventCreateKeyboardEvent(NULL, t->time, HID_PAGE_CONSUMER, usage, t->type == ANNIBALE_BUTTON_DOWN, 0);
+	event = hid_event_keyboard(NULL, t->time, HID_PAGE_CONSUMER, usage, t->type == ANNIBALE_BUTTON_DOWN, 0);
 	if (event == NULL) {
 		return;
 	}
-	IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
-	IOHIDVirtualServiceClientDispatchEvent(buttons, event);
+	hid_event_set_int(event, FIELD_IS_BUILT_IN, 1);
+	hid_virtual_dispatch(buttons, event);
 	CFRelease(event);
 }
 
@@ -346,6 +376,9 @@ input_thread(__unused void *arg)
 	int device;
 
 	pthread_setname_np("annibale input");
+	if (!resolve_hid()) {
+		return NULL;
+	}
 	device = open(ANNIBALE_TOUCH_DEVICE, O_RDONLY);
 	if (device < 0) {
 		say("annibale: input: %s: %s\n", ANNIBALE_TOUCH_DEVICE, strerror(errno));
@@ -353,12 +386,12 @@ input_thread(__unused void *arg)
 	}
 	sleep(3);                       /* let backboardd get as far as starting its event server */
 	for (unsigned i = 0; screen == NULL && i < sizeof(types) / sizeof(types[0]); i++) {
-		client = IOHIDEventSystemClientCreateWithType(NULL, types[i], NULL);
+		client = hid_client_create(NULL, types[i], NULL);
 		if (client == NULL) {
 			say("annibale: input: no HID client of type %d\n", types[i]);
 			continue;
 		}
-		IOHIDEventSystemClientScheduleWithDispatchQueue(client, dispatch_queue_create("annibale.input", NULL));
+		hid_client_schedule(client, dispatch_queue_create("annibale.input", NULL));
 		screen = make_service(client, "Annibale touch screen", HID_PAGE_DIGITIZER, HID_USAGE_TOUCH_SCREEN, true);
 		if (screen == NULL) {
 			say("annibale: input: a HID client of type %d may not create services\n", types[i]);

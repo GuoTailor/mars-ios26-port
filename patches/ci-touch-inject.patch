@@ -1,8 +1,7 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 705816d..852d378 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -6960,6 +6960,7 @@ bad:
+@@ -6960,6 +6960,7 @@
   */
  static char exec_inject_conf[4096];
  static int star_sbmetal_enabled = -1;
@@ -10,11 +9,10 @@ index 705816d..852d378 100644
  SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED, exec_inject_conf, sizeof(exec_inject_conf),
      "LIBRARY NAME... [; LIBRARY NAME...]: programs started with the library inserted");
  
-@@ -7050,6 +7051,28 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
- 		env[used] = 0;
- 		any = true;
+@@ -7072,6 +7072,27 @@
+ 			}
+ 		}
  	}
-+
 +	/* mars: the touch screen's HID synthesizer for backboardd (userland/libannibale-touch.c,
 +	 * built by build-shim.yml): samples of /dev/annibale-touch become the digitizer events
 +	 * Darwin's multitouch driver would have sent. Gated by annibale_touch=1, the default;

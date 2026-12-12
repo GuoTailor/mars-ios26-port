@@ -399,36 +399,38 @@ static void
 replay_touches(int device)
 {
 	struct annibale_touch t = { .finger = 0 };
-	int mode = replay_mode();
+	int mode = replay_mode(), wrote = 0, failed = 0;
 
 	if (mode == 0) {
 		return;
 	}
+#define POST() do { if (write(device, &t, sizeof(t)) == (ssize_t)sizeof(t)) { wrote++; } else { failed++; } } while (0)
 	usleep(2000000);
 	t.time = mach_absolute_time();
 	if (mode == 1) {
 		t.type = ANNIBALE_TOUCH_DOWN;
 		t.x = 32768;
 		t.y = 32768;
-		write(device, &t, sizeof(t));
+		POST();
 		usleep(80000);
 		t.type = ANNIBALE_TOUCH_UP;
-		write(device, &t, sizeof(t));
+		POST();
 	} else {
 		t.type = ANNIBALE_TOUCH_DOWN;
 		t.x = 32768;
 		t.y = 64000;
-		write(device, &t, sizeof(t));
+		POST();
 		for (int i = 1; i <= 12; i++) {
 			t.type = ANNIBALE_TOUCH_MOVE;
 			t.y = (uint32_t)(64000 - (64000 - 26000) * i / 12);
-			write(device, &t, sizeof(t));
+			POST();
 			usleep(12000);
 		}
 		t.type = ANNIBALE_TOUCH_UP;
-		write(device, &t, sizeof(t));
+		POST();
 	}
-	say("annibale: input: replay %d posted\n", mode);
+#undef POST
+	say("annibale: input: replay %d posted: %d written, %d failed\n", mode, wrote, failed);
 }
 
 static void *
@@ -447,7 +449,7 @@ input_thread(__unused void *arg)
 		return NULL;
 	}
 	say("annibale: input: the HID symbols are resolved\n");
-	device = open(ANNIBALE_TOUCH_DEVICE, O_RDONLY);
+	device = open(ANNIBALE_TOUCH_DEVICE, O_RDWR);
 	if (device < 0) {
 		say("annibale: input: %s: %s\n", ANNIBALE_TOUCH_DEVICE, strerror(errno));
 		return NULL;

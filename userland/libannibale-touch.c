@@ -451,7 +451,6 @@ input_thread(__unused void *arg)
 		return NULL;
 	}
 	say("annibale: input: %s is open\n", ANNIBALE_TOUCH_DEVICE);
-	sleep(3);                       /* let backboardd get as far as starting its event server */
 	say("annibale: input: making the HID client now\n");
 	for (unsigned i = 0; screen == NULL && i < sizeof(types) / sizeof(types[0]); i++) {
 		say("annibale: input: making a HID client of type %d\n", types[i]);

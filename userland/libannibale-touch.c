@@ -441,19 +441,23 @@ input_thread(__unused void *arg)
 	int device;
 
 	pthread_setname_np("annibale input");
+	say("annibale: input: the input thread runs\n");
 	if (!resolve_hid()) {
 		return NULL;
 	}
+	say("annibale: input: the HID symbols are resolved\n");
 	device = open(ANNIBALE_TOUCH_DEVICE, O_RDONLY);
 	if (device < 0) {
 		say("annibale: input: %s: %s\n", ANNIBALE_TOUCH_DEVICE, strerror(errno));
 		return NULL;
 	}
+	say("annibale: input: %s is open\n", ANNIBALE_TOUCH_DEVICE);
 	sleep(3);                       /* let backboardd get as far as starting its event server */
 	for (unsigned i = 0; screen == NULL && i < sizeof(types) / sizeof(types[0]); i++) {
+		say("annibale: input: making a HID client of type %d\n", types[i]);
 		client = hid_client_create(NULL, types[i], NULL);
+		say("annibale: input: HID client of type %d: %p\n", types[i], (void *)client);
 		if (client == NULL) {
-			say("annibale: input: no HID client of type %d\n", types[i]);
 			continue;
 		}
 		hid_client_schedule(client, dispatch_queue_create("annibale.input", NULL));
@@ -499,5 +503,7 @@ annibale_touch_init(void)
 	say("annibale: input: the library is in backboardd\n");
 	if (pthread_create(&thread, NULL, input_thread, NULL) == 0) {
 		pthread_detach(thread);
+	} else {
+		say("annibale: input: no thread\n");
 	}
 }

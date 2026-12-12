@@ -1,6 +1,6 @@
 --- a/bsd/dev/star/annibale_ufshc.c
 +++ b/bsd/dev/star/annibale_ufshc.c
-@@ -772,3 +772,377 @@
+@@ -772,3 +772,387 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -14,10 +14,13 @@
 + * U-Boot: a wrong sequence that wedges this kernel ends in a panic and a reset by the loader,
 + * where the same sequence in U-Boot left the phone to be reset by hand.
 + *
-+ * The controller itself (0x1d84000) is not touched here; this is only the PHY: power down,
-+ * the serdes/tx/rx/pcs tables (both lanes), out of reset, serdes start, then PCS ready.
-+ * The PHY's reference clocks (CXO 19.2 MHz and GCC's UFS PHY aux) are assumed as the boot
-+ * loader left them; a timeout with them off is what a missing clock enable looks like.
++ * Of the controller (0x1d84000) only REG_UFS_CFG1 is touched: its bit 1 is the PHY's own
++ * soft reset, held across the table writes as the vendor's phy-qcom-ufs-qmp-v4-lahaina.c
++ * holds it, and its bit 0 selects unipro mode after the calibrate. The sequence is the
++ * vendor's, which is also what this phone's UFS 3.1 runs on: the PCS in its own reset while
++ * the base tables and the G4 overlay go in, both lanes, then the serdes start and PCS ready.
++ * The PHY's power domain (GCC_UFS_PHY_GDSC) and its aux clock root are woken here too, as
++ * Linux's genpd and clock drivers do before the PHY is touched.
 + */
 +struct ufsphy_reg { uint32_t off; uint32_t val; };
 +#define UFS_PHY_BASE 0x1d87000ULL
@@ -209,6 +212,7 @@
 +#define UFSHC_SIZE          0x3000
 +#define UFSHC_REG_CFG1      0xdc
 +#define UFSHC_PHY_SOFT_RESET 0x2u
++#define UFSHC_UNIPRO_SEL    0x1u
 +
 +/* The UFS PHY's power domain: the UFS host node's power-domains in the device tree, which
 + * Linux's genpd powers before the PHY is touched. U-Boot's device model does the same through
@@ -276,7 +280,6 @@
 +	    gcc[GCC_UFS_PHY_PHY_AUX_CMD_RCGR / 4], gcc[GCC_UFS_PHY_PHY_AUX_CMD_RCGR / 4 + 1],
 +	    gcc[GCC_UFS_PHY_PHY_AUX_CMD_RCGR / 4 + 2], gcc[GCC_UFS_PHY_PHY_AUX_CMD_RCGR / 4 + 3],
 +	    gcc[GCC_UFS_PHY_PHY_AUX_CMD_RCGR / 4 + 4], gcc[GCC_UFS_CLKREF / 4]);
-+	gcc[GCC_UFS_PHY_BCR / 4] = 0;           /* out of reset */
 +	for (size_t i = 0; i < sizeof(gates) / sizeof(gates[0]); i++) {
 +		gcc[gates[i] / 4] |= 1u;        /* the branch's CLK_EN bit */
 +	}
@@ -284,6 +287,15 @@
 +	__builtin_arm_dsb(15);
 +	ufsphy_gdsc_on(gcc);
 +	ufsphy_aux_rcg_on(gcc);
++	/* The host's core reset as a pulse: GCC_UFS_PHY_BCR bit 0 asserts (1) and releases (0);
++	 * Linux's ufs_qcom_host_reset and U-Boot's ufs_qcom_reset both toggle it. A write of 0
++	 * into a bit that is already 0 resets nothing. */
++	gcc[GCC_UFS_PHY_BCR / 4] |= 1u;
++	__builtin_arm_dsb(15);
++	IOSleep(1);
++	gcc[GCC_UFS_PHY_BCR / 4] &= ~1u;
++	__builtin_arm_dsb(15);
++	IOSleep(2);
 +	ufsphy_log("ufsphy: gcc on: BCR %x, AXI %x, AHB %x, UNIPRO %x, AUX %x, CLKREF %x, GDSC %x/%x\n",
 +	    gcc[GCC_UFS_PHY_BCR / 4], gcc[GCC_UFS_PHY_AXI_CLK / 4], gcc[GCC_UFS_PHY_AHB_CLK / 4],
 +	    gcc[GCC_UFS_PHY_UNIPRO_CORE_CLK / 4], gcc[GCC_UFS_PHY_PHY_AUX_CLK / 4], gcc[GCC_UFS_CLKREF / 4],
@@ -323,6 +335,11 @@
 +		__builtin_arm_dsb(15);
 +		IOSleep(1);
 +	}
++	/* The PCS is held in its own reset while the tables go in, as the vendor's
++	 * phy-qcom-ufs-qmp-v4-lahaina.c does (SW_RESET 1, the calibration, SW_RESET 0); the
++	 * host's PHY soft reset is asserted across the same window. */
++	pcs[UFS_PHY_REG_SW_RESET / 4] |= UFS_PHY_SW_RESET;
++	__builtin_arm_dsb(15);
 +	ufsphy_write(UFS_PHY_SERDES, sm8350_ufsphy_serdes, sizeof(sm8350_ufsphy_serdes) / sizeof(sm8350_ufsphy_serdes[0]));
 +	ufsphy_write(UFS_PHY_SERDES, sm8350_ufsphy_hs_b_serdes,
 +	    sizeof(sm8350_ufsphy_hs_b_serdes) / sizeof(sm8350_ufsphy_hs_b_serdes[0]));
@@ -331,6 +348,18 @@
 +	ufsphy_write(UFS_PHY_RX, sm8350_ufsphy_rx, sizeof(sm8350_ufsphy_rx) / sizeof(sm8350_ufsphy_rx[0]));
 +	ufsphy_write(UFS_PHY_RX + 0x400, sm8350_ufsphy_rx, sizeof(sm8350_ufsphy_rx) / sizeof(sm8350_ufsphy_rx[0]));
 +	ufsphy_write(UFS_PHY_PCS, sm8350_ufsphy_pcs, sizeof(sm8350_ufsphy_pcs) / sizeof(sm8350_ufsphy_pcs[0]));
++	/* The G4 overlay: this phone's UFS 3.1 runs HS-G4, and the vendor's rate_A table is
++	 * exactly the base tables with this overlay written over them (Linux applies it when
++	 * the gear is G4; U-Boot never does, and never applies it at all). */
++	ufsphy_write(UFS_PHY_TX, sm8350_ufsphy_g4_tx, sizeof(sm8350_ufsphy_g4_tx) / sizeof(sm8350_ufsphy_g4_tx[0]));
++	ufsphy_write(UFS_PHY_TX + 0x400, sm8350_ufsphy_g4_tx,
++	    sizeof(sm8350_ufsphy_g4_tx) / sizeof(sm8350_ufsphy_g4_tx[0]));
++	ufsphy_write(UFS_PHY_RX, sm8350_ufsphy_g4_rx, sizeof(sm8350_ufsphy_g4_rx) / sizeof(sm8350_ufsphy_g4_rx[0]));
++	ufsphy_write(UFS_PHY_RX + 0x400, sm8350_ufsphy_g4_rx,
++	    sizeof(sm8350_ufsphy_g4_rx) / sizeof(sm8350_ufsphy_g4_rx[0]));
++	ufsphy_write(UFS_PHY_PCS, sm8350_ufsphy_g4_pcs, sizeof(sm8350_ufsphy_g4_pcs) / sizeof(sm8350_ufsphy_g4_pcs[0]));
++	pcs[UFS_PHY_REG_SW_RESET / 4] &= ~UFS_PHY_SW_RESET;
++	__builtin_arm_dsb(15);
 +	if (ufshc != 0) {
 +		ufshc[UFSHC_REG_CFG1 / 4] &= ~UFSHC_PHY_SOFT_RESET;
 +		__builtin_arm_dsb(15);
@@ -338,8 +367,6 @@
 +		ufsphy_log("ufsphy: ufshc cfg1 %x (the PHY reset released)\n", ufshc[UFSHC_REG_CFG1 / 4]);
 +	}
 +
-+	pcs[UFS_PHY_REG_SW_RESET / 4] &= ~UFS_PHY_SW_RESET;
-+	__builtin_arm_dsb(15);
 +	pcs[UFS_PHY_REG_START / 4] |= UFS_PHY_SERDES_START;
 +	__builtin_arm_dsb(15);
 +
@@ -350,32 +377,15 @@
 +		}
 +		IOSleep(10);
 +	}
-+	ufsphy_log("ufsphy: %s after %d ms: READY %x, PWR %x, START %x, serdes 178 %x, PCS 184 %x, 188 %x\n",
-+	    ready ? "READY" : "NOT READY", ms, pcs[UFS_PHY_REG_READY / 4], pcs[UFS_PHY_REG_PWR / 4],
-+	    pcs[UFS_PHY_REG_START / 4], serdes[0x178 / 4], pcs[0x184 / 4], pcs[0x188 / 4]);
-+
-+	/*
-+	 * A pulse on the PCS's own reset, then the serdes start again: the probe tells a reset
-+	 * latch from a clock or power problem. Linux does not do this; a READY after it would mean
-+	 * the first sequence had left a stale latch.
-+	 */
-+	if (!ready) {
-+		pcs[UFS_PHY_REG_SW_RESET / 4] |= UFS_PHY_SW_RESET;
++	ufsphy_log("ufsphy: %s after %d ms: READY %x, PWR %x, START %x, serdes 68 %x, 140 %x, 144 %x, 178 %x, "
++	    "PCS 2c %x, 148 %x, 184 %x, 188 %x\n", ready ? "READY" : "NOT READY", ms, pcs[UFS_PHY_REG_READY / 4],
++	    pcs[UFS_PHY_REG_PWR / 4], pcs[UFS_PHY_REG_START / 4], serdes[0x68 / 4], serdes[0x140 / 4],
++	    serdes[0x144 / 4], serdes[0x178 / 4], pcs[0x2c / 4], pcs[0x148 / 4], pcs[0x184 / 4], pcs[0x188 / 4]);
++	if (ufshc != 0) {
++		/* After a successful calibrate Linux selects unipro mode: REG_UFS_CFG1 bit 0. */
++		ufshc[UFSHC_REG_CFG1 / 4] |= UFSHC_UNIPRO_SEL;
 +		__builtin_arm_dsb(15);
-+		IOSleep(1);
-+		pcs[UFS_PHY_REG_SW_RESET / 4] &= ~UFS_PHY_SW_RESET;
-+		pcs[UFS_PHY_REG_START / 4] |= UFS_PHY_SERDES_START;
-+		__builtin_arm_dsb(15);
-+		for (ms = 0; ms < 2000; ms += 10) {
-+			ready = pcs[UFS_PHY_REG_READY / 4] & UFS_PHY_PCS_READY;
-+			if (ready) {
-+				break;
-+			}
-+			IOSleep(10);
-+		}
-+		ufsphy_log("ufsphy: after a SW_RESET pulse: %s after %d ms: READY %x, PWR %x, START %x, serdes 178 %x\n",
-+		    ready ? "READY" : "NOT READY", ms, pcs[UFS_PHY_REG_READY / 4], pcs[UFS_PHY_REG_PWR / 4],
-+		    pcs[UFS_PHY_REG_START / 4], serdes[0x178 / 4]);
++		ufsphy_log("ufsphy: ufshc cfg1 %x (unipro mode selected)\n", ufshc[UFSHC_REG_CFG1 / 4]);
 +	}
 +}
 --- a/bsd/dev/star/annibale_ufshc.h

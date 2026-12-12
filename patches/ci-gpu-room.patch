@@ -1,8 +1,21 @@
 diff --git a/bsd/dev/star/annibale_adreno.c b/bsd/dev/star/annibale_adreno.c
-index c75836e..2e993e8 100644
+index c75836e..b0937ec 100644
 --- a/bsd/dev/star/annibale_adreno.c
 +++ b/bsd/dev/star/annibale_adreno.c
-@@ -95,6 +95,7 @@
+@@ -72,8 +72,10 @@
+  *   adreno_speed=N     step 17 asks the GMU for the 3D core's Nth speed. The table is this phone's
+  *                      own ten speeds (dt qcom,gpu-pwrlevels of star, "levels" in brackets):
+  *                      1 315 (64), 2 379 (80), 3 443 (128), 4 491 (144), 5 540 (192), 6 608 (224),
+- *                      7 676 (256), 8 738 (320), 9 778 (384), 10 840 (416) MHz. Default: 10, the
+- *                      most this phone's GPU is rated for.
++ *                      7 676 (256), 8 738 (320), 9 778 (384), 10 840 (416) MHz. Default: 9 (778).
++ *                      On mars the core wedges the SoC at 840 on the first heavy frame; 540, 676
++ *                      and 778 ran it fine, and 840 died even at gfx level 432, so the default
++ *                      is one step below the top until the 840 path is understood.
+  *   adreno_blind=1     step 20 starts the command processor with its microcode nowhere, and
+  *   adreno_stream1=N   step 18 leaves the core's second stream out (0) or gives it an empty
+  *                      context of its own (2): what the SMMU then records shows what the core
+@@ -95,6 +97,7 @@
   * vendor kernel agrees on every offset used here, and is the only source for the frequency counter.
   */
  #include <kern/clock.h>
@@ -10,7 +23,16 @@ index c75836e..2e993e8 100644
  #include <libkern/libkern.h>
  #include <mach/mach_types.h>
  #include <mach/vm_param.h>
-@@ -3276,6 +3277,8 @@ annibale_adreno_quiesce(void)
+@@ -2310,7 +2313,7 @@ static struct block gpu = { "gpu", 0x03d00000, 0x40000 };
+ #define GMU_CORE_GRANTED        (1u << 31)      /* of gmu2host_intr_info */
+ 
+ static uint32_t core_khz;               /* the 3D core's speed, as asked of the GMU */
+-#define GPU_SPEED_DEFAULT       10      /* index into speeds[]: 840 MHz, the most this phone is rated for */
++#define GPU_SPEED_DEFAULT       9       /* index into speeds[]: 778 MHz; 840 wedges mars on the first heavy frame (even at gfx level 432) */
+ 
+ /*
+  * The 3D core's speeds, the same ten the vendor's driver reports (dt: qcom,kgsl-3d0@3d00000/
+@@ -3276,6 +3279,8 @@ annibale_adreno_quiesce(void)
  
  static bool gpu_kept;
  static uint32_t gpu_fence;              /* the number of the last submission */
@@ -19,7 +41,7 @@ index c75836e..2e993e8 100644
  static uint32_t gpu_timed;              /* ... of the last whose times have been added up */
  static uint64_t gpu_ticks;              /* how long the core has worked on the submissions added up */
  static uint32_t gpu_timed_count;
-@@ -3363,6 +3366,7 @@ gpu_address_span(uint64_t size)
+@@ -3363,6 +3368,7 @@ gpu_address_span(uint64_t size)
  extern void AnnibaleGPUStart(void);
  extern bool AnnibaleGPUStartReal(void);
  extern void AnnibaleGPUStop(void);       /* takes the clients' lock, then calls annibale_gpu_stop() */
@@ -27,7 +49,7 @@ index c75836e..2e993e8 100644
  static void gpu_block_stop(void);
  
  /*
-@@ -3564,10 +3568,28 @@ annibale_gpu_map(uint64_t address, uint64_t phys, bool read_only)
+@@ -3564,10 +3570,28 @@ annibale_gpu_map(uint64_t address, uint64_t phys, bool read_only)
  	return space_map(&core_space, address, phys, PTE_CORE | (read_only ? PTE_READ_ONLY : 0));
  }
  
@@ -56,7 +78,7 @@ index c75836e..2e993e8 100644
  	return true;
  }
  
-@@ -3580,10 +3602,7 @@ annibale_gpu_unmap(uint64_t address, uint64_t size)
+@@ -3580,10 +3604,7 @@ annibale_gpu_unmap(uint64_t address, uint64_t size)
  		space_map(&core_space, address + offset, 0, 0);
  	}
  	space_commit(&core_space);
@@ -68,7 +90,7 @@ index c75836e..2e993e8 100644
  	return true;
  }
  
-@@ -3675,6 +3694,98 @@ attach_gpu_completion_irq(void)
+@@ -3675,6 +3696,98 @@ attach_gpu_completion_irq(void)
  	}
  }
  
@@ -167,7 +189,7 @@ index c75836e..2e993e8 100644
  uint32_t
  annibale_gpu_last(void)
  {
-@@ -3923,20 +4034,39 @@ star_gpu_speed_tick(void)
+@@ -3923,20 +4036,39 @@ star_gpu_speed_tick(void)
   * Linux's a6xx_submit puts them in the ring. Returns the submission's number; 0: the ring is
   * full and the core is not reading it.
   */
@@ -212,7 +234,7 @@ index c75836e..2e993e8 100644
  	}
  	gpu_times();
  	star_gpu_speed_tick();
-@@ -3965,26 +4095,84 @@ annibale_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t c
+@@ -3965,26 +4097,84 @@ annibale_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t c
  	ring(0);
  	ring(gpu_fence);
  	ring_send();
@@ -309,7 +331,7 @@ index c75836e..2e993e8 100644
  	}
  }
  
-@@ -4419,6 +4607,7 @@ annibale_adreno_init(void)
+@@ -4419,6 +4609,7 @@ annibale_adreno_init(void)
  			}
  			attach_gpu_completion_irq();
  			AnnibaleGPUStartReal();

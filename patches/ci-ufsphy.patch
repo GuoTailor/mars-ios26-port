@@ -21,7 +21,7 @@
  	if (hc_kept_count != 0) {
  		hc_say_late("ufs: native: what happened in this run, again:\n");
  		for (uint32_t i = hc_kept_count > KEPT_LINES ? hc_kept_count - KEPT_LINES : 0; i < hc_kept_count; i++) {
-@@ -772,3 +779,874 @@
+@@ -772,3 +779,958 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -493,6 +493,85 @@
 +	FlushPoC_DcacheRegion((vm_offset_t)s->ucd, UCD_PRDT + (n != 0 ? 16 * n : 16));
 +}
 +
++/* One command through a slot of the probe's list, waited for by polling the doorbell: the pattern
++ * the probe proved on this hardware (no poller thread, no sleep). Returns 0 or an errno. */
++static int
++ufsphy_slot_run(volatile uint32_t *ufshc, struct hc_slot *s, const struct hc_cmd *c, uint32_t bytes,
++    const char *what)
++{
++	volatile const uint8_t *r;
++	uint32_t bit = 1u << s->number;
++	int ms, rc;
++
++	ufsphy_place_raw(s, c, bytes);
++	if (bytes != 0) {
++		FlushPoC_DcacheRegion((vm_offset_t)s->data, bytes);
++	}
++	ufshc[UFSHC_UTRLDBR / 4] = bit;
++	__builtin_arm_dsb(15);
++	for (ms = 0; ms < 10000; ms += 1) {
++		if ((ufshc[UFSHC_UTRLDBR / 4] & bit) == 0) {
++			break;
++		}
++		IOSleep(1);
++	}
++	FlushPoC_DcacheRegion((vm_offset_t)s->ucd, UCD_PRDT + 64);
++	FlushPoC_DcacheRegion((vm_offset_t)s->utrd, 32);
++	if (bytes != 0) {
++		FlushPoC_DcacheRegion((vm_offset_t)s->data, bytes);
++	}
++	if (ufshc[UFSHC_UTRLDBR / 4] & bit) {
++		ufsphy_log("ufsphy: %s: not done in 10 s (doorbell %x, IS %x)\n", what,
++		    ufshc[UFSHC_UTRLDBR / 4], ufshc[UFSHC_IS / 4]);
++		return ETIMEDOUT;
++	}
++	rc = s->utrd[2] & 0xff;
++	r = (volatile const uint8_t *)s->ucd + UCD_RESPONSE;
++	if (rc != OCS_SUCCESS) {
++		ufsphy_log("ufsphy: %s: OCS %x, type %02x response %02x status %02x\n", what, rc, r[0], r[6], r[7]);
++		return EIO;
++	}
++	return 0;
++}
++
++/* The device init the U-Boot/Linux host driver sends before any read: a NOP OUT, the fDeviceInit
++ * flag set and read until it clears, and a TEST UNIT READY. Without it the device answers no
++ * READ: the doorbell stays set and nothing comes back. */
++static bool
++ufsphy_device_init(volatile uint32_t *ufshc, struct hc_slot *s)
++{
++	struct hc_cmd c;
++	volatile const uint8_t *r;
++	uint32_t value = 1;
++	int tries;
++
++	ufsphy_make_nop(&c, (uint8_t)s->number);
++	if (ufsphy_slot_run(ufshc, s, &c, 0, "nop out") != 0) {
++		return false;
++	}
++	ufsphy_make_query(&c, (uint8_t)s->number, 0x06, 0x01, 0);       /* SET_FLAG fDeviceInit */
++	if (ufsphy_slot_run(ufshc, s, &c, 0, "set fDeviceInit") != 0) {
++		return false;
++	}
++	for (tries = 0; tries < 100 && value != 0; tries++) {
++		ufsphy_make_query(&c, (uint8_t)s->number, 0x05, 0x01, 0);       /* READ_FLAG fDeviceInit */
++		if (ufsphy_slot_run(ufshc, s, &c, 0, "read fDeviceInit") != 0) {
++			return false;
++		}
++		r = (volatile const uint8_t *)s->ucd + UCD_RESPONSE;
++		value = (uint32_t)r[23] & 1u;
++		if (value != 0) {
++			IOSleep(10);
++		}
++	}
++	ufsphy_log("ufsphy: fDeviceInit %s after %d reads\n", value == 0 ? "cleared" : "STILL SET", tries);
++	if (value != 0) {
++		return false;
++	}
++	hc_make_tur(&c, 0, (uint8_t)s->number);
++	return ufsphy_slot_run(ufshc, s, &c, 0, "test unit ready") == 0;
++}
++
 +static void
 +ufsphy_standalone(volatile uint32_t *ufshc)
 +{
@@ -717,10 +796,15 @@
 +	ufshc[UFSHC_UTRLRSR / 4] = 1;
 +	__builtin_arm_dsb(15);
 +	IOSleep(1);
-+	hc_standalone_ufshc = ufshc;
-+	hc_standalone_active = true;
 +	ufsphy_log("ufsphy: standalone: list %llx, run %x, doorbell %x, HCS %x\n", list_pa,
 +	    ufshc[UFSHC_UTRLRSR / 4], ufshc[UFSHC_UTRLDBR / 4], ufshc[UFSHC_HCS / 4]);
++	if (!ufsphy_device_init(ufshc, &hc_standalone_slot)) {
++		ufsphy_log("ufsphy: standalone: the device did not take its init; no storage\n");
++		return false;
++	}
++	hc_standalone_ufshc = ufshc;
++	hc_standalone_active = true;
++	ufsphy_log("ufsphy: standalone: the device is initialized; reads go through its one slot\n");
 +	return true;
 +}
 +

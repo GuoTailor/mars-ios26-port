@@ -1,6 +1,6 @@
 name: build-shim
+# 2026-12-13: 本机 Mac 可直接编 shim（xcrun iphoneos clang），CI 只作备份、手动触发。
 on:
-  push:
   workflow_dispatch:
 
 jobs:

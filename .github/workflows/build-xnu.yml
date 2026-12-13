@@ -5,13 +5,9 @@ name: build-xnu
 # "configuration 'macos-14-arm64-us-default' is not supported"），因此用 macos-15-intel。
 # 产物：mach.release.bcm2837（可再在本地打包成 fastboot boot 镜像）。
 
+# 2026-12-13: 内核改在本机 Mac 上构建（~/mars26/build-xnu-local.sh），
+# CI 只作备份，不再随 push 自动跑；需要时在 Actions 页手动 Run workflow。
 on:
-  push:
-    paths:
-      - ".github/workflows/build-xnu.yml"
-      - "patches/**"
-      - "third_party/**"
-      - "scripts/**"
   workflow_dispatch:
     inputs:
       star_ref:

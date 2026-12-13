@@ -21,7 +21,7 @@
  	if (hc_kept_count != 0) {
  		hc_say_late("ufs: native: what happened in this run, again:\n");
  		for (uint32_t i = hc_kept_count > KEPT_LINES ? hc_kept_count - KEPT_LINES : 0; i < hc_kept_count; i++) {
-@@ -772,3 +779,1103 @@
+@@ -772,3 +779,1193 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -790,16 +790,24 @@
 +/* ---- the standalone controller: one slot of this kernel's own, no loader ----------------------- */
 +
 +/* hc_standalone_active is defined near the top of this file (the quiesce path reads it too). */
-+static struct hc_slot hc_standalone_slot;
++/* Four slots read a 1 MB group per doorbell. Each slot's request list entry is even (2*i), the
++ * ShenguUfs layout: two 32-byte UTRDs share a 64-byte cache line, and one line's clean or
++ * invalidate must not carry the other slot's descriptor with it. The UPIU task tag is that
++ * same entry (NativeUfs.cpp: "The task tag is the slot's request list entry, unique among the
++ * commands in flight"): four commands in flight with one tag are aborted by the device, which
++ * is what the all-tag-0 group did (slot 0 done, slots 1..3 OCS 6). */
++#define HC_RA_SLOTS 4
++static struct hc_slot hc_standalone_slots[HC_RA_SLOTS];
++#define hc_standalone_slot hc_standalone_slots[0]
 +/* what the disk root costs: calls, commands, bytes, and the time each call took (hc_us_since) */
 +static uint64_t hc_standalone_reads, hc_standalone_cmds, hc_standalone_bytes, hc_standalone_us, hc_standalone_wait_us;
 +static uint64_t hc_standalone_cmd_us;
 +static uint64_t hc_standalone_poll_us, hc_standalone_place_us, hc_standalone_post_us;
-+/* a window of the slot's data buffer, kept in memory: a read that falls in it is a memcpy,
-+ * and a miss brings 64 blocks back in one command (the pager asks for 4 KB at a time, and
-+ * the command costs tens of milliseconds whatever its length) */
-+#define HC_RA_BLOCKS ((256 * 1024) / BLOCK)
-+static uint8_t *hc_standalone_cache;
++/* a window of the slots' data buffers, kept in memory: a read that falls in it is a memcpy,
++ * and a miss brings the whole 1 MB group back in one doorbell (the pager asks for 4 KB at a
++ * time, and a command costs tens of milliseconds whatever its length) */
++#define HC_RA_BLOCKS ((256 * 1024) / BLOCK)             /* one slot's window */
++#define HC_RA_GROUP  (HC_RA_SLOTS * HC_RA_BLOCKS)       /* the four together: 1 MB */
 +static uint64_t hc_standalone_cache_lba;
 +static uint32_t hc_standalone_cache_blocks;
 +static volatile uint32_t *hc_standalone_ufshc;
@@ -816,7 +824,8 @@
 +{
 +	volatile uint32_t *ufshc = NULL;
 +	vm_offset_t list_va = 0, ucd_va = 0, data_va = 0;
-+	uint64_t list_pa, ucd_pa;
++	uint64_t list_pa, ucd_pa, data_pa;
++	uint32_t i;
 +
 +	if (!ufsphy_wake(&ufshc)) {
 +		return false;
@@ -826,24 +835,25 @@
 +	}
 +	if (kmem_alloc_contig(kernel_map, &list_va, PAGE_SIZE, PAGE_MASK, 0, 0,
 +	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
-+	    kmem_alloc_contig(kernel_map, &ucd_va, PAGE_SIZE, PAGE_MASK, 0, 0,
++	    kmem_alloc_contig(kernel_map, &ucd_va, round_page((vm_size_t)HC_RA_SLOTS * 2048), PAGE_MASK, 0, 0,
 +	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
-+	    kmem_alloc_contig(kernel_map, &data_va, round_page(256 * 1024), PAGE_MASK, 0, 0,
++	    kmem_alloc_contig(kernel_map, &data_va, round_page((vm_size_t)HC_RA_SLOTS * 256 * 1024), PAGE_MASK, 0, 0,
 +	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-+		ufsphy_log("ufsphy: standalone: no memory for the slot\n");
++		ufsphy_log("ufsphy: standalone: no memory for the slots\n");
 +		return false;
 +	}
 +	list_pa = kvtophys(list_va);
 +	ucd_pa = kvtophys(ucd_va);
-+	hc_standalone_slot.number = 0;
-+	hc_standalone_slot.utrd = (volatile uint32_t *)list_va;
-+	hc_standalone_slot.ucd = (volatile uint32_t *)ucd_va;
-+	hc_standalone_slot.ucd_pa = ucd_pa;
-+	hc_standalone_slot.data = (uint8_t *)data_va;
-+	hc_standalone_slot.data_pa = kvtophys(data_va);
-+	hc_standalone_cache = (uint8_t *)kalloc_data((vm_size_t)HC_RA_BLOCKS * BLOCK, Z_WAITOK);
-+	if (hc_standalone_cache != NULL) {
-+		bzero(hc_standalone_cache, (size_t)HC_RA_BLOCKS * BLOCK);
++	data_pa = kvtophys(data_va);
++	for (i = 0; i < HC_RA_SLOTS; i++) {
++		struct hc_slot *slot = &hc_standalone_slots[i];
++
++		slot->number = i;
++		slot->utrd = (volatile uint32_t *)list_va + i * 16;     /* list entry 2*i, 64-byte spaced */
++		slot->ucd = (volatile uint32_t *)ucd_va + i * 512;      /* 2048 bytes each */
++		slot->ucd_pa = ucd_pa + (uint64_t)i * 2048;
++		slot->data = (uint8_t *)data_va + (size_t)i * 256 * 1024;
++		slot->data_pa = data_pa + (uint64_t)i * 256 * 1024;
 +	}
 +	hc_standalone_cache_blocks = 0;
 +	ufshc[UFSHC_UTRLBA / 4] = (uint32_t)list_pa;
@@ -932,9 +942,84 @@
 +	return 0;
 +}
 +
-+/* One read through the standalone slot, in 4 KB blocks of the unit. A hit in the cache window
-+ * is a memcpy; a miss brings the aligned 256 KB window in one command and then serves from it.
-+ * The slot is the only one there is, and the file systems may ask from more than one thread:
++/* Four 256 KB reads in one go: one command in each of the four slots, one doorbell write.
++ * Slot i's request list entry and task tag are 2*i, so the tags are unique among the four
++ * commands in flight (the all-tag-0 group had slot 0 done and slots 1..3 OCS 6). */
++static int
++hc_standalone_fetch_group(uint64_t base)
++{
++	const uint32_t bits = 0x55u;            /* entries 0, 2, 4, 6 */
++	int ms, error = 0;
++	uint32_t i;
++	uint64_t t0 = mach_absolute_time(), t1, t2, t3;
++
++	for (i = 0; i < HC_RA_SLOTS; i++) {
++		struct hc_slot *slot = &hc_standalone_slots[i];
++		struct hc_cmd c;
++
++		hc_make_read(&c, 0, (uint8_t)(2 * i), (uint32_t)(base + (uint64_t)i * HC_RA_BLOCKS),
++		    (uint32_t)HC_RA_BLOCKS);
++		if (hc_place(slot, &c, (uint32_t)HC_RA_BLOCKS * BLOCK) != 0) {
++			return EPERM;
++		}
++		FlushPoC_DcacheRegion((vm_offset_t)slot->ucd, UCD_PRDT + 64);
++		FlushPoC_DcacheRegion((vm_offset_t)slot->utrd, 32);
++		FlushPoC_DcacheRegion((vm_offset_t)slot->data, (size_t)HC_RA_BLOCKS * BLOCK);
++	}
++	__builtin_arm_dsb(15);
++	hc_standalone_ufshc[UFSHC_UTRLDBR / 4] = bits;
++	__builtin_arm_dsb(15);
++	t1 = mach_absolute_time();
++	hc_standalone_place_us += hc_us_since(t0);
++	for (ms = 0; ms < 10000; ms += 1) {
++		int spins;
++
++		for (spins = 0; spins < 100000; spins++) {
++			if ((hc_standalone_ufshc[UFSHC_UTRLDBR / 4] & bits) == 0) {
++				break;
++			}
++			__builtin_arm_isb(15);
++		}
++		if ((hc_standalone_ufshc[UFSHC_UTRLDBR / 4] & bits) == 0) {
++			break;
++		}
++		IOSleep(1);
++	}
++	t2 = mach_absolute_time();
++	hc_standalone_poll_us += hc_us_since(t1);
++	for (i = 0; i < HC_RA_SLOTS; i++) {
++		struct hc_slot *slot = &hc_standalone_slots[i];
++
++		FlushPoC_DcacheRegion((vm_offset_t)slot->ucd, UCD_PRDT + 64);
++		FlushPoC_DcacheRegion((vm_offset_t)slot->utrd, 32);
++		FlushPoC_DcacheRegion((vm_offset_t)slot->data, (size_t)HC_RA_BLOCKS * BLOCK);
++	}
++	t3 = mach_absolute_time();
++	hc_standalone_post_us += hc_us_since(t2);
++	if (hc_standalone_ufshc[UFSHC_UTRLDBR / 4] & bits) {
++		ufsphy_log("ufsphy: standalone: group %llu: not done in 10 s (doorbell %x, IS %x)\n",
++		    base, hc_standalone_ufshc[UFSHC_UTRLDBR / 4], hc_standalone_ufshc[UFSHC_IS / 4]);
++		return ETIMEDOUT;
++	}
++	for (i = 0; i < HC_RA_SLOTS; i++) {
++		struct hc_slot *slot = &hc_standalone_slots[i];
++		volatile const uint8_t *r = (volatile const uint8_t *)slot->ucd + UCD_RESPONSE;
++		int rc = slot->utrd[2] & 0xff;
++
++		if (rc != OCS_SUCCESS || (r[0] & 0x3f) != UPIU_RESPONSE || r[6] != 0 || r[7] != 0) {
++			ufsphy_log("ufsphy: standalone: group %llu slot %u: OCS %x, type %02x response %02x status %02x\n",
++			    base, i, rc, r[0], r[6], r[7]);
++			error = EIO;
++		}
++	}
++	hc_standalone_cmds += HC_RA_SLOTS;
++	hc_standalone_cmd_us += hc_us_since(t0);
++	return error;
++}
++
++/* One read through the standalone slots, in 4 KB blocks of the unit. A hit in the cache window
++ * is a memcpy; a miss brings the aligned 1 MB group in one doorbell and then serves from it.
++ * The four slots are all there is, and the file systems may ask from more than one thread:
 + * hc_lock is held for the whole request, as it is for the loader's list. */
 +int
 +annibale_ufshc_standalone_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
@@ -966,30 +1051,35 @@
 +			error = EINVAL;
 +			break;
 +		}
-+		if (hc_standalone_cache != NULL && blocks <= HC_RA_BLOCKS) {
-+			uint64_t win = first & ~(uint64_t)(HC_RA_BLOCKS - 1);
++		if (blocks <= HC_RA_BLOCKS && first + blocks <= 0xffffffffULL) {
++			uint64_t win = first & ~(uint64_t)(HC_RA_GROUP - 1);
 +
-+			if (first + blocks > win + HC_RA_BLOCKS || win + HC_RA_BLOCKS > 0xffffffffULL) {
-+				win = first;    /* it would not fit one window: one command, no cache */
-+			} else if (hc_standalone_cache_blocks != 0 && first >= hc_standalone_cache_lba &&
++			if (first + blocks > win + HC_RA_GROUP || win + HC_RA_GROUP > 0xffffffffULL) {
++				win = first;    /* it would not fit one window: one group of its own */
++			}
++			if (hc_standalone_cache_blocks != 0 && first >= hc_standalone_cache_lba &&
 +			    first + blocks <= hc_standalone_cache_lba + hc_standalone_cache_blocks) {
-+				memcpy(dst, hc_standalone_cache +
-+				    (size_t)(first - hc_standalone_cache_lba) * BLOCK + skip, (size_t)take);
++				uint64_t slot = (first - hc_standalone_cache_lba) / HC_RA_BLOCKS;
++
++				memcpy(dst, hc_standalone_slots[slot].data +
++				    (size_t)(first - hc_standalone_cache_lba - slot * HC_RA_BLOCKS) * BLOCK + skip,
++				    (size_t)take);
 +				offset += take;
 +				dst += take;
 +				len -= take;
 +				continue;
-+			} else {
-+				error = hc_standalone_fetch(win, HC_RA_BLOCKS);
-+				if (error != 0) {
-+					break;
-+				}
-+				memcpy(hc_standalone_cache, s->data, (size_t)HC_RA_BLOCKS * BLOCK);
-+				hc_standalone_cache_lba = win;
-+				hc_standalone_cache_blocks = HC_RA_BLOCKS;
-+				continue;
 +			}
++			error = hc_standalone_fetch_group(win);
++			if (error != 0) {
++				break;
++			}
++			hc_standalone_cache_lba = win;
++			hc_standalone_cache_blocks = HC_RA_GROUP;
++			continue;
 +		}
++		/* the group is fetched from the slots' buffers: a direct command into slot 0
++		 * overwrites one of them, so the window is no longer trusted */
++		hc_standalone_cache_blocks = 0;
 +		error = hc_standalone_fetch(first, blocks);
 +		if (error != 0) {
 +			break;

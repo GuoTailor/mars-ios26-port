@@ -1,6 +1,6 @@
 --- a/bsd/dev/star/annibale_ufshc.c
 +++ b/bsd/dev/star/annibale_ufshc.c
-@@ -772,3 +772,387 @@
+@@ -772,3 +772,494 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -214,6 +214,23 @@
 +#define UFSHC_PHY_SOFT_RESET 0x2u
 +#define UFSHC_UNIPRO_SEL    0x1u
 +
++/* The UIC command interface (UFSHCI 0x90..0x9c): DME_GET reads a UniPro attribute, the link
++ * startup command brings the UniPro link up. The command completes with IS bit 0x400; the
++ * result code is in ARG2's low byte and a DME_GET's value in ARG3. */
++#define UFSHC_UIC_CMD       0x90
++#define UFSHC_UIC_ARG1      0x94
++#define UFSHC_UIC_ARG2      0x98
++#define UFSHC_UIC_ARG3      0x9c
++#define IS_UIC_COMPL        0x400u
++#define HCS_UIC_READY       0x8u
++#define HCS_UTMRLRDY        0x4u
++#define UIC_CMD_DME_GET     0x01u
++#define UIC_CMD_DME_LINK_STARTUP 0x16u
++#define UIC_ARG_MIB(mib)    ((uint32_t)((mib) & 0xffffu) << 16)
++#define PA_ACTIVERXDATALANES 0x1580u
++#define PA_CONNECTEDRXDATALANES 0x1581u
++#define PA_MAXRXHSGEAR      0x1587u
++
 +/* The UFS PHY's power domain: the UFS host node's power-domains in the device tree, which
 + * Linux's genpd powers before the PHY is touched. U-Boot's device model does the same through
 + * qcom_power (clock-qcom.c): clear SW_COLLAPSE, poll the status for POWER_UP_COMPLETE or
@@ -302,13 +319,100 @@
 +	    gcc[GCC_UFS_PHY_GDSC / 4], gcc[GCC_UFS_PHY_GDSC_STATUS / 4]);
 +}
 +
++/* One UIC command. Returns the result code (0 is success), or 0xfffffff[e,d] for "the controller
++ * is not ready" and "no completion"; a DME_GET's value comes back through value. */
++static uint32_t
++ufsphy_uic(volatile uint32_t *ufshc, uint32_t opcode, uint32_t arg1, uint32_t *value)
++{
++	uint32_t is = 0;
++	int ms;
++
++	if (!(ufshc[UFSHC_HCS / 4] & HCS_UIC_READY)) {
++		return 0xfffffffeu;
++	}
++	ufshc[UFSHC_UIC_ARG1 / 4] = arg1;
++	ufshc[UFSHC_UIC_ARG2 / 4] = 0;
++	ufshc[UFSHC_UIC_ARG3 / 4] = 0;
++	__builtin_arm_dsb(15);
++	ufshc[UFSHC_UIC_CMD / 4] = opcode;
++	__builtin_arm_dsb(15);
++	for (ms = 0; ms < 100; ms += 1) {
++		is = ufshc[UFSHC_IS / 4];
++		if (is & IS_UIC_COMPL) {
++			break;
++		}
++		IOSleep(1);
++	}
++	if (!(is & IS_UIC_COMPL)) {
++		return 0xfffffffdu;
++	}
++	ufshc[UFSHC_IS / 4] = is;               /* IS is cleared by writing back what it read */
++	__builtin_arm_dsb(15);
++	if (value != NULL) {
++		*value = ufshc[UFSHC_UIC_ARG3 / 4];
++	}
++	return ufshc[UFSHC_UIC_ARG2 / 4] & 0xffu;
++}
++
++/* HCE on, the lists' ready bits, then the UniPro link: a DME_GET of the connected lanes tells
++ * whether it is up; if it is not, a link startup command is sent and the lanes are asked again.
++ * Nothing here moves data; no list is put into the controller. */
++static void
++ufsphy_controller_on(volatile uint32_t *ufshc)
++{
++	uint32_t v = 0, lanes = 0, active = 0, gear = 0, result;
++	int ms;
++
++	ufsphy_log("ufsphy: ctrl: HCE %x, HCS %x, IS %x (before)\n", ufshc[UFSHC_HCE / 4],
++	    ufshc[UFSHC_HCS / 4], ufshc[UFSHC_IS / 4]);
++	ufshc[UFSHC_HCE / 4] |= 1u;             /* CONTROLLER_ENABLE */
++	__builtin_arm_dsb(15);
++	IOSleep(1);
++	for (ms = 0; ms < 100; ms += 1) {
++		if (ufshc[UFSHC_HCE / 4] & 1u) {
++			break;
++		}
++		IOSleep(1);
++	}
++	ufsphy_log("ufsphy: ctrl: HCE %x after %d ms, HCS %x, IS %x\n", ufshc[UFSHC_HCE / 4], ms,
++	    ufshc[UFSHC_HCS / 4], ufshc[UFSHC_IS / 4]);
++	for (ms = 0; ms < 100; ms += 1) {
++		if ((ufshc[UFSHC_HCS / 4] & (HCS_UTRLRDY | HCS_UTMRLRDY)) == (HCS_UTRLRDY | HCS_UTMRLRDY)) {
++			break;
++		}
++		IOSleep(1);
++	}
++	v = ufshc[UFSHC_HCS / 4];
++	ufsphy_log("ufsphy: ctrl: HCS %x after %d ms (DP %u, UTRLRDY %u, UTMRLRDY %u, UIC ready %u)\n", v, ms,
++	    v & 1u, (v >> 1) & 1u, (v >> 2) & 1u, (v >> 3) & 1u);
++
++	result = ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(PA_CONNECTEDRXDATALANES), &lanes);
++	ufsphy_log("ufsphy: uic: connected lanes: result %x, value %x\n", result, lanes);
++	if (result != 0 || lanes == 0) {
++		result = ufsphy_uic(ufshc, UIC_CMD_DME_LINK_STARTUP, 0, NULL);
++		ufsphy_log("ufsphy: uic: link startup: result %x, HCS %x, IS %x\n", result,
++		    ufshc[UFSHC_HCS / 4], ufshc[UFSHC_IS / 4]);
++		IOSleep(10);
++		result = ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(PA_CONNECTEDRXDATALANES), &lanes);
++		ufsphy_log("ufsphy: uic: connected lanes after the link startup: result %x, value %x\n", result,
++		    lanes);
++	}
++	result = ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(PA_ACTIVERXDATALANES), &active);
++	ufsphy_log("ufsphy: uic: active lanes: result %x, value %x\n", result, active);
++	result = ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(PA_MAXRXHSGEAR), &gear);
++	ufsphy_log("ufsphy: uic: max HS gear: result %x, value %x\n", result, gear);
++	ufsphy_log("ufsphy: ctrl: HCE %x, HCS %x, IS %x (after)\n", ufshc[UFSHC_HCE / 4],
++	    ufshc[UFSHC_HCS / 4], ufshc[UFSHC_IS / 4]);
++}
++
 +void
 +annibale_ufsphy_probe(void)
 +{
 +	volatile uint32_t *pcs, *serdes, *ufshc;
-+	uint32_t ready = 0;
++	uint32_t ready = 0, ufs_init = 0;
 +	int ms;
 +
++	PE_parse_boot_argn("ufs_init", &ufs_init, sizeof(ufs_init));
 +	ufsphy_base = ml_io_map_unmappable(UFS_PHY_BASE, 0x1000, VM_WIMG_DEFAULT);
 +	if (ufsphy_base == 0) {
 +		ufsphy_log("ufsphy: no mapping for the PHY at %llx\n", UFS_PHY_BASE);
@@ -386,6 +490,9 @@
 +		ufshc[UFSHC_REG_CFG1 / 4] |= UFSHC_UNIPRO_SEL;
 +		__builtin_arm_dsb(15);
 +		ufsphy_log("ufsphy: ufshc cfg1 %x (unipro mode selected)\n", ufshc[UFSHC_REG_CFG1 / 4]);
++	}
++	if (ufs_init && ufshc != 0) {
++		ufsphy_controller_on(ufshc);
 +	}
 +}
 --- a/bsd/dev/star/annibale_ufshc.h

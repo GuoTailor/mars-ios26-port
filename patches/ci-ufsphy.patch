@@ -21,7 +21,7 @@
  	if (hc_kept_count != 0) {
  		hc_say_late("ufs: native: what happened in this run, again:\n");
  		for (uint32_t i = hc_kept_count > KEPT_LINES ? hc_kept_count - KEPT_LINES : 0; i < hc_kept_count; i++) {
-@@ -772,3 +779,1112 @@
+@@ -772,3 +779,1120 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -454,14 +454,20 @@
 +	result = ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(PA_ACTIVERXDATALANES), &active);
 +	ufsphy_log("ufsphy: uic: active lanes: result %x, value %x\n", result, active);
 +	result = ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(PA_MAXRXHSGEAR), &gear);
-+
++	ufsphy_log("ufsphy: uic: max HS gear: result %x, value %x\n", result, gear);
 +	{
-+		uint32_t pm = (1u << 7) | (4u << 4) | 1u, got = 0;
++		static const uint32_t tries[] = { 0xc2u, 0xc1u, 0x42u, 0x41u };
++		uint32_t i, got = 0;
 +
-+		/* the link starts in PWM-G1: ask for FAST, HS-G4, one lane; if the
-+		 * device does not take it, the reads below still go (slowly) */
-+		result = ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_PWRMODE), pm);
-+		ufsphy_log("ufsphy: uic: power mode %x: result %x\n", pm, result);
++		/* the link starts in PWM-G1: ask for FAST, HS-G4; if the device
++		 * does not take it, the reads below still go (slowly) */
++		for (i = 0; i < sizeof(tries) / sizeof(tries[0]); i++) {
++			result = ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_PWRMODE), tries[i]);
++			ufsphy_log("ufsphy: uic: power mode %x: result %x\n", tries[i], result);
++			if (result == 0) {
++				break;
++			}
++		}
 +		if (result == 0) {
 +			IOSleep(10);
 +			result = ufsphy_uic(ufshc, UIC_CMD_DME_LINK_STARTUP, 0, NULL);
@@ -470,9 +476,11 @@
 +			IOSleep(10);
 +			ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(PA_PWRMODE), &got);
 +			ufsphy_log("ufsphy: uic: power mode now %x\n", got);
++			result = ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(PA_CONNECTEDRXDATALANES), &lanes);
++			ufsphy_log("ufsphy: uic: connected lanes after the power mode: result %x, value %x\n",
++			    result, lanes);
 +		}
 +	}
-+	ufsphy_log("ufsphy: uic: max HS gear: result %x, value %x\n", result, gear);
 +	ufsphy_log("ufsphy: ctrl: HCE %x, HCS %x, IS %x (after)\n", ufshc[UFSHC_HCE / 4],
 +	    ufshc[UFSHC_HCS / 4], ufshc[UFSHC_IS / 4]);
 +	return lanes != 0;

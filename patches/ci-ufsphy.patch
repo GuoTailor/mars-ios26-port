@@ -21,7 +21,7 @@
  	if (hc_kept_count != 0) {
  		hc_say_late("ufs: native: what happened in this run, again:\n");
  		for (uint32_t i = hc_kept_count > KEPT_LINES ? hc_kept_count - KEPT_LINES : 0; i < hc_kept_count; i++) {
-@@ -772,3 +779,1100 @@
+@@ -772,3 +779,1174 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -789,7 +789,11 @@
 +/* ---- the standalone controller: one slot of this kernel's own, no loader ----------------------- */
 +
 +/* hc_standalone_active is defined near the top of this file (the quiesce path reads it too). */
-+static struct hc_slot hc_standalone_slot;
++#define HC_RA_SLOTS 4
++#define HC_RA_BLOCKS ((256 * 1024) / BLOCK)              /* one slot's window */
++#define HC_RA_GROUP (HC_RA_SLOTS * HC_RA_BLOCKS)         /* the four together: 1 MB */
++static struct hc_slot hc_standalone_slots[HC_RA_SLOTS];
++#define hc_standalone_slot hc_standalone_slots[0]
 +/* what the disk root costs: calls, commands, bytes, and the time each call took (hc_us_since) */
 +static uint64_t hc_standalone_reads, hc_standalone_cmds, hc_standalone_bytes, hc_standalone_us, hc_standalone_wait_us;
 +static uint64_t hc_standalone_cmd_us;
@@ -797,7 +801,6 @@
 +/* a window of the slot's data buffer, kept in memory: a read that falls in it is a memcpy,
 + * and a miss brings 64 blocks back in one command (the pager asks for 4 KB at a time, and
 + * the command costs tens of milliseconds whatever its length) */
-+#define HC_RA_BLOCKS (32)
 +static uint8_t *hc_standalone_cache;
 +static uint64_t hc_standalone_cache_lba;
 +static uint32_t hc_standalone_cache_blocks;
@@ -815,7 +818,8 @@
 +{
 +	volatile uint32_t *ufshc = NULL;
 +	vm_offset_t list_va = 0, ucd_va = 0, data_va = 0;
-+	uint64_t list_pa, ucd_pa;
++	uint64_t list_pa, ucd_pa, data_pa;
++	uint32_t i;
 +
 +	if (!ufsphy_wake(&ufshc)) {
 +		return false;
@@ -825,24 +829,29 @@
 +	}
 +	if (kmem_alloc_contig(kernel_map, &list_va, PAGE_SIZE, PAGE_MASK, 0, 0,
 +	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
-+	    kmem_alloc_contig(kernel_map, &ucd_va, PAGE_SIZE, PAGE_MASK, 0, 0,
++	    kmem_alloc_contig(kernel_map, &ucd_va, round_page((vm_size_t)HC_RA_SLOTS * 2048), PAGE_MASK, 0, 0,
 +	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
-+	    kmem_alloc_contig(kernel_map, &data_va, round_page(256 * 1024), PAGE_MASK, 0, 0,
++	    kmem_alloc_contig(kernel_map, &data_va, round_page((vm_size_t)HC_RA_SLOTS * 256 * 1024), PAGE_MASK, 0, 0,
 +	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 +		ufsphy_log("ufsphy: standalone: no memory for the slot\n");
 +		return false;
 +	}
 +	list_pa = kvtophys(list_va);
 +	ucd_pa = kvtophys(ucd_va);
-+	hc_standalone_slot.number = 0;
-+	hc_standalone_slot.utrd = (volatile uint32_t *)list_va;
-+	hc_standalone_slot.ucd = (volatile uint32_t *)ucd_va;
-+	hc_standalone_slot.ucd_pa = ucd_pa;
-+	hc_standalone_slot.data = (uint8_t *)data_va;
-+	hc_standalone_slot.data_pa = kvtophys(data_va);
-+	hc_standalone_cache = (uint8_t *)kalloc_data((vm_size_t)HC_RA_BLOCKS * BLOCK, Z_WAITOK);
++	data_pa = kvtophys(data_va);
++	for (i = 0; i < HC_RA_SLOTS; i++) {
++		struct hc_slot *slot = &hc_standalone_slots[i];
++
++		slot->number = i;
++		slot->utrd = (volatile uint32_t *)list_va + i * 8;              /* 32 bytes each */
++		slot->ucd = (volatile uint32_t *)ucd_va + i * 512;              /* 2048 bytes each */
++		slot->ucd_pa = ucd_pa + (uint64_t)i * 2048;
++		slot->data = (uint8_t *)data_va + (size_t)i * 256 * 1024;
++		slot->data_pa = data_pa + (uint64_t)i * 256 * 1024;
++	}
++	hc_standalone_cache = (uint8_t *)kalloc_data((vm_size_t)HC_RA_GROUP * BLOCK, Z_WAITOK);
 +	if (hc_standalone_cache != NULL) {
-+		bzero(hc_standalone_cache, (size_t)HC_RA_BLOCKS * BLOCK);
++		bzero(hc_standalone_cache, (size_t)HC_RA_GROUP * BLOCK);
 +	}
 +	hc_standalone_cache_blocks = 0;
 +	ufshc[UFSHC_UTRLBA / 4] = (uint32_t)list_pa;
@@ -929,6 +938,69 @@
 +	return 0;
 +}
 +
++/* Four windows in one go: one command in each of the four slots, one doorbell write; the
++ * commands run together, so a 1 MB group costs about what one command costs. */
++static int
++hc_standalone_fetch_group(uint64_t base)
++{
++	const uint32_t bits = (1u << HC_RA_SLOTS) - 1u;
++	int ms, error = 0;
++	uint32_t i;
++
++	for (i = 0; i < HC_RA_SLOTS; i++) {
++		struct hc_slot *slot = &hc_standalone_slots[i];
++		struct hc_cmd c;
++
++		hc_make_read(&c, 0, 0, (uint32_t)(base + (uint64_t)i * HC_RA_BLOCKS), (uint32_t)HC_RA_BLOCKS);
++		if (hc_place(slot, &c, (uint32_t)HC_RA_BLOCKS * BLOCK) != 0) {
++			return EPERM;
++		}
++		FlushPoC_DcacheRegion((vm_offset_t)slot->data, (size_t)HC_RA_BLOCKS * BLOCK);
++	}
++	__builtin_arm_dsb(15);
++	hc_standalone_ufshc[UFSHC_UTRLDBR / 4] = bits;
++	__builtin_arm_dsb(15);
++	for (ms = 0; ms < 10000; ms += 1) {
++		int spins;
++
++		for (spins = 0; spins < 100000; spins++) {
++			if ((hc_standalone_ufshc[UFSHC_UTRLDBR / 4] & bits) == 0) {
++				break;
++			}
++			__builtin_arm_isb(15);
++		}
++		if ((hc_standalone_ufshc[UFSHC_UTRLDBR / 4] & bits) == 0) {
++			break;
++		}
++		IOSleep(1);
++	}
++	for (i = 0; i < HC_RA_SLOTS; i++) {
++		struct hc_slot *slot = &hc_standalone_slots[i];
++
++		FlushPoC_DcacheRegion((vm_offset_t)slot->ucd, UCD_PRDT + 64);
++		FlushPoC_DcacheRegion((vm_offset_t)slot->utrd, 32);
++		FlushPoC_DcacheRegion((vm_offset_t)slot->data, (size_t)HC_RA_BLOCKS * BLOCK);
++	}
++	if (hc_standalone_ufshc[UFSHC_UTRLDBR / 4] & bits) {
++		ufsphy_log("ufsphy: standalone: group %llu: not done in 10 s (doorbell %x, IS %x)\n",
++		    base, hc_standalone_ufshc[UFSHC_UTRLDBR / 4], hc_standalone_ufshc[UFSHC_IS / 4]);
++		return ETIMEDOUT;
++	}
++	for (i = 0; i < HC_RA_SLOTS; i++) {
++		struct hc_slot *slot = &hc_standalone_slots[i];
++		volatile const uint8_t *r = (volatile const uint8_t *)slot->ucd + UCD_RESPONSE;
++		int rc = slot->utrd[2] & 0xff;
++
++		if (rc != OCS_SUCCESS || (r[0] & 0x3f) != UPIU_RESPONSE || r[6] != 0 || r[7] != 0) {
++			ufsphy_log("ufsphy: standalone: group %llu slot %u: OCS %x, type %02x response %02x status %02x\n",
++			    base, i, rc, r[0], r[6], r[7]);
++			error = EIO;
++		}
++	}
++	hc_standalone_cmds += HC_RA_SLOTS;
++	return error;
++}
++
 +/* One read through the standalone slot, in 4 KB blocks of the unit. A hit in the cache window
 + * is a memcpy; a miss brings the aligned 256 KB window in one command and then serves from it.
 + * The slot is the only one there is, and the file systems may ask from more than one thread:
@@ -964,26 +1036,28 @@
 +			break;
 +		}
 +		if (hc_standalone_cache != NULL && blocks <= HC_RA_BLOCKS) {
-+			uint64_t win = first & ~(uint64_t)(HC_RA_BLOCKS - 1);
++			uint64_t grp = first & ~(uint64_t)(HC_RA_GROUP - 1);
 +
-+			if (first + blocks > win + HC_RA_BLOCKS || win + HC_RA_BLOCKS > 0xffffffffULL) {
-+				win = first;    /* it would not fit one window: one command, no cache */
-+			} else if (hc_standalone_cache_blocks != 0 && first >= hc_standalone_cache_lba &&
-+			    first + blocks <= hc_standalone_cache_lba + hc_standalone_cache_blocks) {
-+				memcpy(dst, hc_standalone_cache +
-+				    (size_t)(first - hc_standalone_cache_lba) * BLOCK + skip, (size_t)take);
-+				offset += take;
-+				dst += take;
-+				len -= take;
-+				continue;
-+			} else {
-+				error = hc_standalone_fetch(win, HC_RA_BLOCKS);
++			if (first + blocks <= grp + HC_RA_GROUP && grp + HC_RA_GROUP <= 0xffffffffULL) {
++				if (hc_standalone_cache_blocks != 0 && first >= hc_standalone_cache_lba &&
++				    first + blocks <= hc_standalone_cache_lba + hc_standalone_cache_blocks) {
++					memcpy(dst, hc_standalone_cache +
++					    (size_t)(first - hc_standalone_cache_lba) * BLOCK + skip, (size_t)take);
++					offset += take;
++					dst += take;
++					len -= take;
++					continue;
++				}
++				error = hc_standalone_fetch_group(grp);
 +				if (error != 0) {
 +					break;
 +				}
-+				memcpy(hc_standalone_cache, s->data, (size_t)HC_RA_BLOCKS * BLOCK);
-+				hc_standalone_cache_lba = win;
-+				hc_standalone_cache_blocks = HC_RA_BLOCKS;
++				for (uint32_t gi = 0; gi < HC_RA_SLOTS; gi++) {
++					memcpy(hc_standalone_cache + (size_t)gi * HC_RA_BLOCKS * BLOCK,
++					    hc_standalone_slots[gi].data, (size_t)HC_RA_BLOCKS * BLOCK);
++				}
++				hc_standalone_cache_lba = grp;
++				hc_standalone_cache_blocks = HC_RA_GROUP;
 +				continue;
 +			}
 +		}

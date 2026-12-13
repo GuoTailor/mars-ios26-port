@@ -1,6 +1,6 @@
 --- a/bsd/dev/star/annibale_ufshc.c
 +++ b/bsd/dev/star/annibale_ufshc.c
-@@ -772,3 +772,666 @@
+@@ -772,3 +772,741 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -490,7 +490,7 @@
 +	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
 +	    kmem_alloc_contig(kernel_map, &io.ucd_va, PAGE_SIZE, PAGE_MASK, 0, 0,
 +	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
-+	    kmem_alloc_contig(kernel_map, &io.data_va, PAGE_SIZE, PAGE_MASK, 0, 0,
++	    kmem_alloc_contig(kernel_map, &io.data_va, round_page(64 * 1024), PAGE_MASK, 0, 0,
 +	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 +		ufsphy_log("ufsphy: standalone: no memory for the list\n");
 +		return;
@@ -517,6 +517,9 @@
 +
 +#define RUN(what, bytes) do { \
 +	ufsphy_place_raw(s, &c, (bytes)); \
++	if (bytes != 0) { \
++		FlushPoC_DcacheRegion((vm_offset_t)s->data, (bytes)); \
++	} \
 +	ufshc[UFSHC_UTRLDBR / 4] = bit; \
 +	__builtin_arm_dsb(15); \
 +	for (ms = 0; ms < 1000; ms += 1) { \
@@ -569,6 +572,78 @@
 +	    ((volatile const char *)s->data)[2], ((volatile const char *)s->data)[3],
 +	    ((volatile const char *)s->data)[4], ((volatile const char *)s->data)[5],
 +	    ((volatile const char *)s->data)[6], ((volatile const char *)s->data)[7]);
++
++	/* The GPT: the header at LBA 1 names where the entries are (usually LBA 2, 128 of 128
++	 * bytes: one page). Every partition with a type is listed by name and place; darwin's
++	 * first block is read to see the volume there (APFS: "NXSB"). Read only. */
++	{
++		volatile const uint8_t *g = (volatile const uint8_t *)s->data;
++		uint64_t entries_lba = 0, darwin_first = 0, darwin_last = 0, first_usable = 0, last_usable = 0;
++		uint32_t num = 0, size = 0, blocks = 0, i;
++		bool found = false;
++
++		for (i = 0; i < 8; i++) {
++			entries_lba |= (uint64_t)g[72 + i] << (8 * i);
++			first_usable |= (uint64_t)g[40 + i] << (8 * i);
++			last_usable |= (uint64_t)g[48 + i] << (8 * i);
++		}
++		for (i = 0; i < 4; i++) {
++			num |= (uint32_t)g[80 + i] << (8 * i);
++			size |= (uint32_t)g[84 + i] << (8 * i);
++		}
++		ufsphy_log("ufsphy: gpt: entries at lba %llu, %u of %u bytes, usable %llu..%llu\n",
++		    entries_lba, num, size, first_usable, last_usable);
++		blocks = (num * size + BLOCK - 1) / BLOCK;
++		if (size != 0 && blocks != 0 && blocks <= 64 * 1024 / BLOCK) {
++			hc_make_read(&c, 0, 0, (uint32_t)entries_lba, blocks);
++			RUN("read gpt entries", blocks * BLOCK);
++			if (rc == 0) {
++				for (i = 0; i < num; i++) {
++					volatile const uint8_t *e = g + i * size;
++					uint64_t first = 0, last = 0;
++					char name[37];
++					int n = 0;
++
++					if ((e[0] | e[1] | e[2] | e[3] | e[4] | e[5] | e[6] | e[7]) == 0) {
++						continue;
++					}
++					for (int j = 0; j < 8; j++) {
++						first |= (uint64_t)e[32 + j] << (8 * j);
++						last |= (uint64_t)e[40 + j] << (8 * j);
++					}
++					for (int j = 0; j < 36 && e[56 + 2 * j] != 0; j++) {
++						name[n++] = (char)e[56 + 2 * j];
++					}
++					name[n] = 0;
++					ufsphy_log("ufsphy: part %u: %s, lba %llu..%llu\n", i, name, first, last);
++					if (n == 6 && name[0] == 'd' && name[1] == 'a' && name[2] == 'r' && name[3] == 'w' &&
++					    name[4] == 'i' && name[5] == 'n') {
++						found = true;
++						darwin_first = first;
++						darwin_last = last;
++					}
++				}
++			}
++		} else {
++			ufsphy_log("ufsphy: gpt: %u entries of %u bytes do not fit one page; not read\n", num, size);
++		}
++		if (found) {
++			ufsphy_log("ufsphy: darwin: lba %llu..%llu; its first block:\n", darwin_first, darwin_last);
++			hc_make_read(&c, 0, 0, (uint32_t)darwin_first, 1);
++			RUN("read darwin lba 0", BLOCK);
++			ufsphy_log("ufsphy: darwin lba 0: %02x %02x %02x %02x %02x %02x %02x %02x (%c%c%c%c%c%c%c%c)\n",
++			    ((volatile const uint8_t *)s->data)[0], ((volatile const uint8_t *)s->data)[1],
++			    ((volatile const uint8_t *)s->data)[2], ((volatile const uint8_t *)s->data)[3],
++			    ((volatile const uint8_t *)s->data)[4], ((volatile const uint8_t *)s->data)[5],
++			    ((volatile const uint8_t *)s->data)[6], ((volatile const uint8_t *)s->data)[7],
++			    ((volatile const char *)s->data)[0], ((volatile const char *)s->data)[1],
++			    ((volatile const char *)s->data)[2], ((volatile const char *)s->data)[3],
++			    ((volatile const char *)s->data)[4], ((volatile const char *)s->data)[5],
++			    ((volatile const char *)s->data)[6], ((volatile const char *)s->data)[7]);
++		} else {
++			ufsphy_log("ufsphy: gpt: no partition named darwin\n");
++		}
++	}
 +#undef RUN
 +}
 +

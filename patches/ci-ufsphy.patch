@@ -21,7 +21,7 @@
  	if (hc_kept_count != 0) {
  		hc_say_late("ufs: native: what happened in this run, again:\n");
  		for (uint32_t i = hc_kept_count > KEPT_LINES ? hc_kept_count - KEPT_LINES : 0; i < hc_kept_count; i++) {
-@@ -772,3 +779,1139 @@
+@@ -772,3 +779,1103 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -857,42 +857,6 @@
 +	if (!ufsphy_device_init(ufshc, &hc_standalone_slot)) {
 +		ufsphy_log("ufsphy: standalone: the device did not take its init; no storage\n");
 +		return false;
-+	}
-+	{
-+		uint32_t got = 0, upm = 0, i, result;
-+
-+		/* U-Boot's ufs-qcom asks for the initial HS adaptation when the
-+		 * gear is above G3: the device accepts the attributes, then the
-+		 * UTP path either works or times out below */
-+		result = ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_RXGEAR), 4u);
-+		result |= ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_ACTIVERXDATALANES), 2u);
-+		result |= ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_RXTERMINATION), 1u);
-+		result |= ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_TXGEAR), 4u);
-+		result |= ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_ACTIVETXDATALANES), 2u);
-+		result |= ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_TXTERMINATION), 1u);
-+		result |= ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_HSSERIES), 1u);
-+		result |= ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_TXHSADAPTTYPE), 1u);
-+		ufsphy_log("ufsphy: uic: HS-G4 attributes: result %x\n", result);
-+		result = ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_PWRMODE), (1u << 4) | 1u);
-+		ufsphy_log("ufsphy: uic: HS-G4 power mode 11: result %x\n", result);
-+		if (result == 0) {
-+			for (i = 0; i < 200; i++) {
-+				upm = (ufshc[UFSHC_HCS / 4] >> 8) & 7u;
-+				if (upm == 1u) {
-+					break;
-+				}
-+				IOSleep(1);
-+			}
-+			ufsphy_log("ufsphy: uic: HS-G4 upmcrs %x after %u ms, HCS %x\n", upm, i,
-+			    ufshc[UFSHC_HCS / 4]);
-+			ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(PA_PWRMODE), &got);
-+			ufsphy_log("ufsphy: uic: HS-G4 power mode now %x\n", got);
-+			ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(PA_RXGEAR), &got);
-+			ufsphy_log("ufsphy: uic: HS-G4 rx gear now %x\n", got);
-+		}
-+	}
-+	if (!ufsphy_device_init(ufshc, &hc_standalone_slot)) {
-+		ufsphy_log("ufsphy: standalone: no TUR after HS-G4\n");
 +	}
 +	hc_standalone_ufshc = ufshc;
 +	hc_standalone_active = true;

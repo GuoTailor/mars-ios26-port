@@ -21,7 +21,7 @@
  	if (hc_kept_count != 0) {
  		hc_say_late("ufs: native: what happened in this run, again:\n");
  		for (uint32_t i = hc_kept_count > KEPT_LINES ? hc_kept_count - KEPT_LINES : 0; i < hc_kept_count; i++) {
-@@ -772,3 +779,1045 @@
+@@ -772,3 +779,1041 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -756,7 +756,7 @@
 +/* a window of the slot's data buffer, kept in memory: a read that falls in it is a memcpy,
 + * and a miss brings 64 blocks back in one command (the pager asks for 4 KB at a time, and
 + * the command costs tens of milliseconds whatever its length) */
-+#define HC_RA_BLOCKS (16)
++#define HC_RA_BLOCKS (32)
 +static uint8_t *hc_standalone_cache;
 +static uint64_t hc_standalone_cache_lba;
 +static uint32_t hc_standalone_cache_blocks;
@@ -909,8 +909,12 @@
 +			error = EINVAL;
 +			break;
 +		}
-+		if (hc_standalone_cache != NULL) {
-+			if (hc_standalone_cache_blocks != 0 && first >= hc_standalone_cache_lba &&
++		if (hc_standalone_cache != NULL && blocks <= HC_RA_BLOCKS) {
++			uint64_t win = first & ~(uint64_t)(HC_RA_BLOCKS - 1);
++
++			if (first + blocks > win + HC_RA_BLOCKS || win + HC_RA_BLOCKS > 0xffffffffULL) {
++				win = first;    /* it would not fit one window: one command, no cache */
++			} else if (hc_standalone_cache_blocks != 0 && first >= hc_standalone_cache_lba &&
 +			    first + blocks <= hc_standalone_cache_lba + hc_standalone_cache_blocks) {
 +				memcpy(dst, hc_standalone_cache +
 +				    (size_t)(first - hc_standalone_cache_lba) * BLOCK + skip, (size_t)take);
@@ -918,22 +922,14 @@
 +				dst += take;
 +				len -= take;
 +				continue;
-+			}
-+			{
-+				uint64_t win = first & ~(uint64_t)(HC_RA_BLOCKS - 1);
-+				uint64_t n = HC_RA_BLOCKS;
-+
-+				if (win + n > 0xffffffffULL) {
-+					win = first;
-+					n = blocks;
-+				}
-+				error = hc_standalone_fetch(win, n);
++			} else {
++				error = hc_standalone_fetch(win, HC_RA_BLOCKS);
 +				if (error != 0) {
 +					break;
 +				}
-+				memcpy(hc_standalone_cache, s->data, (size_t)n * BLOCK);
++				memcpy(hc_standalone_cache, s->data, (size_t)HC_RA_BLOCKS * BLOCK);
 +				hc_standalone_cache_lba = win;
-+				hc_standalone_cache_blocks = (uint32_t)n;
++				hc_standalone_cache_blocks = HC_RA_BLOCKS;
 +				continue;
 +			}
 +		}

@@ -554,10 +554,10 @@
 +	}
 +	ufsphy_log("ufsphy: fDeviceInit %s after %d reads\n", value == 0 ? "cleared" : "STILL SET", ms);
 +
-+	ufsphy_make_tur(&c, 0, 0);
++	hc_make_tur(&c, 0, 0);
 +	RUN("test unit ready", 0);
 +
-+	ufsphy_make_read(&c, 0, 0, 1, 1);
++	hc_make_read(&c, 0, 0, 1, 1);
 +	FlushPoC_DcacheRegion((vm_offset_t)s->data, BLOCK);
 +	RUN("read lba 1", BLOCK);
 +	ufsphy_log("ufsphy: lba 1: %02x %02x %02x %02x %02x %02x %02x %02x (%c%c%c%c%c%c%c%c)\n",

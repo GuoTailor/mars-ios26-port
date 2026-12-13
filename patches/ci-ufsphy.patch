@@ -21,7 +21,7 @@
  	if (hc_kept_count != 0) {
  		hc_say_late("ufs: native: what happened in this run, again:\n");
  		for (uint32_t i = hc_kept_count > KEPT_LINES ? hc_kept_count - KEPT_LINES : 0; i < hc_kept_count; i++) {
-@@ -772,3 +779,993 @@
+@@ -772,3 +779,1045 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -751,8 +751,15 @@
 +
 +/* hc_standalone_active is defined near the top of this file (the quiesce path reads it too). */
 +static struct hc_slot hc_standalone_slot;
-+/* what the disk root costs: reads, bytes, and the time each one took (hc_us_since) */
-+static uint64_t hc_standalone_reads, hc_standalone_bytes, hc_standalone_us, hc_standalone_wait_us;
++/* what the disk root costs: calls, commands, bytes, and the time each call took (hc_us_since) */
++static uint64_t hc_standalone_reads, hc_standalone_cmds, hc_standalone_bytes, hc_standalone_us, hc_standalone_wait_us;
++/* a window of the slot's data buffer, kept in memory: a read that falls in it is a memcpy,
++ * and a miss brings 64 blocks back in one command (the pager asks for 4 KB at a time, and
++ * the command costs tens of milliseconds whatever its length) */
++#define HC_RA_BLOCKS ((256 * 1024) / BLOCK)
++static uint8_t *hc_standalone_cache;
++static uint64_t hc_standalone_cache_lba;
++static uint32_t hc_standalone_cache_blocks;
 +static volatile uint32_t *hc_standalone_ufshc;
 +static bool ufsphy_wake(volatile uint32_t **ufshc_out);
 +
@@ -792,6 +799,11 @@
 +	hc_standalone_slot.ucd_pa = ucd_pa;
 +	hc_standalone_slot.data = (uint8_t *)data_va;
 +	hc_standalone_slot.data_pa = kvtophys(data_va);
++	hc_standalone_cache = (uint8_t *)kalloc_data((vm_size_t)HC_RA_BLOCKS * BLOCK, Z_WAITOK);
++	if (hc_standalone_cache != NULL) {
++		bzero(hc_standalone_cache, (size_t)HC_RA_BLOCKS * BLOCK);
++	}
++	hc_standalone_cache_blocks = 0;
 +	ufshc[UFSHC_UTRLBA / 4] = (uint32_t)list_pa;
 +	ufshc[UFSHC_UTRLBAU / 4] = (uint32_t)(list_pa >> 32);
 +	__builtin_arm_dsb(15);
@@ -810,8 +822,61 @@
 +	return true;
 +}
 +
-+/* One read through the standalone slot, in 4 KB blocks of the unit, waited for by polling the
-+ * doorbell (the probe's pattern); on a timeout or an error the read fails and says why.
++/* One READ through this kernel's slot, waited for by polling the doorbell (the probe's
++ * pattern); the data lands in the slot's buffer. */
++static int
++hc_standalone_fetch(uint64_t first, uint64_t blocks)
++{
++	struct hc_slot *s = &hc_standalone_slot;
++	struct hc_cmd c;
++	volatile const uint8_t *r;
++	uint32_t bit = 1u;
++	int ms, rc;
++
++	hc_make_read(&c, 0, 0, (uint32_t)first, (uint32_t)blocks);
++	if (hc_place(s, &c, (uint32_t)blocks * BLOCK) != 0) {
++		return EPERM;
++	}
++	FlushPoC_DcacheRegion((vm_offset_t)s->data, (size_t)blocks * BLOCK);
++	hc_standalone_ufshc[UFSHC_UTRLDBR / 4] = bit;
++	__builtin_arm_dsb(15);
++	for (ms = 0; ms < 10000; ms += 1) {
++		int spins;
++
++		/* the completion is usually a few microseconds away: look closely first,
++		 * and only then give the processor away for a millisecond at a time */
++		for (spins = 0; spins < 2000; spins++) {
++			if ((hc_standalone_ufshc[UFSHC_UTRLDBR / 4] & bit) == 0) {
++				break;
++			}
++			__builtin_arm_isb(15);
++		}
++		if ((hc_standalone_ufshc[UFSHC_UTRLDBR / 4] & bit) == 0) {
++			break;
++		}
++		IOSleep(1);
++	}
++	FlushPoC_DcacheRegion((vm_offset_t)s->ucd, UCD_PRDT + 64);
++	FlushPoC_DcacheRegion((vm_offset_t)s->utrd, 32);
++	FlushPoC_DcacheRegion((vm_offset_t)s->data, (size_t)blocks * BLOCK);
++	if (hc_standalone_ufshc[UFSHC_UTRLDBR / 4] & bit) {
++		ufsphy_log("ufsphy: standalone: LBA %llu: not done in 10 s (doorbell %x, IS %x)\n",
++		    first, hc_standalone_ufshc[UFSHC_UTRLDBR / 4], hc_standalone_ufshc[UFSHC_IS / 4]);
++		return ETIMEDOUT;
++	}
++	rc = s->utrd[2] & 0xff;
++	r = (volatile const uint8_t *)s->ucd + UCD_RESPONSE;
++	if (rc != OCS_SUCCESS || (r[0] & 0x3f) != UPIU_RESPONSE || r[6] != 0 || r[7] != 0) {
++		ufsphy_log("ufsphy: standalone: LBA %llu: OCS %x, type %02x response %02x status %02x\n",
++		    first, rc, r[0], r[6], r[7]);
++		return EIO;
++	}
++	hc_standalone_cmds++;
++	return 0;
++}
++
++/* One read through the standalone slot, in 4 KB blocks of the unit. A hit in the cache window
++ * is a memcpy; a miss brings the aligned 256 KB window in one command and then serves from it.
 + * The slot is the only one there is, and the file systems may ask from more than one thread:
 + * hc_lock is held for the whole request, as it is for the loader's list. */
 +int
@@ -832,10 +897,6 @@
 +	while (len > 0) {
 +		uint64_t first = offset / BLOCK, skip = offset % BLOCK;
 +		uint64_t blocks = (skip + len + BLOCK - 1) / BLOCK, take;
-+		struct hc_cmd c;
-+		volatile const uint8_t *r;
-+		uint32_t bit = 1u;
-+		int ms, rc;
 +
 +		if (blocks > per) {
 +			blocks = per;
@@ -848,45 +909,36 @@
 +			error = EINVAL;
 +			break;
 +		}
-+		hc_make_read(&c, lun, 0, (uint32_t)first, (uint32_t)blocks);
-+		if (hc_place(s, &c, (uint32_t)blocks * BLOCK) != 0) {
-+			error = EPERM;
-+			break;
-+		}
-+		FlushPoC_DcacheRegion((vm_offset_t)s->data, (size_t)blocks * BLOCK);
-+		hc_standalone_ufshc[UFSHC_UTRLDBR / 4] = bit;
-+		__builtin_arm_dsb(15);
-+		for (ms = 0; ms < 10000; ms += 1) {
-+			int spins;
++		if (hc_standalone_cache != NULL) {
++			if (hc_standalone_cache_blocks != 0 && first >= hc_standalone_cache_lba &&
++			    first + blocks <= hc_standalone_cache_lba + hc_standalone_cache_blocks) {
++				memcpy(dst, hc_standalone_cache +
++				    (size_t)(first - hc_standalone_cache_lba) * BLOCK + skip, (size_t)take);
++				offset += take;
++				dst += take;
++				len -= take;
++				continue;
++			}
++			{
++				uint64_t win = first & ~(uint64_t)(HC_RA_BLOCKS - 1);
++				uint64_t n = HC_RA_BLOCKS;
 +
-+			/* the completion is usually a few microseconds away: look closely first,
-+			 * and only then give the processor away for a millisecond at a time */
-+			for (spins = 0; spins < 2000; spins++) {
-+				if ((hc_standalone_ufshc[UFSHC_UTRLDBR / 4] & bit) == 0) {
++				if (win + n > 0xffffffffULL) {
++					win = first;
++					n = blocks;
++				}
++				error = hc_standalone_fetch(win, n);
++				if (error != 0) {
 +					break;
 +				}
-+				__builtin_arm_isb(15);
++				memcpy(hc_standalone_cache, s->data, (size_t)n * BLOCK);
++				hc_standalone_cache_lba = win;
++				hc_standalone_cache_blocks = (uint32_t)n;
++				continue;
 +			}
-+			if ((hc_standalone_ufshc[UFSHC_UTRLDBR / 4] & bit) == 0) {
-+				break;
-+			}
-+			IOSleep(1);
 +		}
-+		FlushPoC_DcacheRegion((vm_offset_t)s->ucd, UCD_PRDT + 64);
-+		FlushPoC_DcacheRegion((vm_offset_t)s->utrd, 32);
-+		FlushPoC_DcacheRegion((vm_offset_t)s->data, (size_t)blocks * BLOCK);
-+		if (hc_standalone_ufshc[UFSHC_UTRLDBR / 4] & bit) {
-+			ufsphy_log("ufsphy: standalone: LBA %llu: not done in 10 s (doorbell %x, IS %x)\n",
-+			    first, hc_standalone_ufshc[UFSHC_UTRLDBR / 4], hc_standalone_ufshc[UFSHC_IS / 4]);
-+			error = ETIMEDOUT;
-+			break;
-+		}
-+		rc = s->utrd[2] & 0xff;
-+		r = (volatile const uint8_t *)s->ucd + UCD_RESPONSE;
-+		if (rc != OCS_SUCCESS || (r[0] & 0x3f) != UPIU_RESPONSE || r[6] != 0 || r[7] != 0) {
-+			ufsphy_log("ufsphy: standalone: LBA %llu: OCS %x, type %02x response %02x status %02x\n",
-+			    first, rc, r[0], r[6], r[7]);
-+			error = EIO;
++		error = hc_standalone_fetch(first, blocks);
++		if (error != 0) {
 +			break;
 +		}
 +		memcpy(dst, s->data + skip, (size_t)take);
@@ -900,8 +952,8 @@
 +	hc_standalone_us += hc_us_since(started);
 +	hc_standalone_wait_us += waited;
 +	if ((hc_standalone_reads & 0xfff) == 0) {
-+		ufsphy_log("ufsphy: standalone: %llu reads, %llu KiB, %llu us each, %llu us waited; last %llu us\n",
-+		    hc_standalone_reads, hc_standalone_bytes >> 10,
++		ufsphy_log("ufsphy: standalone: %llu reads, %llu cmds, %llu KiB, %llu us each, %llu us waited; last %llu us\n",
++		    hc_standalone_reads, hc_standalone_cmds, hc_standalone_bytes >> 10,
 +		    hc_standalone_us / hc_standalone_reads, hc_standalone_wait_us / hc_standalone_reads,
 +		    hc_us_since(started));
 +	}

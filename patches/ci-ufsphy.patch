@@ -756,7 +756,7 @@
 +/* a window of the slot's data buffer, kept in memory: a read that falls in it is a memcpy,
 + * and a miss brings 64 blocks back in one command (the pager asks for 4 KB at a time, and
 + * the command costs tens of milliseconds whatever its length) */
-+#define HC_RA_BLOCKS ((256 * 1024) / BLOCK)
++#define HC_RA_BLOCKS (16)
 +static uint8_t *hc_standalone_cache;
 +static uint64_t hc_standalone_cache_lba;
 +static uint32_t hc_standalone_cache_blocks;

@@ -1044,3 +1044,61 @@ payload cl25（内核 local-851245e）+ darwin 的 root45：
 boot tasks 并拉起完整用户态**。剩余：UI（lsd 首次建库 + SpringBoard
 渲染，/private/var 仍是易失 ramfs，每次启动重建）、以及 GPU 在线时
 的稳定性（778 MHz 钉频）。
+
+## 32. 2026-12-14 磁盘根的读延迟：测量、HS-G4 与多槽尝试
+
+### 32.1 测量（cl35–cl41）
+
+- `IOSleep(1)` 在本内核实测 **1131 µs**（standalone 初始化时测一次）。
+- 单命令服务时间拆开：`place 8 µs / poll 139935 µs / post 3 µs`
+  （4096 次调用、3482 条命令的平均）。140 ms 全在等 doorbell 完成，
+  与下发、收尾、flush 无关。
+- 同一镜像 RAM 启动无此延迟；UniXNU 的 ShengUfs（同 Qualcomm UFSHCI）
+  README 记录 **一条命令约 100 µs**，并采用“先自旋 200 µs，再等中断”
+  的等待方式——说明 140 ms 是我们这条链路的配置问题，不是硬件极限。
+- 已加的缓解：256 KB 对齐窗口预读（命中为 memcpy，未命中一条
+  256 KB 命令）、doorbell 先自旋 ~1 ms 再睡、`VM_WIMG_IO` 映射
+  （UFS 寄存器此前用 `VM_WIMG_DEFAULT`，改正后延迟不变）。
+
+### 32.2 HS-G4 尝试（cl42–cl47，已回退）
+
+按 U-Boot `ufshcd_change_power_mode` 的顺序（先 `PA_RXGEAR`/
+`PA_ACTIVERXDATALANES`/`PA_RXTERMINATION`、`PA_TXGEAR`/
+`PA_ACTIVETXDATALANES`/`PA_TXTERMINATION`、`PA_HSSERIES`，再
+`DME_SET PA_PWRMODE`，值放 **ARG3**、ARG2 为 local selector）：
+
+- `DME_SET` 返回 0，`UPMCRS` = 1（PWR_LOCAL，2 ms），回读
+  `power mode 0x11`、`RX/TX gear 4`——UniPro 侧全部接受；
+- 但之后**所有 UTP 命令超时**：`nop out: not done in 10 s
+  (doorbell 1, IS 4)`；停/重启 UTRLRSR、清 IS/UTRLDBR、
+  再发 `DME_LINK_STARTUP` 都无效；
+- 在设备初始化之前切换也一样；把顺序改成 U-Boot 的
+  “初始化后再切”仍一样。
+
+结论：UniPro 属性切换成功，但 M-PHY 没有真正进入 HS 速率
+（QMP PHY 需要按速率重配 serdes/PCS，或需要在 link startup 前
+确定速率）；在搞清楚 PHY rate change 之前保持 PWM-G1。代码已回退
+（`a099d8c` 起补丁与 PWM 版本一致，只保留窗口、统计、长自旋）。
+
+### 32.3 多槽并发尝试（cl49–cl51，已回退）
+
+目标：用 4 个 UTRL 槽一次发 4×256 KB（1 MB 组），摊薄每条命令的
+固定延迟。实测：
+
+- 4 个 UTRD（32 B 步长）+ 4 个 UCD（2 KB 步长）、一次写
+  `UTRLDBR=0xF`：slot 0 成功，slot 1–3 全部 `OCS 6, type 00`；
+- 给每个槽补 UTRD/UCD 的 PoC flush：无变化；
+- 试 64 B UTRD 步长 + 4 KB UCD 步长：手机直接复位回 Android
+  （无 loader USB），说明该布局更糟。
+
+结论：这条控制器/列表配置下多槽不工作（可能 UTRL 表项布局或
+门铃语义与 UFSHCI 标准有差异）。已回退到单槽 256 KB 窗口；继续提速
+需要 UFSHCI/控制器文档或按 ShengUfs 的多槽实现逐项对照。
+
+### 32.4 现状
+
+- 非内存启动：内核自带 UFS（PWM-G1、单槽、256 KB 窗口、读只读），
+  根 `disk1s1` 挂载、boot tasks 全过、完整用户态 daemon 起来；
+  SpringBoard 在 30 分钟窗口内仍停在初始化（读延迟所致）。
+- 待定路线：M-PHY HS 速率切换（大）、多槽对照 ShengUfs（中）、
+  或先做 `/private/var` 持久化减少每轮 lsd 重建（中，但需内核写支持）。

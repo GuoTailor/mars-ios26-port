@@ -21,7 +21,7 @@
  	if (hc_kept_count != 0) {
  		hc_say_late("ufs: native: what happened in this run, again:\n");
  		for (uint32_t i = hc_kept_count > KEPT_LINES ? hc_kept_count - KEPT_LINES : 0; i < hc_kept_count; i++) {
-@@ -772,3 +779,1150 @@
+@@ -772,3 +779,1157 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -890,6 +890,13 @@
 +			ufsphy_log("ufsphy: uic: tx gear now %x\n", got);
 +			/* the list may not survive the link change: stop it, point it
 +			 * again, start it, and ask the link to come up once more */
++			ufsphy_log("ufsphy: uic: IS %x, doorbell %x before the restart\n",
++			    ufshc[UFSHC_IS / 4], ufshc[UFSHC_UTRLDBR / 4]);
++			ufshc[UFSHC_IS / 4] = ufshc[UFSHC_IS / 4];
++			if (ufshc[UFSHC_UTRLDBR / 4] != 0) {
++				ufshc[UFSHC_UTRLCLR / 4] = 0;
++			}
++			__builtin_arm_dsb(15);
 +			ufshc[UFSHC_UTRLRSR / 4] = 0;
 +			__builtin_arm_dsb(15);
 +			IOSleep(1);

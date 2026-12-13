@@ -1291,15 +1291,16 @@
  		uint32_t lba, blocks, skip, take;
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -956,6 +956,8 @@
- #endif
+@@ -1222,6 +1222,9 @@
+ 		}
+ 	}
  
- 		loader_checkpoint(111);
-+		/* star: the phone's storage up before the root device is waited for (ufs_standalone=1) */
-+		annibale_ufs_early();
- 		bsd_init_kprintf("vfs_mountroot\n");
- 		if (0 == (err = vfs_mountroot())) {
- 			break;
++	/* star: the phone's storage up before the root device is waited for (ufs_standalone=1) */
++	annibale_ufs_early();
++
+ 	return IOKitBSDInit();
+ }
+ 
 --- a/bsd/sys/annibale_input.h
 +++ b/bsd/sys/annibale_input.h
 @@ -58,7 +58,9 @@

@@ -21,7 +21,7 @@
  	if (hc_kept_count != 0) {
  		hc_say_late("ufs: native: what happened in this run, again:\n");
  		for (uint32_t i = hc_kept_count > KEPT_LINES ? hc_kept_count - KEPT_LINES : 0; i < hc_kept_count; i++) {
-@@ -772,3 +779,1041 @@
+@@ -772,3 +779,1046 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -753,6 +753,7 @@
 +static struct hc_slot hc_standalone_slot;
 +/* what the disk root costs: calls, commands, bytes, and the time each call took (hc_us_since) */
 +static uint64_t hc_standalone_reads, hc_standalone_cmds, hc_standalone_bytes, hc_standalone_us, hc_standalone_wait_us;
++static uint64_t hc_standalone_cmd_us;
 +/* a window of the slot's data buffer, kept in memory: a read that falls in it is a memcpy,
 + * and a miss brings 64 blocks back in one command (the pager asks for 4 KB at a time, and
 + * the command costs tens of milliseconds whatever its length) */
@@ -832,6 +833,7 @@
 +	volatile const uint8_t *r;
 +	uint32_t bit = 1u;
 +	int ms, rc;
++	uint64_t t0 = mach_absolute_time();
 +
 +	hc_make_read(&c, 0, 0, (uint32_t)first, (uint32_t)blocks);
 +	if (hc_place(s, &c, (uint32_t)blocks * BLOCK) != 0) {
@@ -872,6 +874,7 @@
 +		return EIO;
 +	}
 +	hc_standalone_cmds++;
++	hc_standalone_cmd_us += hc_us_since(t0);
 +	return 0;
 +}
 +
@@ -948,8 +951,10 @@
 +	hc_standalone_us += hc_us_since(started);
 +	hc_standalone_wait_us += waited;
 +	if ((hc_standalone_reads & 0xfff) == 0) {
-+		ufsphy_log("ufsphy: standalone: %llu reads, %llu cmds, %llu KiB, %llu us each, %llu us waited; last %llu us\n",
-+		    hc_standalone_reads, hc_standalone_cmds, hc_standalone_bytes >> 10,
++		ufsphy_log("ufsphy: standalone: %llu reads, %llu cmds (%llu us each), %llu KiB, %llu us each, %llu us waited; last %llu us\n",
++		    hc_standalone_reads, hc_standalone_cmds,
++		    hc_standalone_cmds != 0 ? hc_standalone_cmd_us / hc_standalone_cmds : 0,
++		    hc_standalone_bytes >> 10,
 +		    hc_standalone_us / hc_standalone_reads, hc_standalone_wait_us / hc_standalone_reads,
 +		    hc_us_since(started));
 +	}

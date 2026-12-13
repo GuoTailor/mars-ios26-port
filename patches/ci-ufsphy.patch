@@ -21,7 +21,7 @@
  	if (hc_kept_count != 0) {
  		hc_say_late("ufs: native: what happened in this run, again:\n");
  		for (uint32_t i = hc_kept_count > KEPT_LINES ? hc_kept_count - KEPT_LINES : 0; i < hc_kept_count; i++) {
-@@ -772,3 +779,1174 @@
+@@ -772,3 +779,1178 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -893,6 +893,8 @@
 +	if (hc_place(s, &c, (uint32_t)blocks * BLOCK) != 0) {
 +		return EPERM;
 +	}
++	FlushPoC_DcacheRegion((vm_offset_t)s->ucd, UCD_PRDT + 64);
++	FlushPoC_DcacheRegion((vm_offset_t)s->utrd, 32);
 +	FlushPoC_DcacheRegion((vm_offset_t)s->data, (size_t)blocks * BLOCK);
 +	hc_standalone_ufshc[UFSHC_UTRLDBR / 4] = bit;
 +	__builtin_arm_dsb(15);
@@ -955,6 +957,8 @@
 +		if (hc_place(slot, &c, (uint32_t)HC_RA_BLOCKS * BLOCK) != 0) {
 +			return EPERM;
 +		}
++		FlushPoC_DcacheRegion((vm_offset_t)slot->ucd, UCD_PRDT + 64);
++		FlushPoC_DcacheRegion((vm_offset_t)slot->utrd, 32);
 +		FlushPoC_DcacheRegion((vm_offset_t)slot->data, (size_t)HC_RA_BLOCKS * BLOCK);
 +	}
 +	__builtin_arm_dsb(15);

@@ -1080,6 +1080,19 @@ boot tasks 并拉起完整用户态**。剩余：UI（lsd 首次建库 + SpringB
 确定速率）；在搞清楚 PHY rate change 之前保持 PWM-G1。代码已回退
 （`a099d8c` 起补丁与 PWM 版本一致，只保留窗口、统计、长自旋）。
 
+补充验证（U-Boot `ufs-qcom.c` 的线索）：
+
+- 该文件注明 **v4 控制器切 HS-G4 一直失败**，默认只用 **HS-G3**；
+  我们按此试 G3：属性写入 result 0，但 `DME_SET PA_PWRMODE`
+  返回 **result 2**（链路保持 PWM，后续启动不受影响）。
+- 再试 G4 + `PA_TXHSADAPTTYPE(0x15D4)=PA_INITIAL_ADAPT(1)`（U-Boot
+  对 gear>G3 的补充）：PM 返回 0、`UPMCRS=1`、gear 回读 4，但
+  `nop out` 仍超时（IS=4），与不带 adapt 时相同。
+
+即：只改 UniPro 属性/adapt 不够，M-PHY 侧必须做真正的 rate A/B
+配置（PHY PCS/SERDES 速率表或 PHY set_mode）才能让 UTP 在 HS 下
+工作。HS 实验块已从补丁移除（`8b5bbf3`）。
+
 ### 32.3 多槽并发尝试（cl49–cl51，已回退）
 
 目标：用 4 个 UTRL 槽一次发 4×256 KB（1 MB 组），摊薄每条命令的

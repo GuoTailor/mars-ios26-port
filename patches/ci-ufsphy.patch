@@ -1,6 +1,26 @@
 --- a/bsd/dev/star/annibale_ufshc.c
 +++ b/bsd/dev/star/annibale_ufshc.c
-@@ -772,3 +772,741 @@
+@@ -157,6 +157,7 @@
+ static uint32_t hc_lun_mask = 1;                /* the logical units reads may go to: LUN 0 */
+ static bool hc_usable;
+ static uint32_t hc_leave;                       /* ufs_native_leave=1 (a test): the list left in at the end, for the loader */
++static bool hc_standalone_active;     /* ufs_standalone=1: this kernel's own controller, no loader */
+ static volatile bool hc_in, hc_closed, hc_dead;
+ static uint32_t hc_is_in, hc_cnr_in;            /* IS and UTRLCNR when this kernel's list went in */
+ static uint64_t hc_requests, hc_errors, hc_bytes, hc_wait_us, hc_refused, hc_most_in_flight, hc_proofs;
+@@ -740,6 +741,11 @@
+ {
+ 	struct hc_put_back_result r;
+ 
++	if (hc_standalone_active) {
++		hc_closed = true;
++		return;                 /* no loader, no UEFI list: nothing to put back */
++	}
++
+ 	if (hc_kept_count != 0) {
+ 		hc_say_late("ufs: native: what happened in this run, again:\n");
+ 		for (uint32_t i = hc_kept_count > KEPT_LINES ? hc_kept_count - KEPT_LINES : 0; i < hc_kept_count; i++) {
+@@ -772,3 +778,862 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -647,20 +667,127 @@
 +#undef RUN
 +}
 +
-+void
-+annibale_ufsphy_probe(void)
++/* ---- the standalone controller: this kernel's list in its own memory, no loader ----------------- */
++
++/* hc_standalone_active is defined near the top of this file (the quiesce path reads it too). */
++static volatile uint32_t hc_standalone_take_back, hc_standalone_list_in;
++static uint32_t hc_standalone_switched_in, hc_standalone_switched_out, hc_standalone_cnr;
++static bool ufsphy_wake(volatile uint32_t **ufshc_out);
++
++/*
++ * ufs_standalone=1: the whole way up from this kernel -- the PHY, HCE, the link, and a transfer
++ * list of this kernel's own in kernel memory (mapped uncached, as the loader's area was). From
++ * here ufshc_read() serves annibale_ufs.c the same way it did when the loader offered its area;
++ * nothing of UEFI's is touched and there is nothing to put back.
++ */
++bool
++annibale_ufshc_standalone(void)
++{
++	volatile uint32_t *ufshc = NULL;
++	vm_offset_t area_alloc, area, area_pa;
++	uint32_t ucd_size = (UCD_PRDT + 16 * (SLOT_BUFFER_DEFAULT / PRD_MAX + 1) + 0x7f) & ~0x7fu;
++	uint32_t area_size = SLOTS * 32 + SLOTS * ucd_size;
++	uint32_t slots = SLOTS - 1;
++
++	if (!ufsphy_wake(&ufshc)) {
++		return false;
++	}
++	if (!ufsphy_controller_on(ufshc)) {
++		return false;
++	}
++	area_alloc = 0;
++	if (kmem_alloc_contig(kernel_map, &area_alloc, round_page(area_size), PAGE_MASK, 0, 0,
++	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		ufsphy_log("ufsphy: standalone: no memory for the list\n");
++		return false;
++	}
++	area_pa = kvtophys(area_alloc);
++	area = ml_io_map_unmappable((vm_offset_t)(area_pa & ~(uint64_t)PAGE_MASK),
++	    (vm_size_t)round_page((area_pa & PAGE_MASK) + area_size), VM_WIMG_WCOMB);
++	if (area == 0) {
++		ufsphy_log("ufsphy: standalone: no mapping for the list\n");
++		return false;
++	}
++	area += (vm_offset_t)(area_pa & PAGE_MASK);
++	hc_loader.hc_pa = UFSHC_PHYS;
++	hc_loader.area_pa = area_pa;
++	hc_loader.area_size = area_size;
++	hc_loader.ucd_offset = SLOTS * 32;
++	hc_loader.ucd_size = ucd_size;
++	hc_loader.slots = SLOTS;
++	hc_loader.uefi_lo = 0;
++	hc_loader.uefi_hi = 0;
++	hc_loader.take_back = &hc_standalone_take_back;
++	hc_loader.list_in = &hc_standalone_list_in;
++	hc_loader.switched_in = &hc_standalone_switched_in;
++	hc_loader.switched_out = &hc_standalone_switched_out;
++	hc_loader.cnr_at_switch = &hc_standalone_cnr;
++	hc = (vm_offset_t)ufshc;
++	hc_list_lo = (uint32_t)area_pa;
++	hc_list_hi = (uint32_t)(area_pa >> 32);
++	for (uint32_t i = 0; i < SLOTS; i++) {
++		struct hc_slot *s = &hc_slots[i];
++		struct hc_cmd c;
++
++		s->number = i;
++		s->utrd = (volatile uint32_t *)(area + 32 * i);
++		s->ucd = (volatile uint32_t *)(area + SLOTS * 32 + i * ucd_size);
++		s->ucd_pa = area_pa + SLOTS * 32 + i * ucd_size;
++		if (i >= 1 && i <= slots) {
++			vm_offset_t data = 0;
++
++			if (kmem_alloc_contig(kernel_map, &data, round_page(hc_slot_buffer), PAGE_MASK, 0, 0,
++			    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++				ufsphy_log("ufsphy: standalone: no memory for the slots' buffers\n");
++				return false;
++			}
++			s->data = (uint8_t *)data;
++			s->data_pa = kvtophys(data);
++			FlushPoC_DcacheRegion(data, hc_slot_buffer);
++		}
++		hc_make_tur(&c, 0, (uint8_t)i);
++		if (hc_place(s, &c, 0) != 0) {
++			ufsphy_log("ufsphy: standalone: slot %u would not take its TEST UNIT READY\n", i);
++			return false;
++		}
++	}
++	ufshc[UFSHC_UTRLBA / 4] = hc_list_lo;
++	ufshc[UFSHC_UTRLBAU / 4] = hc_list_hi;
++	__builtin_arm_dsb(15);
++	ufshc[UFSHC_UTRLRSR / 4] = 1;
++	__builtin_arm_dsb(15);
++	IOSleep(1);
++	{
++		thread_t th;
++
++		if (kernel_thread_start(hc_poller, NULL, &th) != KERN_SUCCESS) {
++			ufsphy_log("ufsphy: standalone: no poller thread\n");
++			return false;
++		}
++		thread_deallocate(th);
++	}
++	hc_nslots = slots;
++	hc_free = (uint32_t)(((1ULL << (slots + 1)) - 1) & ~1ULL);
++	hc_usable = true;
++	hc_in = true;
++	hc_standalone_active = true;
++	ufsphy_log("ufsphy: standalone: a list of %u slots at %llx, reads in %u of them, %u KB each\n",
++	    SLOTS, area_pa, slots, hc_slot_buffer >> 10);
++	return true;
++}
++
++/* The PHY sequence (the vendor's) and its outcome; *ufshc_out is the controller's registers. */
++static bool
++ufsphy_wake(volatile uint32_t **ufshc_out)
 +{
 +	volatile uint32_t *pcs, *serdes, *ufshc;
-+	uint32_t ready = 0, ufs_init = 0, ufs_rw = 0;
-+	bool link;
++	uint32_t ready = 0;
 +	int ms;
 +
-+	PE_parse_boot_argn("ufs_init", &ufs_init, sizeof(ufs_init));
-+	PE_parse_boot_argn("ufs_rw", &ufs_rw, sizeof(ufs_rw));
 +	ufsphy_base = ml_io_map_unmappable(UFS_PHY_BASE, 0x1000, VM_WIMG_DEFAULT);
 +	if (ufsphy_base == 0) {
 +		ufsphy_log("ufsphy: no mapping for the PHY at %llx\n", UFS_PHY_BASE);
-+		return;
++		return false;
 +	}
 +	ufsphy_gcc_on();
 +	pcs = (volatile uint32_t *)(ufsphy_base + UFS_PHY_PCS);
@@ -735,8 +862,22 @@
 +		__builtin_arm_dsb(15);
 +		ufsphy_log("ufsphy: ufshc cfg1 %x (unipro mode selected)\n", ufshc[UFSHC_REG_CFG1 / 4]);
 +	}
-+	if (ufs_init && ufshc != 0) {
-+		link = ufsphy_controller_on(ufshc);
++	*ufshc_out = ufshc;
++	return ready && ufshc != 0;
++}
++
++void
++annibale_ufsphy_probe(void)
++{
++	volatile uint32_t *ufshc = NULL;
++	uint32_t ufs_init = 0, ufs_rw = 0;
++	bool ready = ufsphy_wake(&ufshc);
++
++	PE_parse_boot_argn("ufs_init", &ufs_init, sizeof(ufs_init));
++	PE_parse_boot_argn("ufs_rw", &ufs_rw, sizeof(ufs_rw));
++	if (ready && ufs_init) {
++		bool link = ufsphy_controller_on(ufshc);
++
 +		if (link && ufs_rw) {
 +			ufsphy_standalone(ufshc);
 +		}
@@ -744,25 +885,226 @@
 +}
 --- a/bsd/dev/star/annibale_ufshc.h
 +++ b/bsd/dev/star/annibale_ufshc.h
-@@ -30,5 +30,6 @@
+@@ -30,5 +30,7 @@
  int ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len);
  void ufshc_report(const char *when);
  void annibale_ufs_quiesce(void);
 +void annibale_ufsphy_probe(void);
++bool annibale_ufshc_standalone(void);
  
  #endif
 --- a/bsd/dev/star/annibale_ufs.c
 +++ b/bsd/dev/star/annibale_ufs.c
-@@ -887,6 +887,12 @@
+@@ -123,6 +123,7 @@
+ static uint32_t ufs_bsize[BLOCK_MAX_PARTS];   /* the block size each device is counted in (spec_open sets 512) */
+ static int ufs_bmajor = -1, ufs_cmajor = -1;
+ static bool ufs_ready, ufs_dead;
++static bool ufs_standalone;              /* ufs_standalone=1: this kernel's own controller, no loader */
+ static uint64_t ufs_requests, ufs_errors, ufs_bytes, ufs_wait_us;
+ static uint64_t ufs_copy_us;                    /* copying out of the loader's buffer */
+ static uint64_t ufs_small, ufs_medium, ufs_large; /* requests of <= 4 KB, <= 64 KB, more */
+@@ -307,6 +308,11 @@
+ 	if (!ufs_ready) {
+ 		return;
+ 	}
++	if (ufs_standalone) {
++		printf("ufs: %s: %llu requests, %llu errors, %llu bytes, through this kernel's own driver\n", when,
++		    ufs_requests, ufs_errors, ufs_bytes);
++		return;
++	}
+ 	ufshc_report(when);
+ 	absolutetime_to_nanoseconds(ufs_page->answer.ticks, &loader_ns);
+ 	printf("ufs: %s: %llu requests (%llu of 4 KB or less, %llu to 64 KB, %llu more; %llu right after "
+@@ -883,6 +889,153 @@
+ 	return 0;
+ }
+ 
++/*
++ * ufs_standalone=1: the loader was not asked for ufs=2, and this kernel brings the controller
++ * up itself (annibale_ufshc.c): the PHY, HCE, the link, a list of its own. The partitions come
++ * from the GPT read through that driver; the page the rest of this file reads is one of this
++ * kernel's, filled here, and reads go through ufshc_read() alone (the mailbox is refused).
++ * Read only: ufs_write() refuses while ufs_standalone is set.
++ */
++static void
++ufs_standalone_init(void)
++{
++	struct loader_block *page = NULL;
++	uint8_t *buf = NULL;
++	uint64_t entries_lba = 0, last_usable = 0, total_blocks;
++	uint32_t num = 0, size = 0, parts = 0, made = 0, i;
++	int bmajor, cmajor;
++
++	if (!annibale_ufshc_standalone()) {
++		printf("ufs: standalone: the controller did not come up; there is no storage\n");
++		StarDiskStart(0);
++		return;
++	}
++	buf = kalloc_data(16384, Z_WAITOK);
++	page = kalloc_data(sizeof(struct loader_block), Z_WAITOK);
++	if (buf == NULL || page == NULL) {
++		printf("ufs: standalone: no memory for the GPT\n");
++		StarDiskStart(0);
++		return;
++	}
++	bzero(buf, 16384);
++	bzero(page, sizeof(*page));
++	if (ufshc_read(0, 4096, buf, 4096) != 0 || memcmp(buf, "EFI PART", 8) != 0) {
++		printf("ufs: standalone: no GPT through this kernel's driver\n");
++		StarDiskStart(0);
++		return;
++	}
++	for (i = 0; i < 8; i++) {
++		entries_lba |= (uint64_t)buf[72 + i] << (8 * i);
++		last_usable |= (uint64_t)buf[48 + i] << (8 * i);
++	}
++	for (i = 0; i < 4; i++) {
++		num |= (uint32_t)buf[80 + i] << (8 * i);
++		size |= (uint32_t)buf[84 + i] << (8 * i);
++	}
++	if (size != 128 || num == 0 || (uint64_t)num * size > 16384) {
++		printf("ufs: standalone: the GPT's entries are not 128 bytes each or do not fit: %u of %u\n", num, size);
++		StarDiskStart(0);
++		return;
++	}
++	if (ufshc_read(0, entries_lba * 4096, buf, 16384) != 0) {
++		printf("ufs: standalone: the GPT's entries did not come back\n");
++		StarDiskStart(0);
++		return;
++	}
++	page->magic = BLOCK_MAGIC;
++	page->version = BLOCK_VERSION;
++	page->size = sizeof(struct loader_block);
++	for (i = 0; i < num && parts < BLOCK_MAX_PARTS - 1; i++) {
++		const uint8_t *e = buf + i * size;
++		struct loader_block_part *p = &page->part[parts];
++		int n = 0, j;
++
++		if ((e[0] | e[1] | e[2] | e[3] | e[4] | e[5] | e[6] | e[7]) == 0) {
++			continue;
++		}
++		for (j = 0; j < 8; j++) {
++			p->start_lba |= (uint64_t)e[32 + j] << (8 * j);
++			p->blocks |= (uint64_t)e[40 + j] << (8 * j);
++		}
++		p->blocks = p->blocks - p->start_lba + 1;
++		p->block_size = 4096;
++		p->unit = 0;
++		p->lun = 0;
++		p->flags = 0;
++		for (j = 0; j < 36 && e[56 + 2 * j] != 0 && n < 35; j++) {
++			p->name[n++] = (char)e[56 + 2 * j];
++		}
++		p->name[n] = 0;
++		parts++;
++	}
++	if (parts == 0) {
++		printf("ufs: standalone: the GPT has no partitions\n");
++		StarDiskStart(0);
++		return;
++	}
++	if (parts < BLOCK_MAX_PARTS) {
++		struct loader_block_part *p = &page->part[parts];
++		p->block_size = 4096;
++		p->blocks = last_usable + 34;
++		p->start_lba = 0;
++		p->unit = 0;
++		p->lun = 0;
++		p->flags = BLOCK_PART_UNIT;
++		strlcpy(p->name, "unit0", sizeof(p->name));
++		parts++;
++	}
++	page->parts = parts;
++	ufs_page = page;
++	ufs_parts = parts;
++	ufs_buffer_size = 0;
++	ufs_buffer = NULL;
++	ufs_standalone = true;
++
++	bmajor = bdevsw_add(-1, &ufs_bdevsw);
++	cmajor = bmajor < 0 ? -1 : cdevsw_add_with_bdev(-1, &ufs_cdevsw, bmajor);
++	if (cmajor < 0) {
++		printf("ufs: standalone: no device numbers to be had\n");
++		return;
++	}
++	ufs_bmajor = bmajor;
++	ufs_cmajor = cmajor;
++	memset(ufs_lun, 0, sizeof(ufs_lun));
++	for (i = 0; i < parts; i++) {
++		char name[48];
++
++		ufs_bsize[i] = page->part[i].block_size;
++		ufs_lun[i] = 0;                 /* unit 0 */
++		ufs_lun_offset[i] = page->part[i].start_lba * page->part[i].block_size;
++		if (page->part[i].flags & BLOCK_PART_UNIT) {
++			continue;
++		}
++		if (strcmp(page->part[i].name, "darwin") == 0) {
++			ufs_darwin_part = (int)i;
++			ufs_darwin_bytes = ufs_part_bytes(i);
++		}
++		if (strcmp(page->part[i].name, "darwin_var") == 0) {
++			ufs_darwin_var_part = (int)i;
++			ufs_darwin_var_bytes = ufs_part_bytes(i);
++		}
++		snprintf(name, sizeof(name), "ufs_%s", page->part[i].name);
++		if (devfs_make_node(makedev(ufs_bmajor, i), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "%s", name) == NULL) {
++			printf("ufs: standalone: no node for %s\n", name);
++			continue;
++		}
++		snprintf(name, sizeof(name), "rufs_%s", page->part[i].name);
++		(void)devfs_make_node(makedev(ufs_cmajor, i), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "%s", name);
++		made++;
++	}
++	ufs_ready = true;
++	ufs_native_on = true;
++	total_blocks = last_usable + 34;
++	StarDiskStart(total_blocks * 4096);
++	annibale_create_disk_nodes(ufs_bmajor, ufs_cmajor, ufs_darwin_part, ufs_darwin_var_part);
++	printf("ufs: standalone: %u partitions from the GPT, read through this kernel's own driver, read only; "
++	    "darwin %d, darwin_var %d\n", made, ufs_darwin_part, ufs_darwin_var_part);
++	kfree_data(buf, 16384);
++}
++
+ void
  annibale_ufs_init(void)
  {
- 	uint64_t pa = 0, buffer_pa;
-+	uint32_t phy_probe = 0;
-+
-+	/* ufs_phy_probe=1: the PHY alone, from this kernel (annibale_ufshc.c). */
-+	if (PE_parse_boot_argn("ufs_phy_probe", &phy_probe, sizeof(phy_probe)) && phy_probe) {
-+		annibale_ufsphy_probe();
-+	}
- 	uint32_t check = 0, made = 0;
+@@ -891,7 +1044,14 @@
  	vm_offset_t base;
  
+ 	if (!PE_parse_boot_argn("ufs_shared_pa", &pa, sizeof(pa)) || pa == 0) {
+-		StarDiskStart(0);
++		uint32_t standalone = 0;
++
++		PE_parse_boot_argn("ufs_standalone", &standalone, sizeof(standalone));
++		if (standalone != 0) {
++			ufs_standalone_init();
++		} else {
++			StarDiskStart(0);
++		}
+ 		return;                 /* the loader was not asked for ufs=2: there is nothing to read through */
+ 	}
+ 	base = ml_io_map_unmappable((vm_offset_t)(pa & ~(UFS_PAGE - 1)),
+--- a/bsd/dev/star/annibale_ufs_rw.inc
++++ b/bsd/dev/star/annibale_ufs_rw.inc
+@@ -94,6 +94,9 @@
+ static int
+ ufs_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
+ {
++	if (ufs_standalone) {
++		return ufs_read_native(part, offset, dst, len);   /* there is no mailbox: this or nothing */
++	}
+ 	if (ufs_native_on && ufs_lun[part] != 0xff) {
+ 		int error = ufs_read_native(part, offset, dst, len);
+ 
+@@ -122,6 +125,10 @@
+ 	uint64_t nbs, per;
+ 	int error = 0;
+ 
++	if (ufs_standalone) {
++		ufs_write_refused++;
++		return EROFS;           /* standalone is read only: nothing was asked for this path */
++	}
+ 	if (!ufs_ready || part >= ufs_parts ||
+ 	    !((ufs_darwin_var_part >= 0 && part == (uint32_t)ufs_darwin_var_part) ||
+ 	      (ufs_var_in_darwin && part == (uint32_t)ufs_darwin_part))) {

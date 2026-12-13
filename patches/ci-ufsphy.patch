@@ -21,7 +21,7 @@
  	if (hc_kept_count != 0) {
  		hc_say_late("ufs: native: what happened in this run, again:\n");
  		for (uint32_t i = hc_kept_count > KEPT_LINES ? hc_kept_count - KEPT_LINES : 0; i < hc_kept_count; i++) {
-@@ -772,3 +779,1120 @@
+@@ -772,3 +779,1133 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -250,7 +250,13 @@
 +#define UIC_CMD_DME_SET     0x02u
 +#define PA_PWRMODE          0x1571u
 +#define UIC_ARG_MIB(mib)    ((uint32_t)((mib) & 0xffffu) << 16)
++#define PA_ACTIVETXDATALANES 0x1560u
++#define PA_TXGEAR           0x1568u
++#define PA_TXTERMINATION    0x1569u
++#define PA_HSSERIES         0x156Au
 +#define PA_ACTIVERXDATALANES 0x1580u
++#define PA_RXGEAR           0x1583u
++#define PA_RXTERMINATION    0x1584u
 +#define PA_CONNECTEDRXDATALANES 0x1581u
 +#define PA_MAXRXHSGEAR      0x1587u
 +
@@ -388,8 +394,8 @@
 +		return 0xfffffffeu;
 +	}
 +	ufshc[UFSHC_UIC_ARG1 / 4] = arg1;
-+	ufshc[UFSHC_UIC_ARG2 / 4] = value;
-+	ufshc[UFSHC_UIC_ARG3 / 4] = 0;
++	ufshc[UFSHC_UIC_ARG2 / 4] = 0;          /* the attribute selector (local) */
++	ufshc[UFSHC_UIC_ARG3 / 4] = value;
 +	__builtin_arm_dsb(15);
 +	ufshc[UFSHC_UIC_CMD / 4] = UIC_CMD_DME_SET;
 +	__builtin_arm_dsb(15);
@@ -456,29 +462,36 @@
 +	result = ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(PA_MAXRXHSGEAR), &gear);
 +	ufsphy_log("ufsphy: uic: max HS gear: result %x, value %x\n", result, gear);
 +	{
-+		static const uint32_t tries[] = { 0xc2u, 0xc1u, 0x42u, 0x41u };
-+		uint32_t i, got = 0;
++		uint32_t got = 0, upm = 0, i;
 +
-+		/* the link starts in PWM-G1: ask for FAST, HS-G4; if the device
-+		 * does not take it, the reads below still go (slowly) */
-+		for (i = 0; i < sizeof(tries) / sizeof(tries[0]); i++) {
-+			result = ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_PWRMODE), tries[i]);
-+			ufsphy_log("ufsphy: uic: power mode %x: result %x\n", tries[i], result);
-+			if (result == 0) {
-+				break;
-+			}
-+		}
++		/* the link starts in PWM-G1: the U-Boot/Linux sequence sets the
++		 * per-direction attributes, then asks for FAST, both ways */
++		result = ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_RXGEAR), 4u);
++		result |= ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_ACTIVERXDATALANES), 2u);
++		result |= ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_RXTERMINATION), 1u);
++		result |= ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_TXGEAR), 4u);
++		result |= ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_ACTIVETXDATALANES), 2u);
++		result |= ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_TXTERMINATION), 1u);
++		result |= ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_HSSERIES), 1u);
++		ufsphy_log("ufsphy: uic: gear attributes: result %x\n", result);
++		result = ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_PWRMODE), (1u << 4) | 1u);
++		ufsphy_log("ufsphy: uic: power mode 11: result %x\n", result);
 +		if (result == 0) {
-+			IOSleep(10);
-+			result = ufsphy_uic(ufshc, UIC_CMD_DME_LINK_STARTUP, 0, NULL);
-+			ufsphy_log("ufsphy: uic: link startup after the power mode: result %x, HCS %x\n",
-+			    result, ufshc[UFSHC_HCS / 4]);
-+			IOSleep(10);
++			for (i = 0; i < 200; i++) {
++				upm = (ufshc[UFSHC_HCS / 4] >> 8) & 7u;
++				if (upm == 1u) {
++					break;
++				}
++				IOSleep(1);
++			}
++			ufsphy_log("ufsphy: uic: upmcrs %x after %u ms, HCS %x\n", upm, i,
++			    ufshc[UFSHC_HCS / 4]);
 +			ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(PA_PWRMODE), &got);
 +			ufsphy_log("ufsphy: uic: power mode now %x\n", got);
-+			result = ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(PA_CONNECTEDRXDATALANES), &lanes);
-+			ufsphy_log("ufsphy: uic: connected lanes after the power mode: result %x, value %x\n",
-+			    result, lanes);
++			ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(PA_RXGEAR), &got);
++			ufsphy_log("ufsphy: uic: rx gear now %x\n", got);
++			ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(PA_TXGEAR), &got);
++			ufsphy_log("ufsphy: uic: tx gear now %x\n", got);
 +		}
 +	}
 +	ufsphy_log("ufsphy: ctrl: HCE %x, HCS %x, IS %x (after)\n", ufshc[UFSHC_HCE / 4],

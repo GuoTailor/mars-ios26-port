@@ -1315,15 +1315,22 @@
  int annibale_battery_temperature(void);  /* the battery's temperature in C, -273 while it is not known */
 --- a/iokit/Kernel/StarDisk.cpp
 +++ b/iokit/Kernel/StarDisk.cpp
-@@ -126,6 +126,24 @@
+@@ -23,6 +23,8 @@
+ #include <libkern/libkern.h>
+ 
+ extern "C" void StarDiskStart(uint64_t size_bytes);
++extern "C" int annibale_ufs_minor_for(const char *name);   /* annibale_ufs.c: the dev_t a volume stands for */
++extern "C" int annibale_ufs_bmajor;
+ 
+ /* star has 61844480 blocks of 4096 bytes on LUN 0 (measured on this phone).
+  * Used only when the loader did not publish a UFS survey page, so the IOKit
+@@ -126,6 +128,22 @@
  		vol->setProperty("BSD Name", s);
  		s->release();
  	}
 +	{
 +		/* The BSD device the name stands for (annibale_ufs.c, ufs_standalone=1): the root
 +		 * mount takes the dev_t from these two properties. */
-+		extern "C" int annibale_ufs_minor_for(const char *);
-+		extern "C" int annibale_ufs_bmajor;
 +		int minor = annibale_ufs_minor_for(bsdname);
 +
 +		if (minor >= 0 && annibale_ufs_bmajor >= 0) {

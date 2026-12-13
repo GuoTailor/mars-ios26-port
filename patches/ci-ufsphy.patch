@@ -21,7 +21,7 @@
  	if (hc_kept_count != 0) {
  		hc_say_late("ufs: native: what happened in this run, again:\n");
  		for (uint32_t i = hc_kept_count > KEPT_LINES ? hc_kept_count - KEPT_LINES : 0; i < hc_kept_count; i++) {
-@@ -772,3 +779,1061 @@
+@@ -772,3 +779,1112 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -247,6 +247,8 @@
 +#define HCS_UTMRLRDY        0x4u
 +#define UIC_CMD_DME_GET     0x01u
 +#define UIC_CMD_DME_LINK_STARTUP 0x16u
++#define UIC_CMD_DME_SET     0x02u
++#define PA_PWRMODE          0x1571u
 +#define UIC_ARG_MIB(mib)    ((uint32_t)((mib) & 0xffffu) << 16)
 +#define PA_ACTIVERXDATALANES 0x1580u
 +#define PA_CONNECTEDRXDATALANES 0x1581u
@@ -375,6 +377,37 @@
 +	return ufshc[UFSHC_UIC_ARG2 / 4] & 0xffu;
 +}
 +
++/* A UIC command that carries a value down (DME_SET). Returns the result code. */
++static uint32_t
++ufsphy_uic_set(volatile uint32_t *ufshc, uint32_t arg1, uint32_t value)
++{
++	uint32_t is = 0;
++	int ms;
++
++	if (!(ufshc[UFSHC_HCS / 4] & HCS_UIC_READY)) {
++		return 0xfffffffeu;
++	}
++	ufshc[UFSHC_UIC_ARG1 / 4] = arg1;
++	ufshc[UFSHC_UIC_ARG2 / 4] = value;
++	ufshc[UFSHC_UIC_ARG3 / 4] = 0;
++	__builtin_arm_dsb(15);
++	ufshc[UFSHC_UIC_CMD / 4] = UIC_CMD_DME_SET;
++	__builtin_arm_dsb(15);
++	for (ms = 0; ms < 100; ms += 1) {
++		is = ufshc[UFSHC_IS / 4];
++		if (is & IS_UIC_COMPL) {
++			break;
++		}
++		IOSleep(1);
++	}
++	if (!(is & IS_UIC_COMPL)) {
++		return 0xfffffffdu;
++	}
++	ufshc[UFSHC_IS / 4] = is;
++	__builtin_arm_dsb(15);
++	return ufshc[UFSHC_UIC_ARG2 / 4] & 0xffu;
++}
++
 +/* HCE on, the lists' ready bits, then the UniPro link: a DME_GET of the connected lanes tells
 + * whether it is up; if it is not, a link startup command is sent and the lanes are asked again.
 + * Nothing here moves data; no list is put into the controller. */
@@ -421,6 +454,24 @@
 +	result = ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(PA_ACTIVERXDATALANES), &active);
 +	ufsphy_log("ufsphy: uic: active lanes: result %x, value %x\n", result, active);
 +	result = ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(PA_MAXRXHSGEAR), &gear);
++
++	{
++		uint32_t pm = (1u << 7) | (4u << 4) | 1u, got = 0;
++
++		/* the link starts in PWM-G1: ask for FAST, HS-G4, one lane; if the
++		 * device does not take it, the reads below still go (slowly) */
++		result = ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_PWRMODE), pm);
++		ufsphy_log("ufsphy: uic: power mode %x: result %x\n", pm, result);
++		if (result == 0) {
++			IOSleep(10);
++			result = ufsphy_uic(ufshc, UIC_CMD_DME_LINK_STARTUP, 0, NULL);
++			ufsphy_log("ufsphy: uic: link startup after the power mode: result %x, HCS %x\n",
++			    result, ufshc[UFSHC_HCS / 4]);
++			IOSleep(10);
++			ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(PA_PWRMODE), &got);
++			ufsphy_log("ufsphy: uic: power mode now %x\n", got);
++		}
++	}
 +	ufsphy_log("ufsphy: uic: max HS gear: result %x, value %x\n", result, gear);
 +	ufsphy_log("ufsphy: ctrl: HCE %x, HCS %x, IS %x (after)\n", ufshc[UFSHC_HCE / 4],
 +	    ufshc[UFSHC_HCS / 4], ufshc[UFSHC_IS / 4]);

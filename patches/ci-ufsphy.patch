@@ -908,14 +908,14 @@
  		return;
  	}
 +	if (ufs_standalone) {
-+		printf("ufs: %s: %llu requests, %llu errors, %llu bytes, through this kernel's own driver\n", when,
++		IOLog("ufs: %s: %llu requests, %llu errors, %llu bytes, through this kernel's own driver\n", when,
 +		    ufs_requests, ufs_errors, ufs_bytes);
 +		return;
 +	}
  	ufshc_report(when);
  	absolutetime_to_nanoseconds(ufs_page->answer.ticks, &loader_ns);
  	printf("ufs: %s: %llu requests (%llu of 4 KB or less, %llu to 64 KB, %llu more; %llu right after "
-@@ -883,6 +889,153 @@
+@@ -883,15 +889,175 @@
  	return 0;
  }
  
@@ -936,21 +936,21 @@
 +	int bmajor, cmajor;
 +
 +	if (!annibale_ufshc_standalone()) {
-+		printf("ufs: standalone: the controller did not come up; there is no storage\n");
++		IOLog("ufs: standalone: the controller did not come up; there is no storage\n");
 +		StarDiskStart(0);
 +		return;
 +	}
 +	buf = kalloc_data(16384, Z_WAITOK);
 +	page = kalloc_data(sizeof(struct loader_block), Z_WAITOK);
 +	if (buf == NULL || page == NULL) {
-+		printf("ufs: standalone: no memory for the GPT\n");
++		IOLog("ufs: standalone: no memory for the GPT\n");
 +		StarDiskStart(0);
 +		return;
 +	}
 +	bzero(buf, 16384);
 +	bzero(page, sizeof(*page));
 +	if (ufshc_read(0, 4096, buf, 4096) != 0 || memcmp(buf, "EFI PART", 8) != 0) {
-+		printf("ufs: standalone: no GPT through this kernel's driver\n");
++		IOLog("ufs: standalone: no GPT through this kernel's driver\n");
 +		StarDiskStart(0);
 +		return;
 +	}
@@ -963,12 +963,12 @@
 +		size |= (uint32_t)buf[84 + i] << (8 * i);
 +	}
 +	if (size != 128 || num == 0 || (uint64_t)num * size > 16384) {
-+		printf("ufs: standalone: the GPT's entries are not 128 bytes each or do not fit: %u of %u\n", num, size);
++		IOLog("ufs: standalone: the GPT's entries are not 128 bytes each or do not fit: %u of %u\n", num, size);
 +		StarDiskStart(0);
 +		return;
 +	}
 +	if (ufshc_read(0, entries_lba * 4096, buf, 16384) != 0) {
-+		printf("ufs: standalone: the GPT's entries did not come back\n");
++		IOLog("ufs: standalone: the GPT's entries did not come back\n");
 +		StarDiskStart(0);
 +		return;
 +	}
@@ -999,7 +999,7 @@
 +		parts++;
 +	}
 +	if (parts == 0) {
-+		printf("ufs: standalone: the GPT has no partitions\n");
++		IOLog("ufs: standalone: the GPT has no partitions\n");
 +		StarDiskStart(0);
 +		return;
 +	}
@@ -1024,7 +1024,7 @@
 +	bmajor = bdevsw_add(-1, &ufs_bdevsw);
 +	cmajor = bmajor < 0 ? -1 : cdevsw_add_with_bdev(-1, &ufs_cdevsw, bmajor);
 +	if (cmajor < 0) {
-+		printf("ufs: standalone: no device numbers to be had\n");
++		IOLog("ufs: standalone: no device numbers to be had\n");
 +		return;
 +	}
 +	ufs_bmajor = bmajor;
@@ -1049,7 +1049,7 @@
 +		}
 +		snprintf(name, sizeof(name), "ufs_%s", page->part[i].name);
 +		if (devfs_make_node(makedev(ufs_bmajor, i), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "%s", name) == NULL) {
-+			printf("ufs: standalone: no node for %s\n", name);
++			IOLog("ufs: standalone: no node for %s\n", name);
 +			continue;
 +		}
 +		snprintf(name, sizeof(name), "rufs_%s", page->part[i].name);
@@ -1061,7 +1061,7 @@
 +	total_blocks = last_usable + 34;
 +	StarDiskStart(total_blocks * 4096);
 +	annibale_create_disk_nodes(ufs_bmajor, ufs_cmajor, ufs_darwin_part, ufs_darwin_var_part);
-+	printf("ufs: standalone: %u partitions from the GPT, read through this kernel's own driver, read only; "
++	IOLog("ufs: standalone: %u partitions from the GPT, read through this kernel's own driver, read only; "
 +	    "darwin %d, darwin_var %d\n", made, ufs_darwin_part, ufs_darwin_var_part);
 +	kfree_data(buf, 16384);
 +}
@@ -1069,7 +1069,14 @@
  void
  annibale_ufs_init(void)
  {
-@@ -891,7 +1044,14 @@
+ 	uint64_t pa = 0, buffer_pa;
++	uint32_t phy_probe = 0;
++
++	/* ufs_phy_probe=1: the PHY alone, from this kernel (annibale_ufshc.c). */
++	if (PE_parse_boot_argn("ufs_phy_probe", &phy_probe, sizeof(phy_probe)) && phy_probe) {
++		annibale_ufsphy_probe();
++	}
+ 	uint32_t check = 0, made = 0;
  	vm_offset_t base;
  
  	if (!PE_parse_boot_argn("ufs_shared_pa", &pa, sizeof(pa)) || pa == 0) {

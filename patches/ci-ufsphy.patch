@@ -1291,7 +1291,23 @@
  		uint32_t lba, blocks, skip, take;
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -1222,6 +1222,9 @@
+@@ -1009,6 +1009,15 @@
+ 		require_rootauth = TRUE;
+ #endif // XNU_TARGET_OS_OSX && defined(__arm64__)
+ 
++		{
++			uint32_t unsealed = 0;
++
++			/* star: the port's volume is not Apple-sealed (it was built here); root_unsealed=1
++			 * boots it anyway -- the same accommodation launchd_unsecure_cache=1 makes. */
++			if (PE_parse_boot_argn("root_unsealed", &unsealed, sizeof(unsealed)) && unsealed != 0) {
++				require_rootauth = FALSE;
++			}
++		}
+ 		if (require_rootauth) {
+ 			/* enforce sealedness */
+ 			int autherr = VNOP_IOCTL(rootvnode, FSIOC_KERNEL_ROOTAUTH, NULL, 0, vfs_context_kernel());
+@@ -1222,6 +1231,9 @@
  		}
  	}
  

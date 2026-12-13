@@ -993,15 +993,16 @@
  #endif
 --- a/bsd/dev/star/annibale_ufs.c
 +++ b/bsd/dev/star/annibale_ufs.c
-@@ -123,6 +123,7 @@
+@@ -123,6 +123,8 @@
  static uint32_t ufs_bsize[BLOCK_MAX_PARTS];   /* the block size each device is counted in (spec_open sets 512) */
  static int ufs_bmajor = -1, ufs_cmajor = -1;
  static bool ufs_ready, ufs_dead;
 +static bool ufs_standalone;              /* ufs_standalone=1: this kernel's own controller, no loader */
++int annibale_ufs_bmajor = -1, annibale_ufs_darwin_minor = -1, annibale_ufs_var_minor = -1;
  static uint64_t ufs_requests, ufs_errors, ufs_bytes, ufs_wait_us;
  static uint64_t ufs_copy_us;                    /* copying out of the loader's buffer */
  static uint64_t ufs_small, ufs_medium, ufs_large; /* requests of <= 4 KB, <= 64 KB, more */
-@@ -307,6 +308,11 @@
+@@ -307,6 +309,11 @@
  	if (!ufs_ready) {
  		return;
  	}
@@ -1013,7 +1014,7 @@
  	ufshc_report(when);
  	absolutetime_to_nanoseconds(ufs_page->answer.ticks, &loader_ns);
  	printf("ufs: %s: %llu requests (%llu of 4 KB or less, %llu to 64 KB, %llu more; %llu right after "
-@@ -883,15 +889,175 @@
+@@ -883,15 +890,238 @@
  	return 0;
  }
  
@@ -1025,12 +1026,12 @@
 + * Read only: ufs_write() refuses while ufs_standalone is set.
 + */
 +static void
-+ufs_standalone_init(void)
++ufs_standalone_setup(void)
 +{
 +	struct loader_block *page = NULL;
 +	uint8_t *buf = NULL;
 +	uint64_t entries_lba = 0, last_usable = 0, total_blocks;
-+	uint32_t num = 0, size = 0, parts = 0, made = 0, i;
++	uint32_t num = 0, size = 0, parts = 0, i;
 +	int bmajor, cmajor;
 +
 +	if (!annibale_ufshc_standalone()) {
@@ -1129,8 +1130,6 @@
 +	ufs_cmajor = cmajor;
 +	memset(ufs_lun, 0, sizeof(ufs_lun));
 +	for (i = 0; i < parts; i++) {
-+		char name[48];
-+
 +		ufs_bsize[i] = page->part[i].block_size;
 +		ufs_lun[i] = 0;                 /* unit 0 */
 +		ufs_lun_offset[i] = page->part[i].start_lba * page->part[i].block_size;
@@ -1145,23 +1144,84 @@
 +			ufs_darwin_var_part = (int)i;
 +			ufs_darwin_var_bytes = ufs_part_bytes(i);
 +		}
-+		snprintf(name, sizeof(name), "ufs_%s", page->part[i].name);
-+		if (devfs_make_node(makedev(ufs_bmajor, i), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "%s", name) == NULL) {
-+			IOLog("ufs: standalone: no node for %s\n", name);
-+			continue;
-+		}
-+		snprintf(name, sizeof(name), "rufs_%s", page->part[i].name);
-+		(void)devfs_make_node(makedev(ufs_cmajor, i), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "%s", name);
-+		made++;
 +	}
 +	ufs_ready = true;
 +	ufs_native_on = true;
++	annibale_ufs_bmajor = ufs_bmajor;
++	annibale_ufs_darwin_minor = ufs_darwin_part;
++	annibale_ufs_var_minor = ufs_darwin_var_part >= 0 ? ufs_darwin_var_part : ufs_darwin_part;
 +	total_blocks = last_usable + 34;
 +	StarDiskStart(total_blocks * 4096);
-+	annibale_create_disk_nodes(ufs_bmajor, ufs_cmajor, ufs_darwin_part, ufs_darwin_var_part);
 +	IOLog("ufs: standalone: %u partitions from the GPT, read through this kernel's own driver, read only; "
-+	    "darwin %d, darwin_var %d\n", made, ufs_darwin_part, ufs_darwin_var_part);
++	    "darwin %d, darwin_var %d\n", parts, ufs_darwin_part, ufs_darwin_var_part);
 +	kfree_data(buf, 16384);
++}
++
++/* The devfs nodes, once /dev exists (bsd_init mounts it after the root device is up). */
++static void
++ufs_standalone_nodes(void)
++{
++	uint32_t made = 0, i;
++
++	for (i = 0; i < ufs_parts; i++) {
++		char name[48];
++
++		if (ufs_page->part[i].flags & BLOCK_PART_UNIT) {
++			continue;
++		}
++		snprintf(name, sizeof(name), "ufs_%s", ufs_page->part[i].name);
++		if (devfs_make_node(makedev(ufs_bmajor, i), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "%s", name) == NULL) {
++			continue;
++		}
++		snprintf(name, sizeof(name), "rufs_%s", ufs_page->part[i].name);
++		(void)devfs_make_node(makedev(ufs_cmajor, i), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "%s", name);
++		made++;
++	}
++	annibale_create_disk_nodes(ufs_bmajor, ufs_cmajor, ufs_darwin_part, ufs_darwin_var_part);
++	IOLog("ufs: standalone: %u devices in /dev\n", made);
++}
++
++static void
++ufs_standalone_init(void)
++{
++	ufs_standalone_setup();
++	if (ufs_ready) {
++		ufs_standalone_nodes();
++	}
++}
++
++/*
++ * Before the root device is waited for (bsd_init calls this just before vfs_mountroot): the
++ * controller, the GPT, and the IOKit tree StarDisk publishes -- the wait matches on it. The
++ * devfs nodes wait for /dev (annibale_ufs_init later). Read only, as everywhere here.
++ */
++void
++annibale_ufs_early(void)
++{
++	uint32_t standalone = 0;
++
++	if (ufs_ready) {
++		return;
++	}
++	if (PE_parse_boot_argn("ufs_standalone", &standalone, sizeof(standalone)) && standalone != 0) {
++		ufs_standalone_setup();
++	}
++}
++
++/* The dev_t a published volume stands for, for iokit/Kernel/StarDisk.cpp: -1 unless standalone. */
++int
++annibale_ufs_minor_for(const char *name)
++{
++	if (!ufs_standalone) {
++		return -1;
++	}
++	if (strcmp(name, "disk1s1") == 0 || strcmp(name, "disk1s3") == 0) {
++		return annibale_ufs_darwin_minor;
++	}
++	if (strcmp(name, "disk1s2") == 0) {
++		return annibale_ufs_var_minor;
++	}
++	return -1;
 +}
 +
  void
@@ -1183,7 +1243,11 @@
 +
 +		PE_parse_boot_argn("ufs_standalone", &standalone, sizeof(standalone));
 +		if (standalone != 0) {
-+			ufs_standalone_init();
++			if (ufs_ready) {
++				ufs_standalone_nodes();
++			} else {
++				ufs_standalone_init();
++			}
 +		} else {
 +			StarDiskStart(0);
 +		}
@@ -1225,3 +1289,54 @@
  	struct {
  		struct hc_slot *slot;
  		uint32_t lba, blocks, skip, take;
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -956,6 +956,8 @@
+ #endif
+ 
+ 		loader_checkpoint(111);
++		/* star: the phone's storage up before the root device is waited for (ufs_standalone=1) */
++		annibale_ufs_early();
+ 		bsd_init_kprintf("vfs_mountroot\n");
+ 		if (0 == (err = vfs_mountroot())) {
+ 			break;
+--- a/bsd/sys/annibale_input.h
++++ b/bsd/sys/annibale_input.h
+@@ -58,7 +58,9 @@
+ void annibale_input_init(void);
+ void annibale_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */
+ void annibale_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix touch screen */
+-void annibale_ufs_init(void);           /* ufs=2 to xnuloader: the phone's storage, read only, through the loader (ufs_shared_pa=) */
++void annibale_ufs_init(void);
++void annibale_ufs_early(void);          /* ufs_standalone=1: the storage before the root device wait */
++int annibale_ufs_minor_for(const char *name); /* the dev_t a StarDisk volume stands for, or -1 */           /* ufs=2 to xnuloader: the phone's storage, read only, through the loader (ufs_shared_pa=) */
+ void annibale_ufs_report(const char *when); /* where reading the storage has spent its time so far */
+ bool annibale_ufs_dev(dev_t dev);           /* one of the storage's devices */
+ int annibale_battery_temperature(void);  /* the battery's temperature in C, -273 while it is not known */
+--- a/iokit/Kernel/StarDisk.cpp
++++ b/iokit/Kernel/StarDisk.cpp
+@@ -126,6 +126,24 @@
+ 		vol->setProperty("BSD Name", s);
+ 		s->release();
+ 	}
++	{
++		/* The BSD device the name stands for (annibale_ufs.c, ufs_standalone=1): the root
++		 * mount takes the dev_t from these two properties. */
++		extern "C" int annibale_ufs_minor_for(const char *);
++		extern "C" int annibale_ufs_bmajor;
++		int minor = annibale_ufs_minor_for(bsdname);
++
++		if (minor >= 0 && annibale_ufs_bmajor >= 0) {
++			if ((n = OSNumber::withNumber((uint64_t)annibale_ufs_bmajor, 32)) != NULL) {
++				vol->setProperty("BSD Major", n);
++				n->release();
++			}
++			if ((n = OSNumber::withNumber((uint64_t)minor, 32)) != NULL) {
++				vol->setProperty("BSD Minor", n);
++				n->release();
++			}
++		}
++	}
+ 	if ((s = OSString::withCString(volname)) != NULL) {
+ 		vol->setProperty("Volume Name", s);
+ 		s->release();

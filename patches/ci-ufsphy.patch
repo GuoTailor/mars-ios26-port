@@ -21,7 +21,7 @@
  	if (hc_kept_count != 0) {
  		hc_say_late("ufs: native: what happened in this run, again:\n");
  		for (uint32_t i = hc_kept_count > KEPT_LINES ? hc_kept_count - KEPT_LINES : 0; i < hc_kept_count; i++) {
-@@ -772,3 +779,958 @@
+@@ -772,3 +779,967 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -809,16 +809,20 @@
 +}
 +
 +/* One read through the standalone slot, in 4 KB blocks of the unit, waited for by polling the
-+ * doorbell (the probe's pattern); on a timeout or an error the read fails and says why. */
++ * doorbell (the probe's pattern); on a timeout or an error the read fails and says why.
++ * The slot is the only one there is, and the file systems may ask from more than one thread:
++ * hc_lock is held for the whole request, as it is for the loader's list. */
 +int
 +annibale_ufshc_standalone_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
 +{
 +	struct hc_slot *s = &hc_standalone_slot;
 +	uint64_t per = (256 * 1024) / BLOCK;
++	int error = 0;
 +
 +	if (!hc_standalone_active || hc_standalone_ufshc == NULL || lun != 0) {
 +		return ENXIO;
 +	}
++	lck_mtx_lock(&hc_lock);
 +	while (len > 0) {
 +		uint64_t first = offset / BLOCK, skip = offset % BLOCK;
 +		uint64_t blocks = (skip + len + BLOCK - 1) / BLOCK, take;
@@ -835,11 +839,13 @@
 +			take = len;
 +		}
 +		if (first + blocks > 0xffffffffULL) {
-+			return EINVAL;
++			error = EINVAL;
++			break;
 +		}
 +		hc_make_read(&c, lun, 0, (uint32_t)first, (uint32_t)blocks);
 +		if (hc_place(s, &c, (uint32_t)blocks * BLOCK) != 0) {
-+			return EPERM;
++			error = EPERM;
++			break;
 +		}
 +		FlushPoC_DcacheRegion((vm_offset_t)s->data, (size_t)blocks * BLOCK);
 +		hc_standalone_ufshc[UFSHC_UTRLDBR / 4] = bit;
@@ -856,21 +862,24 @@
 +		if (hc_standalone_ufshc[UFSHC_UTRLDBR / 4] & bit) {
 +			ufsphy_log("ufsphy: standalone: LBA %llu: not done in 10 s (doorbell %x, IS %x)\n",
 +			    first, hc_standalone_ufshc[UFSHC_UTRLDBR / 4], hc_standalone_ufshc[UFSHC_IS / 4]);
-+			return ETIMEDOUT;
++			error = ETIMEDOUT;
++			break;
 +		}
 +		rc = s->utrd[2] & 0xff;
 +		r = (volatile const uint8_t *)s->ucd + UCD_RESPONSE;
 +		if (rc != OCS_SUCCESS || (r[0] & 0x3f) != UPIU_RESPONSE || r[6] != 0 || r[7] != 0) {
 +			ufsphy_log("ufsphy: standalone: LBA %llu: OCS %x, type %02x response %02x status %02x\n",
 +			    first, rc, r[0], r[6], r[7]);
-+			return EIO;
++			error = EIO;
++			break;
 +		}
 +		memcpy(dst, s->data + skip, (size_t)take);
 +		offset += take;
 +		dst += take;
 +		len -= take;
 +	}
-+	return 0;
++	lck_mtx_unlock(&hc_lock);
++	return error;
 +}
 +
 +/* The PHY sequence (the vendor's) and its outcome; *ufshc_out is the controller's registers. */

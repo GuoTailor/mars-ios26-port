@@ -952,6 +952,11 @@ cache 已合并，4,557,029,376 B = 0x10F9EC000）。
 - 写后 md5 回读：darwin 前 960×4 MiB 与 part1、960..1086 块与
   part2 前 126×4 MiB 逐段与主机 md5 对比，不一致则不启动。
 
+2026-12-13 17:46 执行：part1 30.8 MB/s push、564 MB/s dd（6.8 s），
+part2 483 MB/s（1.0 s）；回读 md5 part1 `93dda90d417f93bbb6659f11b16635cf`、
+part2 前 126 块 `609fe247dd3f51d29938f310a0825dc7`，与主机一致。
+darwin 现在保存的就是当前 root45（4,557,029,376 B）。
+
 ### 30.2 本地 Mac 构建（主构建线，CI 作备份）
 
 - `ssh mac@192.168.0.110`（macOS 26.7.3 / Xcode 26.5，无 Homebrew），
@@ -993,3 +998,49 @@ payload-ios26cl24.bin`（无 `oem ramdisk`）→ `oem run`。期望 launchd
 
 注意：darwin 重写后，Android 的 by-name 链接不变；GPT 未动，userdata
 未动。
+
+## 31. 2026-12-13 非内存启动到完整用户态（决定性）
+
+### 31.1 run141：磁盘根第一次到 launchd，fips SIGBUS
+
+payload cl24（内核 94ec1c4，`rootdev=disk1s1 ufs_standalone=1
+root_unsealed=1`，无 ramdisk）：根挂载、launchd 起来、boot tasks
+exec 到 fips 后 `cc_fips_test`（pid 11）在 dyld 里数据 abort
+（`P28FAULT addr 0x2c6d7ea68 pc 0x18b04554c esr 92000007`；
+同一时刻 `MobileAssetEarly` pid 10 也一样），launchd 判
+"Boot task failed: fips - exited due to SIGBUS"，
+`userspace panic` 3 秒后停机。同一 root45 在 RAM 启动线可跑，说明
+不是镜像内容。
+
+判断：standalone 控制器只有一个 UTRl 槽和一个数据缓冲，
+文件系统可从多线程并发调用 `ufs_read()`，两个请求会互相改写
+UTRD/数据 → 偶发读到错页 → dyld 拿到坏指针。
+
+### 31.2 修复：standalone 读全程持 hc_lock（851245e）
+
+`annibale_ufshc.c` 的 `annibale_ufshc_standalone_read()` 在入口校验后
+`lck_mtx_lock(&hc_lock)`，循环内所有错误路径改为记录 `error` 后
+`break`，循环结束解锁；与 loader 列表路径用的同一把锁。
+
+### 31.3 run142：boot tasks 全过，完整用户态从磁盘起来
+
+payload cl25（内核 local-851245e）+ darwin 的 root45：
+
+- root 挂载、`/private/var` 的 ramfs 桩这次挂载成功
+  （fixup-mobile-tmp "already exists"、MKB_INIT 0x4001008）；
+- fips/cc_fips_test 正常通过；keybag、usermanagerd、dirs_cleaner、
+  tzinit、finish-restore、sysstatuscheck、launchd_cache_loader
+  （unsecure cache）全部完成；
+- `16:13:27 Early boot complete. Continuing system boot.`；
+- 之后 SpringBoard、IOMFB_FDR_Loader、backboardd、runningboardd
+  exec，CommCenter/tccd/passd/identityservicesd/assistantd/ReportCrash
+  等 daemon 陆续起来；lockdownd 仍在 dyld 里 fault（RAM 启动线同样
+  存在、非致命）；
+- 约 982 s 内核把日志交回 loader，全程无 kernel panic。
+- `oem screenshot` 此时看到的是 U-Boot fastboot 控制台文本（loader
+  在 fastboot 里会往同一帧缓冲画字），不能用来判断 UI。
+
+结论：**非内存启动（内核自带 UFS，根来自 darwin 分区）已经能走完
+boot tasks 并拉起完整用户态**。剩余：UI（lsd 首次建库 + SpringBoard
+渲染，/private/var 仍是易失 ramfs，每次启动重建）、以及 GPU 在线时
+的稳定性（778 MHz 钉频）。

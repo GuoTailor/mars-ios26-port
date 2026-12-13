@@ -21,7 +21,7 @@
  	if (hc_kept_count != 0) {
  		hc_say_late("ufs: native: what happened in this run, again:\n");
  		for (uint32_t i = hc_kept_count > KEPT_LINES ? hc_kept_count - KEPT_LINES : 0; i < hc_kept_count; i++) {
-@@ -772,3 +779,1062 @@
+@@ -772,3 +779,1061 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -823,8 +823,7 @@
 +	{
 +		uint64_t ts = mach_absolute_time();
 +		IOSleep(1);
-+		ufsphy_log("ufsphy: IOSleep(1) took %llu us
-+", hc_us_since(ts));
++		ufsphy_log("ufsphy: IOSleep(1) took %llu us\n", hc_us_since(ts));
 +	}
 +	ufsphy_log("ufsphy: standalone: the device is initialized; reads go through its one slot\n");
 +	return true;

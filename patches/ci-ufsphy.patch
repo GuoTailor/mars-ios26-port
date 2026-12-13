@@ -302,7 +302,7 @@
 +static void
 +ufsphy_gcc_on(void)
 +{
-+	volatile uint32_t *gcc = (volatile uint32_t *)ml_io_map_unmappable(GCC_BASE, 0x200000, VM_WIMG_DEFAULT);
++	volatile uint32_t *gcc = (volatile uint32_t *)ml_io_map_unmappable(GCC_BASE, 0x200000, VM_WIMG_IO);
 +	static const uint32_t gates[] = {
 +		GCC_UFS_PHY_AXI_CLK, GCC_UFS_PHY_AHB_CLK, GCC_UFS_PHY_TX_SYMBOL_0_CLK, GCC_UFS_PHY_RX_SYMBOL_0_CLK,
 +		GCC_UFS_PHY_UNIPRO_CORE_CLK, GCC_UFS_PHY_PHY_AUX_CLK,
@@ -969,7 +969,7 @@
 +	uint32_t ready = 0;
 +	int ms;
 +
-+	ufsphy_base = ml_io_map_unmappable(UFS_PHY_BASE, 0x1000, VM_WIMG_DEFAULT);
++	ufsphy_base = ml_io_map_unmappable(UFS_PHY_BASE, 0x1000, VM_WIMG_IO);
 +	if (ufsphy_base == 0) {
 +		ufsphy_log("ufsphy: no mapping for the PHY at %llx\n", UFS_PHY_BASE);
 +		return false;
@@ -977,7 +977,7 @@
 +	ufsphy_gcc_on();
 +	pcs = (volatile uint32_t *)(ufsphy_base + UFS_PHY_PCS);
 +	serdes = (volatile uint32_t *)(ufsphy_base + UFS_PHY_SERDES);
-+	ufshc = (volatile uint32_t *)ml_io_map_unmappable(UFSHC_BASE, UFSHC_SIZE, VM_WIMG_DEFAULT);
++	ufshc = (volatile uint32_t *)ml_io_map_unmappable(UFSHC_BASE, UFSHC_SIZE, VM_WIMG_IO);
 +	ufsphy_log("ufsphy: at %llx: PWR %x, SW_RESET %x, START %x, READY %x, serdes 178 %x (before)\n",
 +	    UFS_PHY_BASE, pcs[UFS_PHY_REG_PWR / 4], pcs[UFS_PHY_REG_SW_RESET / 4],
 +	    pcs[UFS_PHY_REG_START / 4], pcs[UFS_PHY_REG_READY / 4], serdes[0x178 / 4]);

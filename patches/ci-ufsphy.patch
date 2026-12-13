@@ -847,7 +847,7 @@
 +
 +		/* the completion is usually a few microseconds away: look closely first,
 +		 * and only then give the processor away for a millisecond at a time */
-+		for (spins = 0; spins < 2000; spins++) {
++		for (spins = 0; spins < 1; spins++) {
 +			if ((hc_standalone_ufshc[UFSHC_UTRLDBR / 4] & bit) == 0) {
 +				break;
 +			}

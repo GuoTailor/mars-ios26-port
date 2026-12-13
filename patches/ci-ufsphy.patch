@@ -21,7 +21,7 @@
  	if (hc_kept_count != 0) {
  		hc_say_late("ufs: native: what happened in this run, again:\n");
  		for (uint32_t i = hc_kept_count > KEPT_LINES ? hc_kept_count - KEPT_LINES : 0; i < hc_kept_count; i++) {
-@@ -772,3 +779,989 @@
+@@ -772,3 +779,993 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -752,7 +752,7 @@
 +/* hc_standalone_active is defined near the top of this file (the quiesce path reads it too). */
 +static struct hc_slot hc_standalone_slot;
 +/* what the disk root costs: reads, bytes, and the time each one took (hc_us_since) */
-+static uint64_t hc_standalone_reads, hc_standalone_bytes, hc_standalone_us;
++static uint64_t hc_standalone_reads, hc_standalone_bytes, hc_standalone_us, hc_standalone_wait_us;
 +static volatile uint32_t *hc_standalone_ufshc;
 +static bool ufsphy_wake(volatile uint32_t **ufshc_out);
 +
@@ -819,14 +819,16 @@
 +{
 +	struct hc_slot *s = &hc_standalone_slot;
 +	uint64_t per = (256 * 1024) / BLOCK;
-+	uint64_t started, wanted = len;
++	uint64_t entered, started, wanted = len, waited;
 +	int error = 0;
 +
 +	if (!hc_standalone_active || hc_standalone_ufshc == NULL || lun != 0) {
 +		return ENXIO;
 +	}
-+	started = mach_absolute_time();
++	entered = mach_absolute_time();
 +	lck_mtx_lock(&hc_lock);
++	started = mach_absolute_time();
++	waited = hc_us_since(entered);
 +	while (len > 0) {
 +		uint64_t first = offset / BLOCK, skip = offset % BLOCK;
 +		uint64_t blocks = (skip + len + BLOCK - 1) / BLOCK, take;
@@ -896,10 +898,12 @@
 +	hc_standalone_reads++;
 +	hc_standalone_bytes += wanted;
 +	hc_standalone_us += hc_us_since(started);
++	hc_standalone_wait_us += waited;
 +	if ((hc_standalone_reads & 0xfff) == 0) {
-+		ufsphy_log("ufsphy: standalone: %llu reads, %llu KiB, %llu us each on average, last %llu us\n",
++		ufsphy_log("ufsphy: standalone: %llu reads, %llu KiB, %llu us each, %llu us waited; last %llu us\n",
 +		    hc_standalone_reads, hc_standalone_bytes >> 10,
-+		    hc_standalone_us / hc_standalone_reads, hc_us_since(started));
++		    hc_standalone_us / hc_standalone_reads, hc_standalone_wait_us / hc_standalone_reads,
++		    hc_us_since(started));
 +	}
 +	return error;
 +}

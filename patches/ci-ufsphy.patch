@@ -829,7 +829,7 @@
 +	}
 +	if (kmem_alloc_contig(kernel_map, &list_va, PAGE_SIZE, PAGE_MASK, 0, 0,
 +	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
-+	    kmem_alloc_contig(kernel_map, &ucd_va, round_page((vm_size_t)HC_RA_SLOTS * 2048), PAGE_MASK, 0, 0,
++	    kmem_alloc_contig(kernel_map, &ucd_va, round_page((vm_size_t)HC_RA_SLOTS * 4096), PAGE_MASK, 0, 0,
 +	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
 +	    kmem_alloc_contig(kernel_map, &data_va, round_page((vm_size_t)HC_RA_SLOTS * 256 * 1024), PAGE_MASK, 0, 0,
 +	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
@@ -843,9 +843,9 @@
 +		struct hc_slot *slot = &hc_standalone_slots[i];
 +
 +		slot->number = i;
-+		slot->utrd = (volatile uint32_t *)list_va + i * 8;              /* 32 bytes each */
-+		slot->ucd = (volatile uint32_t *)ucd_va + i * 512;              /* 2048 bytes each */
-+		slot->ucd_pa = ucd_pa + (uint64_t)i * 2048;
++		slot->utrd = (volatile uint32_t *)list_va + i * 16;             /* 64 bytes each */
++		slot->ucd = (volatile uint32_t *)ucd_va + i * 1024;             /* 4 KB each */
++		slot->ucd_pa = ucd_pa + (uint64_t)i * 4096;
 +		slot->data = (uint8_t *)data_va + (size_t)i * 256 * 1024;
 +		slot->data_pa = data_pa + (uint64_t)i * 256 * 1024;
 +	}

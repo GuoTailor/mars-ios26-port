@@ -21,7 +21,7 @@
  	if (hc_kept_count != 0) {
  		hc_say_late("ufs: native: what happened in this run, again:\n");
  		for (uint32_t i = hc_kept_count > KEPT_LINES ? hc_kept_count - KEPT_LINES : 0; i < hc_kept_count; i++) {
-@@ -772,3 +779,1046 @@
+@@ -772,3 +779,1062 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -754,6 +754,7 @@
 +/* what the disk root costs: calls, commands, bytes, and the time each call took (hc_us_since) */
 +static uint64_t hc_standalone_reads, hc_standalone_cmds, hc_standalone_bytes, hc_standalone_us, hc_standalone_wait_us;
 +static uint64_t hc_standalone_cmd_us;
++static uint64_t hc_standalone_poll_us, hc_standalone_place_us, hc_standalone_post_us;
 +/* a window of the slot's data buffer, kept in memory: a read that falls in it is a memcpy,
 + * and a miss brings 64 blocks back in one command (the pager asks for 4 KB at a time, and
 + * the command costs tens of milliseconds whatever its length) */
@@ -819,6 +820,12 @@
 +	}
 +	hc_standalone_ufshc = ufshc;
 +	hc_standalone_active = true;
++	{
++		uint64_t ts = mach_absolute_time();
++		IOSleep(1);
++		ufsphy_log("ufsphy: IOSleep(1) took %llu us
++", hc_us_since(ts));
++	}
 +	ufsphy_log("ufsphy: standalone: the device is initialized; reads go through its one slot\n");
 +	return true;
 +}
@@ -833,7 +840,7 @@
 +	volatile const uint8_t *r;
 +	uint32_t bit = 1u;
 +	int ms, rc;
-+	uint64_t t0 = mach_absolute_time();
++	uint64_t t0 = mach_absolute_time(), t1, t2, t3;
 +
 +	hc_make_read(&c, 0, 0, (uint32_t)first, (uint32_t)blocks);
 +	if (hc_place(s, &c, (uint32_t)blocks * BLOCK) != 0) {
@@ -842,6 +849,8 @@
 +	FlushPoC_DcacheRegion((vm_offset_t)s->data, (size_t)blocks * BLOCK);
 +	hc_standalone_ufshc[UFSHC_UTRLDBR / 4] = bit;
 +	__builtin_arm_dsb(15);
++	t1 = mach_absolute_time();
++	hc_standalone_place_us += hc_us_since(t0);
 +	for (ms = 0; ms < 10000; ms += 1) {
 +		int spins;
 +
@@ -858,9 +867,13 @@
 +		}
 +		IOSleep(1);
 +	}
++	t2 = mach_absolute_time();
++	hc_standalone_poll_us += hc_us_since(t1);
 +	FlushPoC_DcacheRegion((vm_offset_t)s->ucd, UCD_PRDT + 64);
 +	FlushPoC_DcacheRegion((vm_offset_t)s->utrd, 32);
 +	FlushPoC_DcacheRegion((vm_offset_t)s->data, (size_t)blocks * BLOCK);
++	t3 = mach_absolute_time();
++	hc_standalone_post_us += hc_us_since(t2);
 +	if (hc_standalone_ufshc[UFSHC_UTRLDBR / 4] & bit) {
 +		ufsphy_log("ufsphy: standalone: LBA %llu: not done in 10 s (doorbell %x, IS %x)\n",
 +		    first, hc_standalone_ufshc[UFSHC_UTRLDBR / 4], hc_standalone_ufshc[UFSHC_IS / 4]);
@@ -951,9 +964,12 @@
 +	hc_standalone_us += hc_us_since(started);
 +	hc_standalone_wait_us += waited;
 +	if ((hc_standalone_reads & 0xfff) == 0) {
-+		ufsphy_log("ufsphy: standalone: %llu reads, %llu cmds (%llu us each), %llu KiB, %llu us each, %llu us waited; last %llu us\n",
++		ufsphy_log("ufsphy: standalone: %llu reads, %llu cmds (%llu us each: place %llu poll %llu post %llu), %llu KiB, %llu us each, %llu us waited; last %llu us\n",
 +		    hc_standalone_reads, hc_standalone_cmds,
 +		    hc_standalone_cmds != 0 ? hc_standalone_cmd_us / hc_standalone_cmds : 0,
++		    hc_standalone_cmds != 0 ? hc_standalone_place_us / hc_standalone_cmds : 0,
++		    hc_standalone_cmds != 0 ? hc_standalone_poll_us / hc_standalone_cmds : 0,
++		    hc_standalone_cmds != 0 ? hc_standalone_post_us / hc_standalone_cmds : 0,
 +		    hc_standalone_bytes >> 10,
 +		    hc_standalone_us / hc_standalone_reads, hc_standalone_wait_us / hc_standalone_reads,
 +		    hc_us_since(started));

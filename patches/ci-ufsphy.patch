@@ -21,7 +21,7 @@
  	if (hc_kept_count != 0) {
  		hc_say_late("ufs: native: what happened in this run, again:\n");
  		for (uint32_t i = hc_kept_count > KEPT_LINES ? hc_kept_count - KEPT_LINES : 0; i < hc_kept_count; i++) {
-@@ -772,3 +779,967 @@
+@@ -772,3 +779,977 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -851,6 +851,16 @@
 +		hc_standalone_ufshc[UFSHC_UTRLDBR / 4] = bit;
 +		__builtin_arm_dsb(15);
 +		for (ms = 0; ms < 10000; ms += 1) {
++			int spins;
++
++			/* the completion is usually a few microseconds away: look closely first,
++			 * and only then give the processor away for a millisecond at a time */
++			for (spins = 0; spins < 2000; spins++) {
++				if ((hc_standalone_ufshc[UFSHC_UTRLDBR / 4] & bit) == 0) {
++					break;
++				}
++				__builtin_arm_isb(15);
++			}
 +			if ((hc_standalone_ufshc[UFSHC_UTRLDBR / 4] & bit) == 0) {
 +				break;
 +			}

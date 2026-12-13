@@ -850,3 +850,146 @@ run29 正在跑，目标：确认注入是否被 dyld 接受（日志出现
   数量。持久化 `/private/var`（lsd 库只建一次）仍是主解。
 - run51（进行中）：panic_after=1800，无 touch，看 SpringBoard 431
   能否走完启动到锁屏。
+
+## 29. 2026-12-13 非内存启动：内核自带 UFS 控制器（决定性）
+
+U-Boot 的 UFS 路线（v4x 谱系）在 mars 上硬挂两次后放弃（见 §26）；loader
+的 UFS 探测（`platform.ufs = <0x1d84000>`，`out/mars28.hkub.gz`，run126）
+证明它只做 MMIO 观测（`HCE 0, HCS 8`），块服务仍不可用（"block service
+is off"）。改在内核里做 UFSHCD：PHY、控制器、链路、UTRl、设备初始化、GPT
+全部由 star 内核（`bsd/dev/star/annibale_ufshc.c` 等）完成，补丁为
+`patches/ci-ufsphy.patch`（累积到 94ec1c4）。
+
+### 29.1 UFS PHY（0x1d87000，QMP v5）
+
+寄存器：PCS 基址 0xC00，PHY_START 0x0、POWER_DOWN_CONTROL 0x4、
+SW_RESET 0x8、PCS_READY_STATUS 0x180（READY=bit0）；serdes/tx/rx 基址
+0/0x400/0x600。表 = mainline sm8350 base + G4 overlay（取自 LineageOS
+`phy-qcom-ufs-qmp-v4-lahaina.c`，与 U-Boot 表同源）。
+
+正确的上电序列（run130，内核 8e7285d）：
+
+1. GCC 门控 AXI/AHB/TX_SYMBOL_0/RX_SYMBOL_0/UNIPRO/AUX 使能 +
+   `GCC_UFS_CLKREF`（0x8c000 bit0）；
+2. GDSC `GCC_UFS_PHY_GDSC`（0x77004/0x77008，ABL 已开，确认即可）；
+3. PHY aux RCG：CFG 0x770a4=1（CXO div1），CMD 0x770a0 bit0；
+4. BCR 脉冲（0x77000 assert→release）；
+5. `PWR` 清 SW_PWRDN；主机 PHY 软复位 `REG_UFS_CFG1`（0xdc）bit1
+   在整个写表窗口保持 assert；
+6. PCS `SW_RESET` 置位后写 serdes/tx/rx/pcs 表（base + G4 overlay）；
+7. 清 PCS SW_RESET，释放主机软复位 + 1ms，`SERDES_START`；
+8. 轮询 PCS READY。
+
+结果：`READY after 10 ms: READY d`（bit0 置位），此前长期停在 0x40。
+已排除：GDSC/aux/qref/PLL（0x178=1，锁相）/软复位——它们早已正常，
+缺的是 vendor 序列本身（BCR 脉冲、写表期间保持复位、G4 overlay）。
+
+### 29.2 控制器、链路、UTRl 与设备初始化
+
+- HCE（0x34）置 1，等 HCS（0x30）`UTRLRDY|UTMRLRDY`（0x2|0x4）；
+- UIC 命令 0x90-0x9c，完成位 IS 0x400；DME_GET
+  `PA_CONNECTEDRXDATALANES` 0x1581 为 0 时发 `DME_LINK_STARTUP` 0x16；
+  之后 HCS=0xf，connected lanes 2、active lanes 1（PWM-G1）、
+  max HS gear 4（G4）；
+- 单槽 UTRl 全部在内核内存（`kmem_alloc_contig`）：UTRd 列表页、UCD
+  （PRDT 1024 + response 512）、256 KiB 数据缓冲；写 UTRLBA/UTRLBAU、
+  `UTRLRSR=1`；doorbell 后 `IOSleep(1)` 轮询 10 s 上限，DMA 前后
+  `FlushPoC`（clean+invalidate），复用 `hc_make_read/hc_place`；
+- 设备初始化（READ 的前置条件）：NOP OUT → QUERY SET_FLAG
+  `fDeviceInit`（type 0x16、func 0x81、opcode 0x06、idn 0x01）→
+  READ_FLAG 轮询（opcode 0x05、func 0x01，响应 UPIU byte23 bit0）→
+  TEST UNIT READY；run136 `fDeviceInit cleared after 9 reads` 后
+  READ(10) LBA1 读出 "EFI PART"。
+
+内核侧 GPT 解析（LBA1 头 + entries 一页，64×128 B）：35 个分区，
+darwin = LBA 55552768..61844223（24 GiB），首块 APFS 对象头 checksum +
+偏移 32 处 NXSB，与本地 root45-1.bin 字节一致。
+
+### 29.3 接入 annibale_ufs：`ufs_standalone=1`
+
+- `ufs_standalone_setup()`：经 `ufshc_read` 读 GPT，在 kalloc 的
+  `loader_block` 里填分区（block_size 4096、unit 0、unit0 项），
+  `bdevsw/cdevsw`，`ufs_lun[i]=0`、`ufs_lun_offset=start_lba*4096`，
+  `StarDiskStart(total_blocks*4096)`，只读（`ufs_write` 一律 EROFS），
+  report 走 IOLog；
+- `/dev` 节点：`ufs_NAME`/`rufs_NAME` + `annibale_create_disk_nodes`；
+  StarDisk 发布 disk0/disk1 系列并带 **BSD Major/Minor** 属性
+  （`annibale_ufs_minor_for`：disk1s1/s3→darwin 项、disk1s2→var 项），
+  根挂载的 dev_t 从这两个属性取；
+- 时机：`annibale_ufs_early()` 放在 `bsd_autoconf()` 末尾、
+  `IOKitBSDInit()` 之前（`bsd_init.c:870`）——根设备等待就在
+  IOKitBSDInit 里；早先挂在 `vfs_mountroot` 前无效（run138）；
+- `root_unsealed=1` 清除 `require_rootauth`（`bsd_init.c:1016`），
+  非 Apple 内核不再因 FSIOC_KERNEL_ROOTAUTH panic（run139）。
+
+结果（run139/run140，payload cl23/cl24，本地 Mac 内核 a892d67 /
+94ec1c4）：
+
+```
+BSD root: disk1s1, major 1, minor 34
+star: milestone root-mounted
+```
+
+随后 launchd exec、libignition 读 rootfs flags/preboot。**非内存启动机制
+全部打通**；run140 的 launchd abort 是卷内容问题：
+`Library not loaded: /usr/lib/libSystem.b.dylib (no such file, no dyld
+cache)` —— darwin 里还是 2026-12-10 写的原始 IPSW 卷（dyld cache 在
+cryptex 里，不在该卷），而 RAM 启动一直用 root45（tree-build 合成卷，
+cache 已合并，4,557,029,376 B = 0x10F9EC000）。
+
+## 30. 2026-12-13 darwin 重写与本地 Mac 构建
+
+### 30.1 把 root45 写回 darwin
+
+分区已获授权可重写（§2 同法，2026-12-10）。脚本
+`write_root_darwin.sh`（Windows Temp）：
+
+- Android（Lineage）侧 `su -c dd`：part1（0xF0000000）写块 0，
+  part2（530,497,536 B）`bs=4M seek=960`，均 `conv=fsync`；
+- 写前校验：by-name → `/dev/block/sda35`；**sysfs start/size 单位是
+  512 B 扇区**（444422144 / 50331648 = LBA 55552768 / 6291456 ×8），
+  且读取需 root（shell 被 SELinux 拒绝）；
+- 写后 md5 回读：darwin 前 960×4 MiB 与 part1、960..1086 块与
+  part2 前 126×4 MiB 逐段与主机 md5 对比，不一致则不启动。
+
+### 30.2 本地 Mac 构建（主构建线，CI 作备份）
+
+- `ssh mac@192.168.0.110`（macOS 26.7.3 / Xcode 26.5，无 Homebrew），
+  `~/mars26/star` = star 00d0a22 + 18 个 `patches/ci-*.patch`；
+  `~/mars26/build-xnu-local.sh` 冷构建 13m18s、增量 1-2 min，产物
+  `BUILD/obj/RELEASE_ARM64_BCM2837/mach.release.bcm2837` 约 12.2 MB；
+- `~/mars26/sync_star.sh`：解包 star.tar.gz → 顺序 apply 18 补丁 →
+  覆盖改动的 8 个文件（保留 BUILD 目录，增量编译）；
+- Mac 代理 `socks5h://127.0.0.1:7897`；Windows 侧 push/下载用
+  `http://127.0.0.1:7897`，代理间歇失败需重试。
+
+### 30.3 GPU 与触摸（RAM 启动线，已工作）
+
+- GPU：840 MHz 在空闲数秒后的下一次提交必死（与命令流无关），
+  778 MHz 正常 → `GPU_SPEED_DEFAULT 10→9`；带 GPU 的长窗口一律
+  `adreno_speed=9 adreno_speed_floor=9` 钉频（run124 下 loader USB
+  全程存活、触摸+GPU 同时工作）；
+- 触摸：内核 STM FTM5/FT3680 驱动（`touch_diag=0` 必须——diagnose
+  的扫频 block 会挂死 SoC）+ 用户态 `libannibale-touch.dylib`
+  （backboardd 内 IOHIDVirtualServiceClient 虚拟内置触摸屏，
+  `annibale_touch=1` 默认注入，`annibale_touch_replay=1` 可无手指
+  自测）；端到端见 "[TouchEvents] contact 1 presence: touching"。
+
+### 30.4 下一轮
+
+无 ramdisk，cmdline：
+
+```
+rootdev=disk1s1 ufs_standalone=1 root_unsealed=1
+loader_return_after=600 hv_wdt_pet=1
+```
+
+链路：`fastboot boot out/mars-boot-v4m.img` → `stage out/mars28.hkub.gz`
+→ `oem run:unzip 0x352400000 0xb0000000` → `oem run:hakios load
+0xb0000000` → `oem run:hakios boot` → loader 里 `stage
+payload-ios26cl24.bin`（无 `oem ramdisk`）→ `oem run`。期望 launchd
+从 root45 找到 dyld cache 并进入用户态；若仍 abort，下一步在内核日志
+里定位 launchd 的 dyld 加载点。
+
+注意：darwin 重写后，Android 的 by-name 链接不变；GPT 未动，userdata
+未动。

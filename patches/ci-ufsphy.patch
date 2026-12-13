@@ -1,6 +1,6 @@
 --- a/bsd/dev/star/annibale_ufshc.c
 +++ b/bsd/dev/star/annibale_ufshc.c
-@@ -772,3 +772,494 @@
+@@ -772,3 +772,666 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -357,7 +357,7 @@
 +/* HCE on, the lists' ready bits, then the UniPro link: a DME_GET of the connected lanes tells
 + * whether it is up; if it is not, a link startup command is sent and the lanes are asked again.
 + * Nothing here moves data; no list is put into the controller. */
-+static void
++static bool
 +ufsphy_controller_on(volatile uint32_t *ufshc)
 +{
 +	uint32_t v = 0, lanes = 0, active = 0, gear = 0, result;
@@ -403,16 +403,185 @@
 +	ufsphy_log("ufsphy: uic: max HS gear: result %x, value %x\n", result, gear);
 +	ufsphy_log("ufsphy: ctrl: HCE %x, HCS %x, IS %x (after)\n", ufshc[UFSHC_HCE / 4],
 +	    ufshc[UFSHC_HCS / 4], ufshc[UFSHC_IS / 4]);
++	return lanes != 0;
++}
++
++/* ---- the standalone list: device init and a read, from this kernel (ufs_rw=1) ---------------- */
++
++/* UPIU builders the loader-path whitelist does not carry: a NOP OUT and a query request (the
++ * device init is a SET_FLAG of fDeviceInit and a READ_FLAG poll). The fields are the byte layout
++ * of the UFS spec: [0] transaction type, [1] flags, [2] LUN, [3] tag, then the query's opcode,
++ * idn, index, selector, length and value at bytes 12..23. */
++static void
++ufsphy_make_nop(struct hc_cmd *c, uint8_t tag)
++{
++	bzero(c, sizeof(*c));
++	c->upiu[0] = 0x00;                      /* NOP OUT */
++	c->upiu[3] = tag;
++	c->dw0 = UTRD_CT_UFS | UTRD_DD_NONE;
++}
++
++static void
++ufsphy_make_query(struct hc_cmd *c, uint8_t tag, uint8_t opcode, uint8_t idn, uint32_t value)
++{
++	bzero(c, sizeof(*c));
++	c->upiu[0] = 0x16;                      /* QUERY REQUEST */
++	c->upiu[3] = tag;
++	c->upiu[5] = opcode == 0x05 ? 0x01 : 0x81;      /* READ request / WRITE request */
++	c->upiu[12] = opcode;
++	c->upiu[13] = idn;
++	c->upiu[20] = (uint8_t)(value >> 24);
++	c->upiu[21] = (uint8_t)(value >> 16);
++	c->upiu[22] = (uint8_t)(value >> 8);
++	c->upiu[23] = (uint8_t)value;
++	c->dw0 = UTRD_CT_UFS | UTRD_DD_NONE;
++}
++
++/* hc_place() without the whitelist: the loader-path refusals are for commands that must never
++ * leave this kernel, and the device init's NOP OUT and query are not among the whitelisted
++ * ones. Only the standalone init (before any storage device exists) uses this. */
++static void
++ufsphy_place_raw(struct hc_slot *s, const struct hc_cmd *c, uint32_t bytes)
++{
++	uint32_t n = 0;
++
++	hc_put(s->ucd, c->upiu, sizeof(c->upiu));
++	for (uint32_t i = sizeof(c->upiu) / 4; i < UCD_PRDT / 4; i++) {
++		s->ucd[i] = 0;
++	}
++	for (uint32_t at = 0; at < bytes; at += PRD_MAX, n++) {
++		volatile uint32_t *prd = s->ucd + (UCD_PRDT + 16 * n) / 4;
++		uint64_t pa = s->data_pa + at;
++		uint32_t len = bytes - at < PRD_MAX ? bytes - at : PRD_MAX;
++
++		prd[0] = (uint32_t)pa;
++		prd[1] = (uint32_t)(pa >> 32);
++		prd[2] = 0;
++		prd[3] = len - 1;
++	}
++	s->utrd[0] = c->dw0;
++	s->utrd[1] = 0;
++	s->utrd[2] = OCS_INVALID;
++	s->utrd[3] = 0;
++	s->utrd[4] = (uint32_t)s->ucd_pa;
++	s->utrd[5] = (uint32_t)(s->ucd_pa >> 32);
++	s->utrd[6] = ((UCD_RESPONSE / 4) << 16) | (UCD_RESPONSE / 4);
++	s->utrd[7] = ((UCD_PRDT / 4) << 16) | n;
++	__builtin_arm_dsb(15);
++	FlushPoC_DcacheRegion((vm_offset_t)s->utrd, 32);
++	FlushPoC_DcacheRegion((vm_offset_t)s->ucd, UCD_PRDT + (n != 0 ? 16 * n : 16));
++}
++
++static void
++ufsphy_standalone(volatile uint32_t *ufshc)
++{
++	struct ufsphy_io {
++		vm_offset_t list_va, ucd_va, data_va;
++		uint64_t list_pa, ucd_pa, data_pa;
++		struct hc_slot slot;
++	} io;
++	struct hc_slot *s = &io.slot;
++	struct hc_cmd c;
++	volatile const uint8_t *r;
++	uint32_t bit = 1u << 0, value;
++	int ms, rc;
++
++	if (kmem_alloc_contig(kernel_map, &io.list_va, PAGE_SIZE, PAGE_MASK, 0, 0,
++	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
++	    kmem_alloc_contig(kernel_map, &io.ucd_va, PAGE_SIZE, PAGE_MASK, 0, 0,
++	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
++	    kmem_alloc_contig(kernel_map, &io.data_va, PAGE_SIZE, PAGE_MASK, 0, 0,
++	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		ufsphy_log("ufsphy: standalone: no memory for the list\n");
++		return;
++	}
++	io.list_pa = kvtophys(io.list_va);
++	io.ucd_pa = kvtophys(io.ucd_va);
++	io.data_pa = kvtophys(io.data_va);
++	s->number = 0;
++	s->utrd = (volatile uint32_t *)io.list_va;
++	s->ucd = (volatile uint32_t *)io.ucd_va;
++	s->ucd_pa = io.ucd_pa;
++	s->data = (uint8_t *)io.data_va;
++	s->data_pa = io.data_pa;
++
++	ufshc[UFSHC_UTRLBA / 4] = (uint32_t)io.list_pa;
++	ufshc[UFSHC_UTRLBAU / 4] = (uint32_t)(io.list_pa >> 32);
++	__builtin_arm_dsb(15);
++	ufshc[UFSHC_UTRLRSR / 4] = 1;
++	__builtin_arm_dsb(15);
++	IOSleep(1);
++	ufsphy_log("ufsphy: utrl: %x:%x, run %x, doorbell %x, HCS %x\n", ufshc[UFSHC_UTRLBAU / 4],
++	    ufshc[UFSHC_UTRLBA / 4], ufshc[UFSHC_UTRLRSR / 4], ufshc[UFSHC_UTRLDBR / 4],
++	    ufshc[UFSHC_HCS / 4]);
++
++#define RUN(what, bytes) do { \
++	ufsphy_place_raw(s, &c, (bytes)); \
++	ufshc[UFSHC_UTRLDBR / 4] = bit; \
++	__builtin_arm_dsb(15); \
++	for (ms = 0; ms < 1000; ms += 1) { \
++		if ((ufshc[UFSHC_UTRLDBR / 4] & bit) == 0) { \
++			break; \
++		} \
++		IOSleep(1); \
++	} \
++	FlushPoC_DcacheRegion((vm_offset_t)s->ucd, UCD_PRDT + 64); \
++	FlushPoC_DcacheRegion((vm_offset_t)s->utrd, 32); \
++	if (bytes != 0) { \
++		FlushPoC_DcacheRegion((vm_offset_t)s->data, (bytes)); \
++	} \
++	r = (volatile const uint8_t *)s->ucd + UCD_RESPONSE; \
++	rc = (ufshc[UFSHC_UTRLDBR / 4] & bit) != 0 ? ETIMEDOUT : \
++	    ((s->utrd[2] & 0xff) == OCS_SUCCESS ? 0 : EIO); \
++	ufsphy_log("ufsphy: %s: rc %d, OCS %x, type %02x tag %02x, response %02x status %02x, " \
++	    "IS %x\n", (what), rc, s->utrd[2] & 0xff, r[0], r[3], r[6], r[7], ufshc[UFSHC_IS / 4]); \
++} while (0)
++
++	ufsphy_make_nop(&c, 0);
++	RUN("nop out", 0);
++
++	ufsphy_make_query(&c, 0, 0x06, 0x01, 0);        /* SET_FLAG fDeviceInit */
++	RUN("set fDeviceInit", 0);
++
++	value = 1;
++	for (ms = 0; ms < 100 && value != 0; ms += 1) {
++		ufsphy_make_query(&c, 0, 0x05, 0x01, 0);        /* READ_FLAG fDeviceInit */
++		RUN("read fDeviceInit", 0);
++		value = (uint32_t)r[23] & 1u;
++		if (value != 0) {
++			IOSleep(10);
++		}
++	}
++	ufsphy_log("ufsphy: fDeviceInit %s after %d reads\n", value == 0 ? "cleared" : "STILL SET", ms);
++
++	ufsphy_make_tur(&c, 0, 0);
++	RUN("test unit ready", 0);
++
++	ufsphy_make_read(&c, 0, 0, 1, 1);
++	FlushPoC_DcacheRegion((vm_offset_t)s->data, BLOCK);
++	RUN("read lba 1", BLOCK);
++	ufsphy_log("ufsphy: lba 1: %02x %02x %02x %02x %02x %02x %02x %02x (%c%c%c%c%c%c%c%c)\n",
++	    ((volatile const uint8_t *)s->data)[0], ((volatile const uint8_t *)s->data)[1],
++	    ((volatile const uint8_t *)s->data)[2], ((volatile const uint8_t *)s->data)[3],
++	    ((volatile const uint8_t *)s->data)[4], ((volatile const uint8_t *)s->data)[5],
++	    ((volatile const uint8_t *)s->data)[6], ((volatile const uint8_t *)s->data)[7],
++	    ((volatile const char *)s->data)[0], ((volatile const char *)s->data)[1],
++	    ((volatile const char *)s->data)[2], ((volatile const char *)s->data)[3],
++	    ((volatile const char *)s->data)[4], ((volatile const char *)s->data)[5],
++	    ((volatile const char *)s->data)[6], ((volatile const char *)s->data)[7]);
++#undef RUN
 +}
 +
 +void
 +annibale_ufsphy_probe(void)
 +{
 +	volatile uint32_t *pcs, *serdes, *ufshc;
-+	uint32_t ready = 0, ufs_init = 0;
++	uint32_t ready = 0, ufs_init = 0, ufs_rw = 0;
++	bool link;
 +	int ms;
 +
 +	PE_parse_boot_argn("ufs_init", &ufs_init, sizeof(ufs_init));
++	PE_parse_boot_argn("ufs_rw", &ufs_rw, sizeof(ufs_rw));
 +	ufsphy_base = ml_io_map_unmappable(UFS_PHY_BASE, 0x1000, VM_WIMG_DEFAULT);
 +	if (ufsphy_base == 0) {
 +		ufsphy_log("ufsphy: no mapping for the PHY at %llx\n", UFS_PHY_BASE);
@@ -492,7 +661,10 @@
 +		ufsphy_log("ufsphy: ufshc cfg1 %x (unipro mode selected)\n", ufshc[UFSHC_REG_CFG1 / 4]);
 +	}
 +	if (ufs_init && ufshc != 0) {
-+		ufsphy_controller_on(ufshc);
++		link = ufsphy_controller_on(ufshc);
++		if (link && ufs_rw) {
++			ufsphy_standalone(ufshc);
++		}
 +	}
 +}
 --- a/bsd/dev/star/annibale_ufshc.h

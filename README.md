@@ -1,61 +1,255 @@
-# mars-ios26-port
+<p align="center">
+  <img alt="Platform" src="https://img.shields.io/badge/platform-XNU%20%2B%20iOS%2026-blue?style=flat-square">
+  <img alt="Device" src="https://img.shields.io/badge/device-Xiaomi%2011%20Pro%20(mars)-orange?style=flat-square">
+  <img alt="Boot" src="https://img.shields.io/badge/boot-fastboot%20boot-green?style=flat-square">
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT%20%2F%20APSL%202.0-lightgrey?style=flat-square"></a>
+</p>
 
-Xiaomi 11 Pro（`mars`，Qualcomm SM8350 / Snapdragon 888）的 **iOS 26 / XNU** 移植工作区。
+<h1 align="center">mars-ios26-port · 小米 11 Pro (mars)</h1>
 
-- 目标：Apple 开源的 XNU 内核（xnu-12377.121.6，对应 iOS 26.5.2 / 23F84）+ iOS 用户态，在 mars 上以 `fastboot boot` 方式 RAM 启动。
-- 原则：不刷写、不擦除任何手机分区；不覆盖已安装的 recovery。
-- 状态（2026-12-14）：**非内存启动到达系统壳与首帧**。内核自带 UFS 控制器（PHY → UniPro → UTRL → 设备初始化 → GPT），从 darwin 分区挂根；`ufs_hs=3` 把链路按 U-Boot 的顺序切到 **HS-G3 rate B、双 lane**，单条命令从 ~140 ms 降到毫秒级——root mount 后约 17 s 完成 boot tasks，SpringBoard/backboardd/WindowServer/SystemShell 全部起来，`milestone: first_frame`，MiniIOMobileFramebuffer 持续换帧（1125×2436 BGRA）。同一 payload（`gpu=1 touchscreen=1`）里 GPU 固件从 staged ramdisk 的 APFS（`/dev/md0`）加载：Adreno 642L、GMU 计数 19.2 MHz、`THE GPU STAYS ON`，AnnibaleMetal 驱动被 backboardd/SpringBoard 载入并完成 Metal 管线预热；Goodix STM 触摸 `touch screen ready`。细节见 `docs/DARWIN-PARTITION.md` §31–36。
+<p align="center">
+  把 Apple 开源的 <b>XNU</b> 与 <b>iOS 26 用户态</b>移植到 2021 年的小米旗舰<br>
+  磁盘根启动 · 只用 <code>fastboot boot</code> · 研究向移植项目
+</p>
 
-## 路线
+> **重要声明**
+>
+> 本项目是独立的开源研究项目，与 Apple、小米、高通均无关联。仓库不包含、也不分发 Apple 的 iOS/Darwin 系统文件、IPSW、App Store 内容、厂商固件、密钥或任何账号凭据。完整系统需要你使用自己合法持有的设备与固件自行准备；是否可以使用、如何合规使用，由你自行判断并承担全部责任。禁止将本项目用于商业用途、绕过 DRM、设备破解或其他违法用途。
+>
+> 日常操作只使用 `fastboot boot`，不刷写、不擦除现有 Android 分区，也不覆盖已安装的 recovery。系统镜像放在你自己新建的 `darwin` 分区，写入该分区需要单独确认。退出后手机回到原有 Android。请只在你自己拥有的设备上测试。
 
-mars 与小米 11 Ultra（`star`）硬件几乎同板：SM8350、Adreno 660、UFS 3.1、1440×3200 AMOLED，splash 帧缓冲地址同为 `0xEA600000`（见 `docs/HARDWARE.md`）。因此不从头移植，而是合并现有成果：
+## 目录
 
-| 来源 | 提供 |
-|---|---|
-| [g11930/star-ios26-port](https://github.com/g11930/star-ios26-port) | iOS 26 内核基线：XNU 12377.121.6、4 KiB 内核页、arm64 内核 + arm64e 用户态（软件模拟 PAC，`osfmk/arm64/sleh.c`）、4K shared-region-slide pager 补丁、UFSHCI 存储栈、构建/打包流水线 |
-| [coldreset/hackios-mars](https://github.com/coldreset/hackios-mars) | mars 设备层（iOS 16.5 实机验证）：显示、FocalTech FTM5 触摸、8 核、Adreno 660、电池、QCA6490 Wi-Fi（部分）、`soc.args`、mars 设备树 |
-| [xhf0713/venus-xnu-build](https://github.com/xhf0713/venus-xnu-build) | 同 SM8350 外设参考：224 个 XNU 补丁、WCN6855 Wi-Fi、120 Hz 显示、CoreAnimation GL 桥 |
-| [none24smu/UniXNU-zeta](https://github.com/none24smu/UniXNU-zeta) | iOS 26 用户态方案：arm64e→arm64 改写、APFS、4 KiB 页适配、ADT 生成脚本 |
-| [ETCHDEV/IOS-LISA](https://github.com/ETCHDEV/IOS-LISA) | iOS 26 在 SM7325 上的 bring-up 经验：launchd/SpringBoard、CPU 帧缓冲回退、kalloc 回填闸门 |
-| [oosexgang/hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel) | HakiOS 上游内核与通用驱动 |
-| [Project-Silicium/Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium) | 可选 UEFI 启动链（本路线默认不用） |
+- [项目简介](#项目简介)
+- [本项目与上游](#本项目与上游)
+- [当前进度](#当前进度)
+- [硬件平台](#硬件平台)
+- [系统架构](#系统架构)
+- [快速开始](#快速开始)
+- [构建与启动](#构建与启动)
+- [项目结构](#项目结构)
+- [已知问题与路线图](#已知问题与路线图)
+- [参与贡献](#参与贡献)
+- [法律与许可](#法律与许可)
+- [致谢](#致谢)
+- [交流与反馈](#交流与反馈)
 
-## mars 与 star 的差异
+## 项目简介
+
+mars-ios26-port 是 Xiaomi 11 Pro（`mars`，Qualcomm SM8350 / Snapdragon 888）的 **iOS 26 / XNU 移植工作区**。目标是在不刷写 Android 分区的前提下，用 `fastboot boot` 把 XNU 内核（xnu-12377.121.6，对应 iOS 26.5.2 / 23F84）和 iOS 26 用户态送进手机，直到 SpringBoard、backboardd、WindowServer 与 Metal 渲染链路在实机上工作。
+
+当前状态（2026-12-14）：**磁盘根启动到达系统壳与首帧**。内核自带 UFS 控制器（QMP v5 PHY → UniPro → UTRL → SCSI 设备初始化 → GPT），从 `darwin` 分区挂根；`ufs_hs=3` 把链路切到 **HS-G3 rate B、双 lane**，单条 UFS 命令从约 140 ms 降到毫秒级。root mount 后约 17 s 完成 boot tasks，SpringBoard / backboardd / WindowServer / SystemShell 全部起来，`milestone: first_frame`，MiniIOMobileFramebuffer 持续换帧（1125×2436 BGRA）。同一 payload（`gpu=1 touchscreen=1`）里 GPU 固件从 staged ramdisk 的 APFS（`/dev/md0`）加载：GMU 计数 19.2 MHz、`THE GPU STAYS ON`，AnnibaleMetal 驱动被 backboardd/SpringBoard 载入并完成 Metal 管线预热；触摸驱动 `touch screen ready`。逐日记录见 [`docs/DARWIN-PARTITION.md`](docs/DARWIN-PARTITION.md) §29–38。
+
+**它不是**：不是刷机包，不是越狱工具，不是 iOS 模拟器，也不提供任何 Apple 版权文件。它是一张研究用的试验台。
+
+## 本项目与上游
+
+mars 与小米 11 Ultra（`star`）硬件几乎同板：SM8350、Adreno 660、UFS 3.1、1440×3200 AMOLED，splash 帧缓冲地址同为 `0xEA600000`（见 [`docs/HARDWARE.md`](docs/HARDWARE.md)）。因此不从头移植，而是合并现有成果：
+
+| 来源 | 提供 | 在本项目中的角色 |
+|---|---|---|
+| [g11930/star-ios26-port](https://github.com/g11930/star-ios26-port) | iOS 26 内核基线：XNU 12377.121.6、4 KiB 内核页、arm64 内核 + arm64e 用户态（软件模拟 PAC，`osfmk/arm64/sleh.c`）、4K shared-region-slide pager 补丁、UFSHCI 存储栈、显示 ABI、构建/打包流水线 | 内核基线 |
+| [coldreset/hackios-mars](https://github.com/coldreset/hackios-mars) | mars 设备层（iOS 16.5 实机验证）：U-Boot/DTS、`soc.args`、loader 链、显示与触摸参数 | 设备参数与启动链 |
+| [oosexgang/hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel) | `prebuilt/loader.efi`、`xnuloader` 与通用驱动补丁 | loader |
+| [oosexgang/hakios-uefi](https://github.com/oosexgang/hakios-uefi) | U-Boot 覆盖层与 mars 设备包（`devices/mars/u-boot/`） | U-Boot |
+| [iola1999/hackios-xnu-userland](https://github.com/iola1999/hackios-xnu-userland) | K90 移植的 annibale Metal 用户态（分支 `k90-port`） | GPU / Metal 用户态 |
+| [iola1999/hackios-xnu-kernel](https://github.com/iola1999/hackios-xnu-kernel) | `tools/userland-driver/` 的 annibalemetal / annibaledrawable（分支 `k90-port`） | GPU / Metal 内核接口 |
+| [Mesa 26.2.5](https://archive.mesa3d.org/) | freedreno 的 `libannibaleair` 与 K90 rebase-26 补丁集 | GPU 用户态 |
+
+> 本表只列本移植实际使用的上游。未使用的项目不在此列；完整署名见 [`NOTICE.md`](NOTICE.md)。
+
+### mars 与 star 的差异
 
 | 部件 | star（11 Ultra） | mars（11 Pro） | 处理 |
 |---|---|---|---|
 | 显示 | 1440×3200，splash `0xEA600000` | 相同 | 直接复用 star 基线常量 |
-| UFS / CPU / GPU | UFS 3.1，8 核，Adreno 660 | 相同 SoC | 直接复用；UFS 参数待设备树核对 |
-| 触摸 | FocalTech FT3680，star 驱动 `bsd/dev/star/annibale_goodix.c` 含 FTS SPI 路径 | FocalTech FTM5，`qupv3_se11_spi` | 复用 FTS 协议，按 hackios-mars 的引脚/供电参数改 mars |
-| Wi-Fi | 未完成 | QCA6490 PCIe；board data 超出 radio 消息上限（hackios-mars `docs/wifi-board-limit.md`） | 沿用 hackios-mars 状态，非首阶段目标 |
-| 音频 | 未完成 | CS35L41 + TERT_MI2S，PCM 有效但无声 | 暂停 |
-| 相机 / 传感器 / NFC | 未开始 | 无驱动 | 不在路线内 |
+| UFS / CPU / GPU | UFS 3.1，8 核，Adreno 660 | 相同 SoC | 直接复用；UFS 参数由设备树与实测核对 |
+| 触摸 | FocalTech FT3680，star 驱动 `bsd/dev/star/annibale_goodix.c` 含 FTS SPI 路径 | FocalTech FTM5 / STM FTS K2，`qupv3_se11_spi` | 复用 FTS 协议，按 mars 的引脚/供电参数改 |
 
-## 仓库结构
+## 当前进度
 
+> 状态以实机日志为准；细节见 [`docs/DARWIN-PARTITION.md`](docs/DARWIN-PARTITION.md) 与 [`docs/MARS-BOOT-LOG.md`](docs/MARS-BOOT-LOG.md)。
+
+| 模块 | 状态 | 说明 |
+|---|---|---|
+| 启动链 | 已实机验证 | ABL 只执行 header v3 镜像；`fastboot boot` → U-Boot → HKUB → loader USB 手动链；不刷写现有分区 |
+| 内核 | 已实机验证 | XNU 12377.121.6，4 KiB 内核页，arm64 内核 + arm64e 用户态（`osfmk/arm64/sleh.c` 软件模拟 PAC）；GitHub Actions 与本机 Mac 均可构建，stage-8 kalloc 闸门通过 |
+| UFS（内核自带） | 已实机验证（只读） | QMP v5 PHY（`0x1d87000`）→ UniPro → UTRL → SCSI 设备初始化 → GPT；根为 darwin 的 `disk1s1`；`ufs_hs=3` 默认 HS-G3 rate B / 2 lanes，单条命令从约 140 ms 降到毫秒级；单槽 256 KiB 窗口 |
+| 显示 | 已实机验证 | MiniIOMobileFramebuffer，面板 1440×3200，surface 1125×2436 BGRA；`milestone: first_frame` 后持续换帧 |
+| 系统壳 | 已实机验证 | root mount 后约 17 s 完成 boot tasks，约 30 s 内 SpringBoard / backboardd / WindowServer / SystemShell 就位 |
+| GPU | 已实机验证 | Adreno 660（驱动日志报 speed bin 0 为 `an Adreno 642L`）；固件从 staged APFS 的 `/dev/md0` 载入，GMU 计数 19.2 MHz，AnnibaleMetal 由 backboardd/SpringBoard 载入，Metal 管线预热 0.27 s；840 MHz 不稳，钉 778 MHz（`adreno_speed=9`） |
+| 触摸 | 部分可用 | FocalTech FTM5 / STM FTS K2（SPI）；内核 `goodix: stm touch screen ready`，用户态 `libannibale-touch` 注入虚拟内置触摸屏；磁盘根线的实际触摸事件与手势待手指验证 |
+| `/private/var` | 部分可用 | ramfs 可写但易失；lsd 数据库与 containers 每次启动重建 |
+| 基准测试 | 未验证 | `star_bench=1` 已编进内核（单核/四核整数依赖链、16 MB 内存带宽、UFS 顺序 4 MB 与随机 4K）；run182 被 loader USB 卡死，数字未取到 |
+| 截图 / 日志通道 | 已实机验证 | `fastboot oem log` + `get_staged`；`getvar screen`、`oem screenshot` + `tools/fb2png.py` 取原始帧转 PNG |
+
+## 硬件平台
+
+| 项目 | 规格 |
+|---|---|
+| 设备 | Xiaomi 11 Pro（`mars`，`M2102K1AC`） |
+| SoC | Qualcomm SM8350 "lahaina" / Snapdragon 888 |
+| CPU | 1× Cortex-X1 + 3× Cortex-A78 + 4× Cortex-A55 |
+| 内存 | 12 GB（设备树为 3 段，不是单一连续区间） |
+| 屏幕 | 1440×3200 AMOLED，120 Hz；splash `0xEA600000`，单缓冲 |
+| GPU | Adreno 660 |
+| 存储 | UFS 3.1，GPT 逻辑块 4096 B |
+| 触摸 | FocalTech FTM5 / STM FTS K2，SPI（`qupv3_se11_spi`），IRQ 23，7 MHz |
+
+## 系统架构
+
+```mermaid
+graph TD
+    A[ABL: fastboot boot v3] --> B[U-Boot v2026.07<br/>hakios-uefi mars]
+    B --> C[xnuloader / loader.efi<br/>USB 手动链]
+    C --> D[XNU 12377.121.6]
+    D --> E[内核 UFSHCD<br/>PHY → UniPro → UTRL → GPT]
+    E --> F[darwin 分区<br/>APFS disk1s1]
+    D --> G[iOS 26 / Darwin 用户态<br/>由你自行准备]
+    G --> H[launchd / SpringBoard<br/>backboardd / WindowServer]
+    D --> I[显示 / GPU / 触摸]
+    I --> H
 ```
-docs/       移植计划（PORT-PLAN.md）、硬件档案（HARDWARE.md）、上游清单（SOURCES.md）
-configs/    mars 设备参数（mars.conf）
-patches/    mars 相对 star 基线的补丁（命名与生成方式见 patches/README.md）
-scripts/    环境检查、上游拉取、mars 信息采集
-```
+
+> 图中“iOS 26 用户态”不在本仓库中；你需要使用自己合法持有的 IPSW，在本机解包生成系统镜像。仓库只提供内核补丁、loader/U-Boot 配置、打包脚本与文档。
+
+运行方式：
+
+- 只 `fastboot boot`，系统在内存中运行；根来自你自己新建的 `darwin` 分区，也支持 loader 上传的 RAM 常驻根；
+- 不写 boot/dtbo/vbmeta/userdata；长按电源键退出并回到 Android；
+- 对 `darwin` 的写入只在显式确认后执行，GPT 与 userdata 不动。
 
 ## 快速开始
 
+> 完整步骤、参数与踩坑记录见 [`docs/PORT-PLAN.md`](docs/PORT-PLAN.md)、[`docs/BOOT-CHAIN.md`](docs/BOOT-CHAIN.md) 与 [`docs/DARWIN-PARTITION.md`](docs/DARWIN-PARTITION.md)。
+
+### 环境
+
+- Linux / WSL：loader 与 U-Boot 构建、镜像打包
+- macOS + Xcode 26.x：内核构建；CI 使用 `macos-15-intel`
+- `adb`、`fastboot`、Python 3、clang/lld
+- 一台已解锁 Bootloader 的小米 11 Pro（mars）
+- 你自己的 iOS 26 IPSW 与手机固件（仓库不提供）
+
+### 获取源码
+
 ```sh
-bash scripts/check-prereqs.sh      # 检查 adb/fastboot/WSL/工具链/上游克隆
-bash scripts/fetch-upstreams.sh    # 缺失的上游克隆到 upstream/（已 gitignore）
-bash scripts/dump-mars-info.sh     # 设备已 root 时采集 mars 设备树/分区/cmdline（只读）
+git clone https://github.com/GuoTailor/mars-ios26-port.git
+cd mars-ios26-port
 ```
 
-完整构建依赖 WSL Ubuntu 24.04、XNU 交叉工具链与设备基线部件，步骤见 `docs/PORT-PLAN.md`。
+### 构建
 
-## 规则
+```sh
+bash scripts/check-prereqs.sh      # 检查 adb/fastboot/工具链/上游克隆
+bash scripts/fetch-upstreams.sh    # 缺失的上游克隆到 upstream/（已 gitignore）
 
-- 只用 `fastboot boot`；不 `fastboot flash`、不 `erase`、不写 dtbo/vbmeta/userdata。
-- 内核诊断只用 `IOLog()`；符号检查只用 `llvm-nm`；改内核后必须重跑 stage-8 kalloc 闸门。
-- 仓库不包含 Apple 二进制、IPSW、厂商固件、密钥；这些由使用者从自己的设备与固件准备。
+# 内核：本机 Mac 脚本（参照 .github/workflows/build-xnu.yml），
+# 或触发 Actions build-xnu；产物为 mach.release.bcm2837。
 
-## 许可
+# boot 镜像（WSL，需要 hackios-mars/hakios-uefi 的 u-boot.bin 与 loader.efi）
+bash scripts/pack-mars-boot.sh <mach.release.bcm2837> [ramdisk] [cmdline]
+```
 
-本仓库自有的脚本与文档：MIT（见 `LICENSE`）。基于 Apple XNU 的补丁与派生文件：APSL 2.0（`LICENSE.APSL`）。上游成果与署名见 `NOTICE.md`。
+> `SYSTEM`/`GPU` 等开关以当前 payload 打包参数为准；`pack-mars-boot.sh` 只生成 RAM 启动外壳，磁盘根链路的 `mars28.hkub.gz` 与 payload 另行打包。
+
+## 构建与启动
+
+```sh
+adb reboot bootloader
+fastboot boot out/mars-boot-v4m.img
+
+# U-Boot fastboot
+fastboot stage out/mars28.hkub.gz
+fastboot oem 'run:unzip 0x352400000 0xb0000000'
+fastboot oem 'run:hakios load 0xb0000000'
+fastboot oem 'run:hakios boot'
+
+# loader 的 USB 服务枚举后
+fastboot stage out/payload-ios26cl63.bin
+# 磁盘根 + GPU 固件：再上传 staged 小镜像，作为 /dev/md0
+fastboot oem ramdisk
+fastboot stage out/root35-1.bin
+fastboot oem ramdisk append
+fastboot stage out/root35-2.bin
+fastboot oem run
+```
+
+取日志与画面：
+
+```sh
+fastboot oem log
+fastboot get_staged log
+fastboot oem screenshot
+fastboot get_staged fb.raw
+python3 tools/fb2png.py fb.raw ui.png
+```
+
+> 测试结束后长按电源键约 15 秒返回 Android，再确认：
+
+```sh
+adb shell getprop sys.boot_completed   # 应为 1
+```
+
+> loader 的 USB 端点可能卡死（见下方已知问题）；此时 `fastboot stage` 报 `AdbWriteEndpointSync failed`，需要按手机电源键重启或物理重插 USB。
+
+## 项目结构
+
+| 目录 | 内容 |
+|---|---|
+| `docs/` | 移植计划、硬件档案、启动链、darwin 分区与逐日实机记录 |
+| `patches/` | mars 相对 star 基线的内核补丁（`ci-*.patch`）、loader 与 U-Boot 补丁 |
+| `configs/` | mars 设备参数（`mars.conf`） |
+| `scripts/` | 环境检查、上游拉取、APFS 提取、RAM 根镜像与 boot 打包 |
+| `userland/` | 注入库：`libannibale-touch.c`、`libhakmars-sb.c` |
+| `tools/` | `fb2png.py`（帧缓冲 BGRA → PNG） |
+| `.github/workflows/` | `build-xnu.yml`、`build-userland.yml`、`build-shim.yml` |
+| `out/` `work/` `upstream/` `dumps/` | 本地产物与设备采集，均已 gitignore |
+
+## 已知问题与路线图
+
+- **loader USB 卡死（run182）**：停止 run181 时 `oem stop` 连续失败，随后 `fastboot stage` 报 `AdbWriteEndpointSync failed`；主机侧 PnP 复位后设备从 USB 总线消失（`fastboot devices`/`adb devices` 均空），需要按电源键重启或物理重插。因此 `star_bench` 基准与截图复验（run183）还没跑；恢复后要重走 `mars-boot-v4m → mars28 → hakios → loader` 全链。
+- **`/private/var` 持久化**：ramfs 易失，lsd 首次建库与 containers 每次启动重建，是启动慢的主因。内核 standalone UFS 目前只读（`ufs_write` 一律 EROFS）；下一步把写路径与 darwin 尾部的数据区（PWM 线已有的 `ufs_write=1` 设计）接到 standalone 控制器。
+- **触摸**：内核 `touch screen ready`、用户态注入库在 RAM 启动线做过端到端验证；磁盘根线还只有 ready，实际点按、拖动与 Home/多任务手势待实机手指验证。
+- **GPU 频率**：840 MHz 在空闲数秒后的下一次提交必死（与命令流无关），778 MHz 正常，当前用 `adreno_speed=9` 钉频；需要补频率/电压表或在空闲时降档。
+- **首帧之后**：首个画面与 Metal 管线已就位，锁屏、Setup Assistant 与实际交互尚未验证。
+- **UFS 组读**：4 槽组读按 ShengUfs 的 task tag 规则（entry 2i / tag 2i / 门铃 `0x55`）自检通过，但一组 4×256 KiB 实测约 1.31 s，比单槽慢，默认关闭（`ufs_group=1` 才启用）。
+
+## 参与贡献
+
+欢迎提交 Issue / PR。请遵守：
+
+1. 只提交你自己有权发布的代码与文档；
+2. 不提交 Apple 系统文件、厂商固件、密钥、设备序列号或任何账号凭据；
+3. 一次 PR 只做一件事，并在描述中写清实机验证结果；
+4. 不破坏 `fastboot boot`、不刷分区的默认行为；
+5. 新增驱动请附上来源与许可证说明。
+
+## 法律与许可
+
+- **本项目原创代码**（`scripts/`、`tools/`、`userland/`、`configs/`、`docs/` 等）：MIT，见 [LICENSE](LICENSE)。
+- **XNU 修改与派生文件**（`patches/ci-*.patch` 及 `patches/mars-loader/` 中的内核部分）：Apple Public Source License 2.0，见 [LICENSE.APSL](LICENSE.APSL)。
+- **第三方组件**：见 [NOTICE.md](NOTICE.md)；从上游复制的文件保留其原始许可与版权声明。
+- **不分发**：Apple 的 Darwin/iOS 文件、IPSW、App Store 内容、厂商固件、密钥、证书、激活数据。
+
+> 本项目与 Apple Inc. 无任何关联；Apple、iPhone、Darwin、XNU 等商标归其各自所有者。若你认为仓库中的某个文件侵犯了你的权利，请开 Issue，我们会处理。
+
+## 致谢
+
+- [Apple XNU](https://github.com/apple-oss-distributions/xnu)（APSL 2.0）及 `libdispatch`、`libpthread`、`AvailabilityVersions`、`objc4` 等开源部件
+- [U-Boot](https://www.denx.de/wiki/U-Boot)（GPL-2.0+）
+- [g11930/star-ios26-port](https://github.com/g11930/star-ios26-port)（iOS 26 / SM8350 基线）
+- [coldreset/hackios-mars](https://github.com/coldreset/hackios-mars)（mars 设备层与实机记录）
+- [oosexgang/hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel) 与 [hakios-uefi](https://github.com/oosexgang/hakios-uefi)（loader 与 U-Boot）
+- [iola1999/hackios-xnu-userland](https://github.com/iola1999/hackios-xnu-userland)、[iola1999/hackios-xnu-kernel](https://github.com/iola1999/hackios-xnu-kernel)（K90 annibale Metal 移植）
+- [Mesa / freedreno](https://www.mesa3d.org/)（MIT 等）
+- [Procursus ldid](https://github.com/ProcursusTeam/ldid)（ad-hoc 签名）
+
+## 交流与反馈
+
+- Bug / 功能建议：[Issues](https://github.com/GuoTailor/mars-ios26-port/issues)
+- 移植记录与参数：[`docs/`](docs/)
+
+---
+
+<p align="center">如果这个项目对你有帮助，欢迎 Star / Fork / 提交 Issue。</p>

@@ -21,7 +21,7 @@
  	if (hc_kept_count != 0) {
  		hc_say_late("ufs: native: what happened in this run, again:\n");
  		for (uint32_t i = hc_kept_count > KEPT_LINES ? hc_kept_count - KEPT_LINES : 0; i < hc_kept_count; i++) {
-@@ -772,3 +779,1346 @@
+@@ -772,3 +779,1352 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -277,6 +277,7 @@
 +#define PA_RXTERMINATION    0x1584u
 +#define PA_LOCAL_TX_LCC_ENABLE 0x155Eu
 +#define DME_VS_CORE_CLK_CTRL 0xD002u           /* the UniPro core clock cycles per 1 us */
++#define PA_VS_CORE_CLK_40NS_CYCLES 0x9007u     /* and per 40 ns (hw v4 needs it) */
 +#define PA_CONNECTEDRXDATALANES 0x1581u
 +#define PA_MAXRXHSGEAR      0x1587u
 +
@@ -847,7 +848,7 @@
 +{
 +	struct hc_slot *s = &hc_standalone_slot;
 +	struct hc_cmd c;
-+	uint32_t r, hcs = 0, pm = 0, v = 0, clk = 0, lcc = 0;
++	uint32_t r, hcs = 0, pm = 0, v = 0, clk = 0, lcc = 0, lanes = 2, cyc = 0;
 +	int ms, tur;
 +
 +	/* What the firmware left: the power mode, the local TX LCC bit and the UniPro core
@@ -869,27 +870,32 @@
 +	ufsphy_uic(ufshc, UIC_CMD_DME_LINK_STARTUP, 0, NULL);
 +	IOSleep(10);
 +	ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(PA_CONNECTEDRXDATALANES), &v);
-+	ufsphy_log("ufsphy: hs: connected lanes after the restarted link: %x\n", v);
++	lanes = (v != 0 && v <= 2) ? v : 2;
++	ufsphy_log("ufsphy: hs: connected lanes after the restarted link: %x (using %u)\n", v, lanes);
 +	if (!ufsphy_device_init(ufshc, s)) {
 +		ufsphy_log("ufsphy: hs: the device did not take its init after the link restart\n");
 +		return;
 +	}
 +
-+	ufsphy_log("ufsphy: hs: trying HS-G%u rate A (PA_PWRMODE 0x11)\n", gear);
++	ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(PA_VS_CORE_CLK_40NS_CYCLES), &cyc);
++	cyc = (cyc & ~0x7fu) | 12u;         /* the 300 MHz core clock: 12 cycles per 40 ns */
++	r = ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_VS_CORE_CLK_40NS_CYCLES), cyc);
++	ufsphy_log("ufsphy: hs: PA_VS_CORE_CLK_40NS_CYCLES %x -> %x\n", cyc, r);
++	ufsphy_log("ufsphy: hs: trying HS-G%u rate B, %u lanes (PA_PWRMODE 0x11)\n", gear, lanes);
 +	ufsphy_log("ufsphy: hs: PA_RXGEAR %u -> %x\n", gear,
 +	    ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_RXGEAR), gear));
-+	ufsphy_log("ufsphy: hs: PA_ACTIVERXDATALANES 1 -> %x\n",
-+	    ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_ACTIVERXDATALANES), 1));
++	ufsphy_log("ufsphy: hs: PA_ACTIVERXDATALANES %u -> %x\n", lanes,
++	    ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_ACTIVERXDATALANES), lanes));
 +	ufsphy_log("ufsphy: hs: PA_RXTERMINATION 1 -> %x\n",
 +	    ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_RXTERMINATION), 1));
 +	ufsphy_log("ufsphy: hs: PA_TXGEAR %u -> %x\n", gear,
 +	    ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_TXGEAR), gear));
-+	ufsphy_log("ufsphy: hs: PA_ACTIVETXDATALANES 1 -> %x\n",
-+	    ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_ACTIVETXDATALANES), 1));
++	ufsphy_log("ufsphy: hs: PA_ACTIVETXDATALANES %u -> %x\n", lanes,
++	    ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_ACTIVETXDATALANES), lanes));
 +	ufsphy_log("ufsphy: hs: PA_TXTERMINATION 1 -> %x\n",
 +	    ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_TXTERMINATION), 1));
-+	ufsphy_log("ufsphy: hs: PA_HSSERIES 1 -> %x\n",
-+	    ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_HSSERIES), 1));
++	ufsphy_log("ufsphy: hs: PA_HSSERIES 2 -> %x\n",
++	    ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_HSSERIES), 2));
 +	r = ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_PWRMODE), 0x11u);
 +	ufsphy_log("ufsphy: hs: PA_PWRMODE 0x11 -> %x\n", r);
 +	for (ms = 0; ms < 100; ms++) {

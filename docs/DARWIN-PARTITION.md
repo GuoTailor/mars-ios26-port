@@ -1157,3 +1157,31 @@ cl59 按同样顺序：SET LCC=0、保留 cycles 字段并清 `CORE_CLK_DIV_EN`�
 重新 link startup、重做 device init、再切 HS-G3，最后 TUR。
 若仍失败，下一个嫌疑是 unipro core clock 频率需要随 gear 提升
 （Linux 的 `ufs_qcom_clk_scale_notify` 会在 gear 变化时升频）。
+
+### 35. HS-G3 链路成功，系统壳起来（cl60 / run178）
+
+cl59 的日志暴露了三件事：固件留下的 `PA_PWRMODE=0x55`（FAST_AUTO）、
+`PA_LOCAL_TX_LCC_ENABLE` 本来已是 0、`DME_VS_CORE_CLK_CTRL=0x012c0000`
+（vendor 控制器用 V4 布局：bits 27:16 = 0x12c = 300 MHz，所以核心时钟
+本来就是 300 MHz）。真正的缺口是 U-Boot 在 max power mode 里用的
+**2 条 lane（PA_CONNECTEDRXDATALANES）和 rate B（PA_HSSERIES=2）**：
+之前一直用 1 lane + rate A。
+
+cl60（40ns cycles 回读本来就是 12、写入为无变化；2 lanes；rate B；
+gear 3）结果：
+
+- 全部 DME_SET 返回 0，`UPMCRS=1`；
+- **切换后的 TUR 返回 0** —— UTP 数据路径在 HS-G3 下工作；
+- run178 启动：root mount 后 launchd 约 17 s 完成 boot tasks
+  （`Early boot complete`），SpringBoard（pid 29）exec，
+  `FBSystemShellInitialize` 断言获取；
+- backboardd（pid 61）初始化 CAWindowServer、Display 1 上电；
+  `[SystemShell] System shell connected: SpringBoard.29`、
+  `Now monitoring "com.apple.springboard"` —— PWM 时代 27 分钟都
+  到不了的位置现在约 30 s 内到达；
+- `Failed to initialize Metal or OpenGLES contexts!`：本 payload
+  `gpu=0`（GPU stub），WindowServer 无 Metal 上下文。下一步用
+  `gpu=1 touchscreen=1` 的 payload 在同一 HS 内核上验证 UI。
+
+结论：非内存启动的 I/O 瓶颈已经解决（HS-G3 rate B 2 lanes），
+后续工作回到 GPU/触摸/UI。

@@ -976,7 +976,7 @@
 +	}
 +	hc_standalone_ufshc = ufshc;
 +	{
-+		int want_group = 0, want_hs = 0;
++		int want_group = 0, want_hs = 3;     /* HS-G3 unless ufs_hs=0 says PWM */
 +
 +		ufsphy_log("ufsphy: standalone: VER %x, CAP %x\n",
 +		    ufshc[UFSHC_VER / 4], ufshc[UFSHC_CAP / 4]);

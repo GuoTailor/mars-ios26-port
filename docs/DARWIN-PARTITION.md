@@ -1364,3 +1364,79 @@ SpringBoard/backboardd/WindowServer → GPU/Metal → 首帧 → 触摸就绪）
   未触发）。
 - 绕法测试：给 `com.apple.backboardd.plist` 加 `ThrottleInterval=120`，
   拉开重启间隔，避免触发整机重启（run186 里它崩 4 次后仍成功出首帧）。
+
+## 42. 2026-12-15 SIL abort 绕过、identity 切换与锁屏到达（run189–195）
+
+### 42.1 SIL abort 的精确位置与修法
+
+- ThrottleInterval=120 无效：run189 仍约 10 s 崩一次，191 s 整机重启。
+- 用 zword 反编译 23F84 缓存（`rewrite/cache`，23F84 已从
+  SystemCryptex 094-54345-109 替换 23F81）定位：
+  `QuartzCore` 函数 `0x1840f11a4` 打日志串
+  `CoreAnimation: Failed to create SILManager, aborting...`（xref 站点
+  `0x1840f16f8`，`__os_log_error_impl` 调用在 `0x1840f170c`），紧接着
+  `0x1840f1710: bl 0x186bd7040`。`0x186bd7040` 是 subcache `.02`
+  的 stub island，跳 `libsystem_c.dylib!_abort`（0x18f099c04）。
+- run190：只把 `0x1840f1710` 改成 `nop`。日志仍出现，但 abort 变成
+  `objc[304]: autorelease pool page 0x11e1d6000 corrupted`：nop 后落入
+  编译器当“不可达”的清理代码（x19 已被复用为日志对象），
+  `objc_autoreleasePoolPop(x19)` 崩溃。
+- cache5（`patch_cache5.py`）：把 `0x1840f1710` 改成
+  `0x17FFFEBB`（`b 0x1840f11fc`，函数 epilogue；该路径 x21==0，
+  即返回 NULL），重签（cdhash `05a0b7c0…`）。run191：backboardd
+  不再 abort，`first_frame at 171.459 s`。
+
+### 42.2 缺 `langid.inv`
+
+- run191 里 SpringBoard 在 `liblangid.dylib`（cache 内，image index
+  3409，base 0x2a3779000）的 `LanguageIdentifier.c:630` 断言
+  `stat(path, &stat_data) == 0` 失败后 abort；路径来自
+  `_langid_env_create` 的 `/usr/share/langid/langid.inv`（或
+  `$APPLE_FRAMEWORKS_ROOT/usr/share/langid/langid.inv`）。
+- 源 os-apfs.img（`/tmp/apfsroot/root/usr/share/langid/langid.inv`，
+  9,152,288 B）有，tree-build 被 `/usr/share` 裁剪规则漏掉；已补。
+  root45 变为 7,645,569,024 B（0x1c7b62000，part2 3,619,037,184 B）；
+  `write_root_darwin3.sh` 按 part2 实际大小动态算 4 MiB 块数/尾部
+  md5（旧脚本的 862×4 MiB + 45056 常量只对旧尺寸有效）。
+- run192：langid 断言消失；SpringBoard 走到
+  `unlockedEnvironmentMode: home-screen`，但抛
+  `CASecureIndicatorLayerInvalidName` `'Invalid indicator name Camera'`
+  （ExclaveOS SIL 资产缺失，HakiOS `Documentation/darwin26-boot.md`
+  记录同款）。
+
+### 42.3 identity 切换（HakiOS 同款解法）
+
+- 只把 loader identity 的 `has-exclaves` / `exclaves-enabled` 两个
+  bool 改 0（mars29.hkub.gz）不够，SpringBoard 仍抛同一异常。
+- 取 iPhone12,1（n104ap，无 exclaves）的 DeviceTree：
+  `fetch_im4p.py` 对 Apple CDN 的
+  `iPhone12,1_26.5.2_23F84_Restore.ipsw`（9,750,283,647 B）用 HTTP
+  Range 只读 zip 中央目录与 `Firmware/all_flash/DeviceTree.n104ap.im4p`
+  （45,155 B）→ `im4p.py` 解出 LZFSE → `hackios-mars/xnu-deps/host/bin/lzfse`
+  解码成 234,364 B 设备树 → hxu `mkidentity.py` 生成
+  `identity-n104ap.h`。
+- hxu loader 重编：
+  `LOADER_IDENTITY=…/identity-n104ap.h LOADER_CC=clang-15 LOADER_LINK=lld-link-15 bash arch/arm64/boot/build.sh`
+  （95,744 B），用 `mkubootimg.container([('loader',efi)])` 封
+  `out/mars30.hkub.gz`（45,666 B，chain30.sh）。
+- run194（mars30 + cache5 + langid.inv + payload cl64）：
+  - 无任何 backboardd/SpringBoard abort，无 critical reboot；
+  - `first_frame at 170.445 s`、SystemShell connected、checkIn 完成、
+    `lockScreenVisible: 1`；
+  - 跑满 900 s，`loader_return_after expired` 正常返回 loader。
+
+### 42.4 截图通道注意
+
+- 内核返回后 `oem screenshot` 只拿到 U-Boot 控制台文本（framebuffer
+  被 U-Boot 重画）；run195 在内核运行中（snap 80/100/120/150/180）
+  调用 `oem screenshot` 拿到的仍是 U-Boot 控制台画面（backboardd
+  合成输出不在该 CPU 可见 buffer）。UI 帧走内核录屏（rec_* cmdline，
+  payload cl65，`oem recording` + `recording.py --frames`）。
+- run196（mars30 + cache5 + langid.inv + payload cl65，带
+  `rec_secs=900 rec_start=0 rec_ring=1 rec_step=3 rec_mb=256`）：
+  录屏 261 帧（170.65–203.95 s kernel time，375x812），
+  170.65 s 白苹果 logo，~191 s 起锁屏淡入，201 s 帧为完整锁屏
+  （Wed 31 Dec 4:03、状态栏、Swipe up to open、home indicator）。
+  已存 `docs/shots/ios26-lock-screen-375x812.png`。
+  `oem recording` 在 run196 结束后（loader 返回、设备仍在 xnuloader）
+  正常返回 238,425,620 B（RWREC003，261 帧）。

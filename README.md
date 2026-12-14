@@ -73,7 +73,7 @@ mars 与小米 11 Ultra（`star`）硬件几乎同板：SM8350、Adreno 660、UF
 | 模块 | 状态 | 说明 |
 |---|---|---|
 | 启动链 | 已实机验证 | ABL 只执行 header v3 镜像；`fastboot boot` → U-Boot → HKUB → loader USB 手动链；截至当前未写现有分区 |
-| 内核 | 已实机验证 | XNU 12377.121.6，4 KiB 内核页，arm64 内核 + arm64e 用户态（`osfmk/arm64/sleh.c` 软件模拟 PAC）；GitHub Actions 与本机 Mac 均可构建，stage-8 kalloc 闸门通过 |
+| 内核 | 已实机验证 | XNU 12377.121.6，4 KiB 内核页，arm64 内核 + arm64e 用户态（`osfmk/arm64/sleh.c` 软件模拟 PAC）；本机 Mac 为主构建线，GitHub Actions 为手动备份，stage-8 kalloc 闸门通过 |
 | UFS（内核自带） | 已实机验证（只读） | QMP v5 PHY（`0x1d87000`）→ UniPro → UTRL → SCSI 设备初始化 → GPT；根为 darwin 的 `disk1s1`；`ufs_hs=3` 默认 HS-G3 rate B / 2 lanes，单条命令从约 140 ms 降到毫秒级；单槽 256 KiB 窗口 |
 | 显示 | 已实机验证 | MiniIOMobileFramebuffer，面板 1440×3200，surface 1125×2436 BGRA；`milestone: first_frame` 后持续换帧 |
 | 系统壳 | 已实机验证 | root mount 后约 17 s 完成 boot tasks，约 30 s 内 SpringBoard / backboardd / WindowServer / SystemShell 就位 |
@@ -86,7 +86,7 @@ mars 与小米 11 Ultra（`star`）硬件几乎同板：SM8350、Adreno 660、UF
 | 传感器 / GPS / NFC | 未开始 | 无对应驱动 |
 | 蜂窝 | 未开始 | 无基带 / IMS 驱动；hackios-mars 已通移动数据、VoLTE 卡在 IMS 注册时序，本移植尚未接入 |
 | 基准测试 | 未验证 | `star_bench=1` 已编进内核（单核/四核整数依赖链、16 MB 内存带宽、UFS 顺序 4 MB 与随机 4K）；run182 被 loader USB 卡死，数字未取到 |
-| 截图 / 日志通道 | 已实机验证 | `fastboot oem log` + `get_staged`；`getvar screen`、`oem screenshot` + `tools/fb2png.py` 取原始帧转 PNG |
+| 截图 / 日志通道 | 部分验证 | `fastboot oem log` + `get_staged` 已实机验证；`getvar screen`、`oem screenshot` + `tools/fb2png.py` 的截图路径已按 loader 源码接好，尚未实机取帧 |
 
 ## 硬件平台
 
@@ -113,7 +113,7 @@ graph TD
     A[ABL: fastboot boot v3] --> B[U-Boot v2026.07<br/>hakios-uefi mars]
     B --> C[xnuloader / loader.efi<br/>USB 手动链]
     C --> D[XNU 12377.121.6]
-    D --> E[内核 UFSHCD<br/>PHY → UniPro → UTRL → GPT]
+    D --> E[内核 UFS（annibale_ufshc）<br/>PHY → UniPro → UTRL → GPT]
     E --> F[darwin 分区<br/>APFS disk1s1]
     D --> G[iOS 26 / Darwin 用户态<br/>由你自行准备]
     G --> H[launchd / SpringBoard<br/>backboardd / WindowServer]
@@ -136,7 +136,7 @@ graph TD
 ### 环境
 
 - Linux / WSL：loader 与 U-Boot 构建、镜像打包
-- macOS + Xcode 26.x：内核构建；CI 使用 `macos-15-intel`
+- macOS + Xcode 26.x：内核构建；CI 使用 `macos-15-intel`（仅 `workflow_dispatch` 手动触发，作备份）
 - `adb`、`fastboot`、Python 3、clang/lld
 - 一台已解锁 Bootloader 的小米 11 Pro（mars）
 - 你自己的 iOS 26 IPSW 与手机固件（仓库不提供）
@@ -154,8 +154,9 @@ cd mars-ios26-port
 bash scripts/check-prereqs.sh      # 检查 adb/fastboot/工具链/上游克隆
 bash scripts/fetch-upstreams.sh    # 缺失的上游克隆到 upstream/（已 gitignore）
 
-# 内核：本机 Mac 脚本（参照 .github/workflows/build-xnu.yml），
-# 或触发 Actions build-xnu；产物为 mach.release.bcm2837。
+# 内核：本机 Mac 构建（参照 .github/workflows/build-xnu.yml），
+# 或在 Actions 页手动触发 build-xnu（workflow_dispatch，备份）；
+# 产物为 mach.release.bcm2837。
 
 # boot 镜像（WSL，需要 hackios-mars/hakios-uefi 的 u-boot.bin 与 loader.efi）
 bash scripts/pack-mars-boot.sh <mach.release.bcm2837> [ramdisk] [cmdline]
@@ -175,8 +176,8 @@ fastboot oem 'run:unzip 0x352400000 0xb0000000'
 fastboot oem 'run:hakios load 0xb0000000'
 fastboot oem 'run:hakios boot'
 
-# loader 的 USB 服务枚举后
-fastboot stage out/payload-ios26cl63.bin
+# loader 的 USB 服务枚举后（payload 名以你构建的为准，如 payload-ios26cl61.bin）
+fastboot stage out/payload-ios26clNN.bin
 # 磁盘根 + GPU 固件：再上传 staged 小镜像，作为 /dev/md0
 fastboot oem ramdisk
 fastboot stage out/root35-1.bin
@@ -190,9 +191,13 @@ fastboot oem run
 ```sh
 fastboot oem log
 fastboot get_staged log
+
+# 截图：先问几何（width height bytes-per-row），再取原始 BGRA
+fastboot getvar screen
 fastboot oem screenshot
 fastboot get_staged fb.raw
-python3 tools/fb2png.py fb.raw ui.png
+python3 tools/fb2png.py fb.raw ui.png <width> <height> <stride>
+# 例：python3 tools/fb2png.py fb.raw ui.png 1440 3200 5760
 ```
 
 > 测试结束后长按电源键约 15 秒返回 Android，再确认：

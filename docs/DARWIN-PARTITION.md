@@ -1217,3 +1217,21 @@ Adreno 驱动用 `annibale_image_file()` 在 `/dev/md0`/`md1` 的 APFS 里找
 
 即：非内存启动下 GPU、显示、系统壳与触摸输入链路都已就位，
 `sufs_hs=3` 是其中的关键开关。
+
+### 37. HS-G3 设为默认；run181 无参数复验
+
+`ufs_hs` 的默认值改为 3（`ufs_hs=0` 可回 PWM），提交 5c8036d。run181
+用**不含 `ufs_hs` 的 payload**（cl62）复验：
+
+- `ufsphy: hs: trying HS-G3 rate B, 2 lanes`，全部 DME_SET=0、
+  `UPMCRS=1`、TUR=0；
+- GPU：`THE GPU BLOCK IS ALIVE`、`THE GPU STAYS ON`；
+- backboardd `[Metal] Render pipeline warmup took 0.27s`；
+- `[SystemShell] System shell connected: SpringBoard.29`；
+- `milestone: first_frame`，MiniIOMobileFramebuffer 连续 swap
+  （1125×2436 BGRA）；
+- `goodix: stm touch screen ready`；无 kernel panic。
+
+非内存启动的完整链路（HS-G3 UFS → APFS 磁盘根 → launchd →
+SpringBoard/backboardd/WindowServer → GPU/Metal → 首帧 → 触摸就绪）
+在默认参数下成立；触摸的实际事件需要手指，留给实机验证。

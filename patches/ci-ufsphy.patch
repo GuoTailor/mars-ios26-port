@@ -21,7 +21,7 @@
  	if (hc_kept_count != 0) {
  		hc_say_late("ufs: native: what happened in this run, again:\n");
  		for (uint32_t i = hc_kept_count > KEPT_LINES ? hc_kept_count - KEPT_LINES : 0; i < hc_kept_count; i++) {
-@@ -772,3 +779,1193 @@
+@@ -772,3 +779,1252 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -188,6 +188,23 @@
 +	vsnprintf(line, sizeof(line), format, ap);
 +	va_end(ap);
 +	loader_log_line(line);
++}
++
++/* The loader's line ring stops reaching the captured log once userland owns the console;
++ * late errors go to the kernel's own message buffer as well (IOLog). */
++extern void IOLog(const char *format, ...);
++
++static void
++ufsphy_klog(const char *format, ...)
++{
++	char line[192];
++	va_list ap;
++
++	va_start(ap, format);
++	vsnprintf(line, sizeof(line), format, ap);
++	va_end(ap);
++	loader_log_line(line);
++	IOLog("%s\n", line);
 +}
 +
 +static void
@@ -810,8 +827,12 @@
 +#define HC_RA_GROUP  (HC_RA_SLOTS * HC_RA_BLOCKS)       /* the four together: 1 MB */
 +static uint64_t hc_standalone_cache_lba;
 +static uint32_t hc_standalone_cache_blocks;
++static bool hc_group_ok = true;         /* the bring-up self-test leaves the four-slot group on */
++static uint64_t hc_group_fetches;
 +static volatile uint32_t *hc_standalone_ufshc;
 +static bool ufsphy_wake(volatile uint32_t **ufshc_out);
++static int hc_standalone_fetch(uint64_t first, uint64_t blocks);
++static int hc_standalone_fetch_group(uint64_t base);
 +
 +/*
 + * ufs_standalone=1: the whole way up from this kernel -- the PHY, HCE, the link, and one transfer
@@ -869,6 +890,34 @@
 +		return false;
 +	}
 +	hc_standalone_ufshc = ufshc;
++	/* Self-test: the four slots at a high LBA, each result compared with a single-slot read
++	 * of the same blocks. Any difference turns the group off and reads take the one-slot
++	 * path, so a controller that flubs concurrent requests cannot take the boot down. */
++	{
++		uint64_t base = 0x400000ULL & ~(uint64_t)(HC_RA_GROUP - 1);
++		uint8_t *ref = (uint8_t *)kalloc_data((vm_size_t)HC_RA_BLOCKS * BLOCK, Z_WAITOK);
++		int e;
++
++		e = hc_standalone_fetch_group(base);
++		hc_group_ok = e == 0;
++		if (hc_group_ok && ref != NULL) {
++			uint32_t k;
++
++			for (k = 0; k < HC_RA_SLOTS; k++) {
++				memcpy(ref, hc_standalone_slots[k].data, (size_t)HC_RA_BLOCKS * BLOCK);
++				if (hc_standalone_fetch(base + (uint64_t)k * HC_RA_BLOCKS, HC_RA_BLOCKS) != 0 ||
++				    memcmp(ref, hc_standalone_slots[0].data, (size_t)HC_RA_BLOCKS * BLOCK) != 0) {
++					ufsphy_log("ufsphy: standalone: selftest: slot %u differs\n", k);
++					hc_group_ok = false;
++				}
++			}
++		}
++		if (ref != NULL) {
++			kfree_data(ref, (vm_size_t)HC_RA_BLOCKS * BLOCK);
++		}
++		ufsphy_log("ufsphy: standalone: group selftest %s (base %llu)\n",
++		    hc_group_ok ? "ok" : "FAILED", base);
++	}
 +	hc_standalone_active = true;
 +	{
 +		uint64_t ts = mach_absolute_time();
@@ -926,14 +975,14 @@
 +	t3 = mach_absolute_time();
 +	hc_standalone_post_us += hc_us_since(t2);
 +	if (hc_standalone_ufshc[UFSHC_UTRLDBR / 4] & bit) {
-+		ufsphy_log("ufsphy: standalone: LBA %llu: not done in 10 s (doorbell %x, IS %x)\n",
++		ufsphy_klog("ufsphy: standalone: LBA %llu: not done in 10 s (doorbell %x, IS %x)\n",
 +		    first, hc_standalone_ufshc[UFSHC_UTRLDBR / 4], hc_standalone_ufshc[UFSHC_IS / 4]);
 +		return ETIMEDOUT;
 +	}
 +	rc = s->utrd[2] & 0xff;
 +	r = (volatile const uint8_t *)s->ucd + UCD_RESPONSE;
 +	if (rc != OCS_SUCCESS || (r[0] & 0x3f) != UPIU_RESPONSE || r[6] != 0 || r[7] != 0) {
-+		ufsphy_log("ufsphy: standalone: LBA %llu: OCS %x, type %02x response %02x status %02x\n",
++		ufsphy_klog("ufsphy: standalone: LBA %llu: OCS %x, type %02x response %02x status %02x\n",
 +		    first, rc, r[0], r[6], r[7]);
 +		return EIO;
 +	}
@@ -997,7 +1046,7 @@
 +	t3 = mach_absolute_time();
 +	hc_standalone_post_us += hc_us_since(t2);
 +	if (hc_standalone_ufshc[UFSHC_UTRLDBR / 4] & bits) {
-+		ufsphy_log("ufsphy: standalone: group %llu: not done in 10 s (doorbell %x, IS %x)\n",
++		ufsphy_klog("ufsphy: standalone: group %llu: not done in 10 s (doorbell %x, IS %x)\n",
 +		    base, hc_standalone_ufshc[UFSHC_UTRLDBR / 4], hc_standalone_ufshc[UFSHC_IS / 4]);
 +		return ETIMEDOUT;
 +	}
@@ -1007,13 +1056,18 @@
 +		int rc = slot->utrd[2] & 0xff;
 +
 +		if (rc != OCS_SUCCESS || (r[0] & 0x3f) != UPIU_RESPONSE || r[6] != 0 || r[7] != 0) {
-+			ufsphy_log("ufsphy: standalone: group %llu slot %u: OCS %x, type %02x response %02x status %02x\n",
++			ufsphy_klog("ufsphy: standalone: group %llu slot %u: OCS %x, type %02x response %02x status %02x\n",
 +			    base, i, rc, r[0], r[6], r[7]);
 +			error = EIO;
 +		}
 +	}
 +	hc_standalone_cmds += HC_RA_SLOTS;
 +	hc_standalone_cmd_us += hc_us_since(t0);
++	if (hc_group_fetches < 8) {
++		ufsphy_klog("ufsphy: standalone: group %llu: %s in %llu us\n",
++		    base, error == 0 ? "ok" : "error", hc_us_since(t0));
++	}
++	hc_group_fetches++;
 +	return error;
 +}
 +
@@ -1052,10 +1106,11 @@
 +			break;
 +		}
 +		if (blocks <= HC_RA_BLOCKS && first + blocks <= 0xffffffffULL) {
-+			uint64_t win = first & ~(uint64_t)(HC_RA_GROUP - 1);
++			uint64_t span = hc_group_ok ? HC_RA_GROUP : HC_RA_BLOCKS;
++			uint64_t win = first & ~(span - 1);
 +
-+			if (first + blocks > win + HC_RA_GROUP || win + HC_RA_GROUP > 0xffffffffULL) {
-+				win = first;    /* it would not fit one window: one group of its own */
++			if (first + blocks > win + span || win + span > 0xffffffffULL) {
++				win = first;    /* it would not fit one window: one fetch of its own */
 +			}
 +			if (hc_standalone_cache_blocks != 0 && first >= hc_standalone_cache_lba &&
 +			    first + blocks <= hc_standalone_cache_lba + hc_standalone_cache_blocks) {
@@ -1069,15 +1124,19 @@
 +				len -= take;
 +				continue;
 +			}
-+			error = hc_standalone_fetch_group(win);
++			if (hc_group_ok) {
++				error = hc_standalone_fetch_group(win);
++			} else {
++				error = hc_standalone_fetch(win, HC_RA_BLOCKS);
++			}
 +			if (error != 0) {
 +				break;
 +			}
 +			hc_standalone_cache_lba = win;
-+			hc_standalone_cache_blocks = HC_RA_GROUP;
++			hc_standalone_cache_blocks = (uint32_t)span;
 +			continue;
 +		}
-+		/* the group is fetched from the slots' buffers: a direct command into slot 0
++		/* the window is fetched from the slots' buffers: a direct command into slot 0
 +		 * overwrites one of them, so the window is no longer trusted */
 +		hc_standalone_cache_blocks = 0;
 +		error = hc_standalone_fetch(first, blocks);
@@ -1095,7 +1154,7 @@
 +	hc_standalone_us += hc_us_since(started);
 +	hc_standalone_wait_us += waited;
 +	if ((hc_standalone_reads & 0xfff) == 0) {
-+		ufsphy_log("ufsphy: standalone: %llu reads, %llu cmds (%llu us each: place %llu poll %llu post %llu), %llu KiB, %llu us each, %llu us waited; last %llu us\n",
++		ufsphy_klog("ufsphy: standalone: %llu reads, %llu cmds (%llu us each: place %llu poll %llu post %llu), %llu KiB, %llu us each, %llu us waited; last %llu us\n",
 +		    hc_standalone_reads, hc_standalone_cmds,
 +		    hc_standalone_cmds != 0 ? hc_standalone_cmd_us / hc_standalone_cmds : 0,
 +		    hc_standalone_cmds != 0 ? hc_standalone_place_us / hc_standalone_cmds : 0,

@@ -1235,3 +1235,25 @@ Adreno 驱动用 `annibale_image_file()` 在 `/dev/md0`/`md1` 的 APFS 里找
 非内存启动的完整链路（HS-G3 UFS → APFS 磁盘根 → launchd →
 SpringBoard/backboardd/WindowServer → GPU/Metal → 首帧 → 触摸就绪）
 在默认参数下成立；触摸的实际事件需要手指，留给实机验证。
+
+### 38. 基准测试内核与截图通道；run182 被 loader USB 卡死
+
+- 提交 `0b71f98`：`star_bench=1` 在 UFS 初始化（HS 之后）跑一组
+  内核侧基准：单核/四核整数 ops（依赖链）、16 MB 内存写/读/拷贝
+  带宽、UFS 顺序 4 MB 与随机 4K（IOPS、单命令时间）。注意：内核
+  不用 FP/SIMD（属于被中断线程），也没有 GPU 负载（Adreno 由
+  用户态 Metal 插件驱动），所以没有 float/GPU 分数；数字是原始
+  ops/s、MB/s、IOPS，不是 Geekbench 分数。
+- loader 自带截图通道：`fastboot getvar screen`（width height
+  bytes-per-row）、`fastboot oem screenshot`（把帧缓冲
+  `SCREEN.base` 原始 BGRA 放进 staged 缓冲区）、
+  `fastboot get_staged fb.raw`；仓库里有一个纯标准库的
+  `fb2png.py` 转换脚本（BGRA→RGB PNG）。
+- run182（cl63、`star_bench=1`）没有跑起来：此前停止 run181 时
+  `oem stop` 连续失败，随后 `fastboot stage` 报
+  `AdbWriteEndpointSync failed`（loader USB 端点已卡死）；主机侧
+  PnP 复位（Disable/Enable）后设备从 USB 总线上消失
+  （`fastboot devices`/`adb devices` 均为空），需要按手机电源键
+  重启或物理重插 USB 才能恢复。恢复后要重新走
+  `mars-boot-v4m → mars28 → hakios → loader` 链，再跑 bench 和
+  截图。

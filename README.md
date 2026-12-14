@@ -1,7 +1,7 @@
 <p align="center">
   <img alt="Platform" src="https://img.shields.io/badge/platform-XNU%20%2B%20iOS%2026-blue?style=flat-square">
   <img alt="Device" src="https://img.shields.io/badge/device-Xiaomi%2011%20Pro%20(mars)-orange?style=flat-square">
-  <img alt="Boot" src="https://img.shields.io/badge/boot-fastboot%20boot-green?style=flat-square">
+  <img alt="Boot" src="https://img.shields.io/badge/boot-RAM%20%2F%20disk%20root-green?style=flat-square">
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT%20%2F%20APSL%202.0-lightgrey?style=flat-square"></a>
 </p>
 
@@ -9,14 +9,14 @@
 
 <p align="center">
   把 Apple 开源的 <b>XNU</b> 与 <b>iOS 26 用户态</b>移植到 2021 年的小米旗舰<br>
-  磁盘根启动 · 只用 <code>fastboot boot</code> · 研究向移植项目
+  磁盘根启动 · 研究向移植项目
 </p>
 
 > **重要声明**
 >
 > 本项目是独立的开源研究项目，与 Apple、小米、高通均无关联。仓库不包含、也不分发 Apple 的 iOS/Darwin 系统文件、IPSW、App Store 内容、厂商固件、密钥或任何账号凭据。完整系统需要你使用自己合法持有的设备与固件自行准备；是否可以使用、如何合规使用，由你自行判断并承担全部责任。禁止将本项目用于商业用途、绕过 DRM、设备破解或其他违法用途。
 >
-> 日常操作只使用 `fastboot boot`，不刷写、不擦除现有 Android 分区，也不覆盖已安装的 recovery。系统镜像放在你自己新建的 `darwin` 分区，写入该分区需要单独确认。退出后手机回到原有 Android。请只在你自己拥有的设备上测试。
+> 当前实机操作均通过 `fastboot boot` 完成，未刷写、未擦除现有 Android 分区，也未覆盖已安装的 recovery。这些是截至目前的实机记录，不构成对后续启动方式的限制。系统镜像放在你自己新建的 `darwin` 分区，写入该分区需要单独确认。退出后手机回到原有 Android。请只在你自己拥有的设备上测试。
 
 ## 目录
 
@@ -36,7 +36,7 @@
 
 ## 项目简介
 
-mars-ios26-port 是 Xiaomi 11 Pro（`mars`，Qualcomm SM8350 / Snapdragon 888）的 **iOS 26 / XNU 移植工作区**。目标是在不刷写 Android 分区的前提下，用 `fastboot boot` 把 XNU 内核（xnu-12377.121.6，对应 iOS 26.5.2 / 23F84）和 iOS 26 用户态送进手机，直到 SpringBoard、backboardd、WindowServer 与 Metal 渲染链路在实机上工作。
+mars-ios26-port 是 Xiaomi 11 Pro（`mars`，Qualcomm SM8350 / Snapdragon 888）的 **iOS 26 / XNU 移植工作区**。目标是在不刷写现有 Android 分区的前提下，把 XNU 内核（xnu-12377.121.6，对应 iOS 26.5.2 / 23F84）和 iOS 26 用户态送进手机，直到 SpringBoard、backboardd、WindowServer 与 Metal 渲染链路在实机上工作。
 
 当前状态（2026-12-14）：**磁盘根启动到达系统壳与首帧**。内核自带 UFS 控制器（QMP v5 PHY → UniPro → UTRL → SCSI 设备初始化 → GPT），从 `darwin` 分区挂根；`ufs_hs=3` 把链路切到 **HS-G3 rate B、双 lane**，单条 UFS 命令从约 140 ms 降到毫秒级。root mount 后约 17 s 完成 boot tasks，SpringBoard / backboardd / WindowServer / SystemShell 全部起来，`milestone: first_frame`，MiniIOMobileFramebuffer 持续换帧（1125×2436 BGRA）。同一 payload（`gpu=1 touchscreen=1`）里 GPU 固件从 staged ramdisk 的 APFS（`/dev/md0`）加载：GMU 计数 19.2 MHz、`THE GPU STAYS ON`，AnnibaleMetal 驱动被 backboardd/SpringBoard 载入并完成 Metal 管线预热；触摸驱动 `touch screen ready`。逐日记录见 [`docs/DARWIN-PARTITION.md`](docs/DARWIN-PARTITION.md) §29–38。
 
@@ -72,7 +72,7 @@ mars 与小米 11 Ultra（`star`）硬件几乎同板：SM8350、Adreno 660、UF
 
 | 模块 | 状态 | 说明 |
 |---|---|---|
-| 启动链 | 已实机验证 | ABL 只执行 header v3 镜像；`fastboot boot` → U-Boot → HKUB → loader USB 手动链；不刷写现有分区 |
+| 启动链 | 已实机验证 | ABL 只执行 header v3 镜像；`fastboot boot` → U-Boot → HKUB → loader USB 手动链；截至当前未写现有分区 |
 | 内核 | 已实机验证 | XNU 12377.121.6，4 KiB 内核页，arm64 内核 + arm64e 用户态（`osfmk/arm64/sleh.c` 软件模拟 PAC）；GitHub Actions 与本机 Mac 均可构建，stage-8 kalloc 闸门通过 |
 | UFS（内核自带） | 已实机验证（只读） | QMP v5 PHY（`0x1d87000`）→ UniPro → UTRL → SCSI 设备初始化 → GPT；根为 darwin 的 `disk1s1`；`ufs_hs=3` 默认 HS-G3 rate B / 2 lanes，单条命令从约 140 ms 降到毫秒级；单槽 256 KiB 窗口 |
 | 显示 | 已实机验证 | MiniIOMobileFramebuffer，面板 1440×3200，surface 1125×2436 BGRA；`milestone: first_frame` 后持续换帧 |
@@ -80,6 +80,11 @@ mars 与小米 11 Ultra（`star`）硬件几乎同板：SM8350、Adreno 660、UF
 | GPU | 已实机验证 | Adreno 660（驱动日志报 speed bin 0 为 `an Adreno 642L`）；固件从 staged APFS 的 `/dev/md0` 载入，GMU 计数 19.2 MHz，AnnibaleMetal 由 backboardd/SpringBoard 载入，Metal 管线预热 0.27 s；840 MHz 不稳，钉 778 MHz（`adreno_speed=9`） |
 | 触摸 | 部分可用 | FocalTech FTM5 / STM FTS K2（SPI）；内核 `goodix: stm touch screen ready`，用户态 `libannibale-touch` 注入虚拟内置触摸屏；磁盘根线的实际触摸事件与手势待手指验证 |
 | `/private/var` | 部分可用 | ramfs 可写但易失；lsd 数据库与 containers 每次启动重建 |
+| Wi-Fi | 未开始 | QCA6490（PCIe）；本移植无 Wi-Fi 栈。hackios-mars 的 ath11k bring-up 停在第 22 阶段：厂商 board data 约 58 KB，radio 每次启动最多接收 4 条 6,144 字节消息 |
+| 音频 | 未开始 | CS35L41 双 I2C 功放 + TERT_MI2S；无驱动，未在 mars 上验证 |
+| 相机 | 未开始 | mars 的 GN2 / OV13B10 / OV08A10 与 star 树里的 POCO X5 Pro sensor 零重叠；`fw-camera/` 未提供 |
+| 传感器 / GPS / NFC | 未开始 | 无对应驱动 |
+| 蜂窝 | 未开始 | 无基带 / IMS 驱动；hackios-mars 已通移动数据、VoLTE 卡在 IMS 注册时序，本移植尚未接入 |
 | 基准测试 | 未验证 | `star_bench=1` 已编进内核（单核/四核整数依赖链、16 MB 内存带宽、UFS 顺序 4 MB 与随机 4K）；run182 被 loader USB 卡死，数字未取到 |
 | 截图 / 日志通道 | 已实机验证 | `fastboot oem log` + `get_staged`；`getvar screen`、`oem screenshot` + `tools/fb2png.py` 取原始帧转 PNG |
 
@@ -95,6 +100,11 @@ mars 与小米 11 Ultra（`star`）硬件几乎同板：SM8350、Adreno 660、UF
 | GPU | Adreno 660 |
 | 存储 | UFS 3.1，GPT 逻辑块 4096 B |
 | 触摸 | FocalTech FTM5 / STM FTS K2，SPI（`qupv3_se11_spi`），IRQ 23，7 MHz |
+| Wi-Fi | QCA6490（PCIe） |
+| 音频 | CS35L41 双 I2C 功放 + TERT_MI2S |
+| 相机 | GN2 / OV13B10 / OV08A10（未适配） |
+| 传感器 / GPS / NFC | 未适配 |
+| 蜂窝 | 5G 基带（SoC 集成，未适配） |
 
 ## 系统架构
 
@@ -115,8 +125,8 @@ graph TD
 
 运行方式：
 
-- 只 `fastboot boot`，系统在内存中运行；根来自你自己新建的 `darwin` 分区，也支持 loader 上传的 RAM 常驻根；
-- 不写 boot/dtbo/vbmeta/userdata；长按电源键退出并回到 Android；
+- 当前实测走 `fastboot boot`：系统在内存中运行，或从 `darwin` 分区的根启动；启动方式不锁定，后续可以换成别的加载路径；
+- 截至目前的实机操作未写 boot/dtbo/vbmeta/userdata；长按电源键退出并回到 Android；
 - 对 `darwin` 的写入只在显式确认后执行，GPT 与 userdata 不动。
 
 ## 快速开始
@@ -214,6 +224,11 @@ adb shell getprop sys.boot_completed   # 应为 1
 - **GPU 频率**：840 MHz 在空闲数秒后的下一次提交必死（与命令流无关），778 MHz 正常，当前用 `adreno_speed=9` 钉频；需要补频率/电压表或在空闲时降档。
 - **首帧之后**：首个画面与 Metal 管线已就位，锁屏、Setup Assistant 与实际交互尚未验证。
 - **UFS 组读**：4 槽组读按 ShengUfs 的 task tag 规则（entry 2i / tag 2i / 门铃 `0x55`）自检通过，但一组 4×256 KiB 实测约 1.31 s，比单槽慢，默认关闭（`ufs_group=1` 才启用）。
+- **Wi-Fi（未开始）**：QCA6490（PCIe）。hackios-mars 的 ath11k bring-up 停在第 22 阶段——厂商 board data 约 58 KB，超过 radio 每次启动 4 条 6,144 字节消息的上限；接入前先要解决 board data 下发。
+- **音频（未开始）**：CS35L41 双 I2C 功放 + TERT_MI2S，本移植还没有驱动。
+- **相机（未开始）**：GN2 / OV13B10 / OV08A10 与 star 树驱动里的 POCO X5 Pro sensor 零重叠，`fw-camera/` 也未提供；需要按 mars sensor 重写 CCI / PMIC / CSIPHY / CSID / IFE。
+- **传感器 / GPS / NFC（未开始）**：无对应驱动。
+- **蜂窝（未开始）**：基带与 IMS 未接入；参考 hackios-mars，移动数据已通、VoLTE 卡在 IMS 注册时序。
 
 ## 参与贡献
 
@@ -222,7 +237,7 @@ adb shell getprop sys.boot_completed   # 应为 1
 1. 只提交你自己有权发布的代码与文档；
 2. 不提交 Apple 系统文件、厂商固件、密钥、设备序列号或任何账号凭据；
 3. 一次 PR 只做一件事，并在描述中写清实机验证结果；
-4. 不破坏 `fastboot boot`、不刷分区的默认行为；
+4. 保持现有默认启动路径（`fastboot boot` / RAM 与磁盘根）可用；改变启动或写入行为需在 PR 中单独说明并附验证；
 5. 新增驱动请附上来源与许可证说明。
 
 ## 法律与许可

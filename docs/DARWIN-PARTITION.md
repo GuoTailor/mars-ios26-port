@@ -1115,3 +1115,45 @@ boot tasks 并拉起完整用户态**。剩余：UI（lsd 首次建库 + SpringB
   SpringBoard 在 30 分钟窗口内仍停在初始化（读延迟所致）。
 - 待定路线：M-PHY HS 速率切换（大）、多槽对照 ShengUfs（中）、
   或先做 `/private/var` 持久化减少每轮 lsd 重建（中，但需内核写支持）。
+
+### 33. ShengUfs 对照：多槽的 task tag 规则（cl56–cl57）
+
+ShengUfs 的 `NativeUfs.cpp` / `RootTransportLayout.h` 给出了多槽失败
+的直接原因：**UPIU task tag 必须是该槽的 request list entry**，且
+（列表在 cacheable 内存时）槽 s 用偶数 entry 2s、UTRD 间隔 64 B，
+使两个 32 B UTRD 不共用 64 B cache line。
+
+- cl49–cl51 的 4 槽全用 tag 0，所以 slot 0 成功、slot 1–3
+  `OCS 6, type 00`。改为 entry 2i / tag 2i / 门铃 `0x55` 后成立。
+- cl57 在 LBA 16 GiB 做自检：一次 4 槽组读，逐槽与单槽同 LBA 读
+  比较，4 槽全部一致（`group selftest ok (base 4194304)`）。
+- 但实测一组 4×256 KB 要 **1307764 us**（约 1.31 s），单槽 256 KB
+  是 ~140 ms；组读每字节反而更慢，且 run174/run175 在 ignition
+  阶段停滞（组读路径下 root mount 后无进一步日志）。
+- 结论：4 槽机制本身正确，但在这块控制器/链路上不划算。默认关闭，
+  `ufs_group=1` 才启用（自检通过后走组读），默认回到单槽 256 KB
+  窗口。
+
+### 34. HS 速率：UniPro 切换成功，但 UTP 数据路径死亡（cl58–cl59）
+
+U-Boot `ufs-uclass.c` 的 `ufshcd_change_power_mode` 揭示此前的错：
+`PA_PWRMODE` 的值是 **RX 模式在高半字节、TX 模式在低半字节**
+（0x11 = FAST/FAST），gear 不在这个值里，而由 `PA_RXGEAR`/
+`PA_TXGEAR` 先写入；之前写的 0x41/0xC1 等都不对。
+
+按 U-Boot 顺序（RXGEAR、ACTIVERXDATALANES、RXTERMINATION、TXGEAR、
+ACTIVETXDATALANES、TXTERMINATION、HSSERIES=1、PWRMODE=0x11，
+轮询 `HCS.UPMCRS`）：
+
+- 全部 DME_SET 返回 0；`UPMCRS=1`（PWR_LOCAL，1 ms 内）；
+  回读 `PA_RXGEAR=3`、`PA_TXGEAR=3`、`PA_PWRMODE=0x11`。
+- 但随后的 TUR 超时（rc=60），UTP 数据路径不工作——与此前 G4
+  实验的症状一致。链接在 UniPro 层是 FAST 的，坏在 host 侧。
+
+下一步（cl59）：U-Boot 在每次 link startup 前还会
+`PA_LOCAL_TX_LCC_ENABLE=0` 并配置 `DME_VS_CORE_CLK_CTRL` 的
+1us cycles；LCC 的关闭要经 link startup 才能传到 device 侧。
+cl59 按同样顺序：SET LCC=0、保留 cycles 字段并清 `CORE_CLK_DIV_EN`、
+重新 link startup、重做 device init、再切 HS-G3，最后 TUR。
+若仍失败，下一个嫌疑是 unipro core clock 频率需要随 gear 提升
+（Linux 的 `ufs_qcom_clk_scale_notify` 会在 gear 变化时升频）。

@@ -21,7 +21,7 @@
  	if (hc_kept_count != 0) {
  		hc_say_late("ufs: native: what happened in this run, again:\n");
  		for (uint32_t i = hc_kept_count > KEPT_LINES ? hc_kept_count - KEPT_LINES : 0; i < hc_kept_count; i++) {
-@@ -772,3 +779,1318 @@
+@@ -772,3 +779,1346 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -275,6 +275,8 @@
 +#define PA_ACTIVERXDATALANES 0x1580u
 +#define PA_RXGEAR           0x1583u
 +#define PA_RXTERMINATION    0x1584u
++#define PA_LOCAL_TX_LCC_ENABLE 0x155Eu
++#define DME_VS_CORE_CLK_CTRL 0xD002u           /* the UniPro core clock cycles per 1 us */
 +#define PA_CONNECTEDRXDATALANES 0x1581u
 +#define PA_MAXRXHSGEAR      0x1587u
 +
@@ -845,8 +847,33 @@
 +{
 +	struct hc_slot *s = &hc_standalone_slot;
 +	struct hc_cmd c;
-+	uint32_t r, hcs = 0, pm = 0, v = 0;
++	uint32_t r, hcs = 0, pm = 0, v = 0, clk = 0, lcc = 0;
 +	int ms, tur;
++
++	/* What the firmware left: the power mode, the local TX LCC bit and the UniPro core
++	 * clock cycles. U-Boot programs the last two before every link startup
++	 * (ufs_qcom_link_startup_notify PRE_CHANGE): the LCC disable reaches the device as
++	 * part of the startup, so the link is restarted after setting them. */
++	ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(PA_PWRMODE), &pm);
++	ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(PA_LOCAL_TX_LCC_ENABLE), &lcc);
++	ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(DME_VS_CORE_CLK_CTRL), &clk);
++	ufsphy_log("ufsphy: hs: before: pwr %x, lcc %x, clk_ctrl %x\n", pm, lcc, clk);
++	r = ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_LOCAL_TX_LCC_ENABLE), 0);
++	ufsphy_log("ufsphy: hs: PA_LOCAL_TX_LCC_ENABLE 0 -> %x\n", r);
++	clk &= ~(0xffu | (1u << 8));    /* the cycles field, then CORE_CLK_DIV_EN off */
++	if ((clk & 0xffu) == 0) {
++		clk |= 150u;            /* no cycles known: the 150 MHz setting */
++	}
++	r = ufsphy_uic_set(ufshc, UIC_ARG_MIB(DME_VS_CORE_CLK_CTRL), clk);
++	ufsphy_log("ufsphy: hs: DME_VS_CORE_CLK_CTRL %x -> %x\n", clk, r);
++	ufsphy_uic(ufshc, UIC_CMD_DME_LINK_STARTUP, 0, NULL);
++	IOSleep(10);
++	ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(PA_CONNECTEDRXDATALANES), &v);
++	ufsphy_log("ufsphy: hs: connected lanes after the restarted link: %x\n", v);
++	if (!ufsphy_device_init(ufshc, s)) {
++		ufsphy_log("ufsphy: hs: the device did not take its init after the link restart\n");
++		return;
++	}
 +
 +	ufsphy_log("ufsphy: hs: trying HS-G%u rate A (PA_PWRMODE 0x11)\n", gear);
 +	ufsphy_log("ufsphy: hs: PA_RXGEAR %u -> %x\n", gear,
@@ -883,6 +910,7 @@
 +	tur = ufsphy_slot_run(ufshc, s, &c, 0, "hs test unit ready");
 +	ufsphy_log("ufsphy: hs: a TUR after the change: %d\n", tur);
 +}
++
 +
 +
 +/*

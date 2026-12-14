@@ -21,7 +21,7 @@
  	if (hc_kept_count != 0) {
  		hc_say_late("ufs: native: what happened in this run, again:\n");
  		for (uint32_t i = hc_kept_count > KEPT_LINES ? hc_kept_count - KEPT_LINES : 0; i < hc_kept_count; i++) {
-@@ -772,3 +779,1252 @@
+@@ -772,3 +779,1318 @@
  	hc_put_back_print("at the end", &r, true);
  	hc_report("at the end", true);
  }
@@ -827,12 +827,63 @@
 +#define HC_RA_GROUP  (HC_RA_SLOTS * HC_RA_BLOCKS)       /* the four together: 1 MB */
 +static uint64_t hc_standalone_cache_lba;
 +static uint32_t hc_standalone_cache_blocks;
-+static bool hc_group_ok = true;         /* the bring-up self-test leaves the four-slot group on */
++static bool hc_group_ok;                /* ufs_group=1 and the bring-up self-test passed */
 +static uint64_t hc_group_fetches;
 +static volatile uint32_t *hc_standalone_ufshc;
 +static bool ufsphy_wake(volatile uint32_t **ufshc_out);
 +static int hc_standalone_fetch(uint64_t first, uint64_t blocks);
 +static int hc_standalone_fetch_group(uint64_t base);
++/* The link the firmware leaves runs PWM-G1: a command costs ~140 ms whatever its size. U-Boot
++ * changes it after the device init with the sequence of ufshcd_change_power_mode: the gears,
++ * active lanes, terminations and the HS series go in as DME_SET attributes first, and then
++ * PA_PWRMODE carries the power mode itself -- the RX mode in the high nibble and the TX mode in
++ * the low one (0x11 = FAST/FAST). The gear is not in that value; it was set by PA_RXGEAR and
++ * PA_TXGEAR. U-Boot caps this controller at HS-G3 (ufs-qcom.c: the power mode switch fails on
++ * v4 controllers with HS Gear 4), so G3 is what this first tries. */
++static void
++ufsphy_hs_attempt(volatile uint32_t *ufshc, uint32_t gear)
++{
++	struct hc_slot *s = &hc_standalone_slot;
++	struct hc_cmd c;
++	uint32_t r, hcs = 0, pm = 0, v = 0;
++	int ms, tur;
++
++	ufsphy_log("ufsphy: hs: trying HS-G%u rate A (PA_PWRMODE 0x11)\n", gear);
++	ufsphy_log("ufsphy: hs: PA_RXGEAR %u -> %x\n", gear,
++	    ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_RXGEAR), gear));
++	ufsphy_log("ufsphy: hs: PA_ACTIVERXDATALANES 1 -> %x\n",
++	    ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_ACTIVERXDATALANES), 1));
++	ufsphy_log("ufsphy: hs: PA_RXTERMINATION 1 -> %x\n",
++	    ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_RXTERMINATION), 1));
++	ufsphy_log("ufsphy: hs: PA_TXGEAR %u -> %x\n", gear,
++	    ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_TXGEAR), gear));
++	ufsphy_log("ufsphy: hs: PA_ACTIVETXDATALANES 1 -> %x\n",
++	    ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_ACTIVETXDATALANES), 1));
++	ufsphy_log("ufsphy: hs: PA_TXTERMINATION 1 -> %x\n",
++	    ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_TXTERMINATION), 1));
++	ufsphy_log("ufsphy: hs: PA_HSSERIES 1 -> %x\n",
++	    ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_HSSERIES), 1));
++	r = ufsphy_uic_set(ufshc, UIC_ARG_MIB(PA_PWRMODE), 0x11u);
++	ufsphy_log("ufsphy: hs: PA_PWRMODE 0x11 -> %x\n", r);
++	for (ms = 0; ms < 100; ms++) {
++		hcs = ufshc[UFSHC_HCS / 4];
++		if (((hcs >> 8) & 7u) == 1u) {          /* UPMCRS: PWR_LOCAL */
++			break;
++		}
++		IOSleep(1);
++	}
++	ufsphy_log("ufsphy: hs: UPMCRS %u after %d ms (HCS %x)\n", (hcs >> 8) & 7u, ms, hcs);
++	ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(PA_RXGEAR), &v);
++	ufsphy_log("ufsphy: hs: PA_RXGEAR now %x\n", v);
++	ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(PA_TXGEAR), &v);
++	ufsphy_log("ufsphy: hs: PA_TXGEAR now %x\n", v);
++	ufsphy_uic(ufshc, UIC_CMD_DME_GET, UIC_ARG_MIB(PA_PWRMODE), &pm);
++	ufsphy_log("ufsphy: hs: PA_PWRMODE now %x\n", pm);
++	hc_make_tur(&c, 0, (uint8_t)s->number);
++	tur = ufsphy_slot_run(ufshc, s, &c, 0, "hs test unit ready");
++	ufsphy_log("ufsphy: hs: a TUR after the change: %d\n", tur);
++}
++
 +
 +/*
 + * ufs_standalone=1: the whole way up from this kernel -- the PHY, HCE, the link, and one transfer
@@ -890,33 +941,48 @@
 +		return false;
 +	}
 +	hc_standalone_ufshc = ufshc;
-+	/* Self-test: the four slots at a high LBA, each result compared with a single-slot read
-+	 * of the same blocks. Any difference turns the group off and reads take the one-slot
-+	 * path, so a controller that flubs concurrent requests cannot take the boot down. */
 +	{
-+		uint64_t base = 0x400000ULL & ~(uint64_t)(HC_RA_GROUP - 1);
-+		uint8_t *ref = (uint8_t *)kalloc_data((vm_size_t)HC_RA_BLOCKS * BLOCK, Z_WAITOK);
-+		int e;
++		int want_group = 0, want_hs = 0;
 +
-+		e = hc_standalone_fetch_group(base);
-+		hc_group_ok = e == 0;
-+		if (hc_group_ok && ref != NULL) {
-+			uint32_t k;
++		ufsphy_log("ufsphy: standalone: VER %x, CAP %x\n",
++		    ufshc[UFSHC_VER / 4], ufshc[UFSHC_CAP / 4]);
++		PE_parse_boot_argn("ufs_hs", &want_hs, sizeof(want_hs));
++		PE_parse_boot_argn("ufs_group", &want_group, sizeof(want_group));
++		if (want_hs != 0) {
++			ufsphy_hs_attempt(ufshc, (uint32_t)want_hs);
++		}
++		/* Self-test: the four slots at a high LBA, each result compared with a single-slot
++		 * read of the same blocks. Any difference turns the group off and reads take the
++		 * one-slot path, so a controller that flubs concurrent requests cannot take the
++		 * boot down. Off unless ufs_group=1: the four slots are correct but a group fetch
++		 * costs 1.3 s against 140 ms for one slot's 256 KB window, so they lose. */
++		if (want_group != 0) {
++			uint64_t base = 0x400000ULL & ~(uint64_t)(HC_RA_GROUP - 1);
++			uint8_t *ref = (uint8_t *)kalloc_data((vm_size_t)HC_RA_BLOCKS * BLOCK, Z_WAITOK);
++			int e;
 +
-+			for (k = 0; k < HC_RA_SLOTS; k++) {
-+				memcpy(ref, hc_standalone_slots[k].data, (size_t)HC_RA_BLOCKS * BLOCK);
-+				if (hc_standalone_fetch(base + (uint64_t)k * HC_RA_BLOCKS, HC_RA_BLOCKS) != 0 ||
-+				    memcmp(ref, hc_standalone_slots[0].data, (size_t)HC_RA_BLOCKS * BLOCK) != 0) {
-+					ufsphy_log("ufsphy: standalone: selftest: slot %u differs\n", k);
-+					hc_group_ok = false;
++			e = hc_standalone_fetch_group(base);
++			hc_group_ok = e == 0;
++			if (hc_group_ok && ref != NULL) {
++				uint32_t k;
++
++				for (k = 0; k < HC_RA_SLOTS; k++) {
++					memcpy(ref, hc_standalone_slots[k].data, (size_t)HC_RA_BLOCKS * BLOCK);
++					if (hc_standalone_fetch(base + (uint64_t)k * HC_RA_BLOCKS, HC_RA_BLOCKS) != 0 ||
++					    memcmp(ref, hc_standalone_slots[0].data, (size_t)HC_RA_BLOCKS * BLOCK) != 0) {
++						ufsphy_log("ufsphy: standalone: selftest: slot %u differs\n", k);
++						hc_group_ok = false;
++					}
 +				}
 +			}
++			if (ref != NULL) {
++				kfree_data(ref, (vm_size_t)HC_RA_BLOCKS * BLOCK);
++			}
++			ufsphy_log("ufsphy: standalone: group selftest %s (base %llu)\n",
++			    hc_group_ok ? "ok" : "FAILED", base);
++		} else {
++			hc_group_ok = false;
 +		}
-+		if (ref != NULL) {
-+			kfree_data(ref, (vm_size_t)HC_RA_BLOCKS * BLOCK);
-+		}
-+		ufsphy_log("ufsphy: standalone: group selftest %s (base %llu)\n",
-+		    hc_group_ok ? "ok" : "FAILED", base);
 +	}
 +	hc_standalone_active = true;
 +	{

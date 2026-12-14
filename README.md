@@ -4,7 +4,7 @@ Xiaomi 11 Pro（`mars`，Qualcomm SM8350 / Snapdragon 888）的 **iOS 26 / XNU**
 
 - 目标：Apple 开源的 XNU 内核（xnu-12377.121.6，对应 iOS 26.5.2 / 23F84）+ iOS 用户态，在 mars 上以 `fastboot boot` 方式 RAM 启动。
 - 原则：不刷写、不擦除任何手机分区；不覆盖已安装的 recovery。
-- 状态（2026-12-13）：**非内存启动推进到 launchd**。内核自带 UFS 控制器（PHY → UniPro 链路 → UTRl → 设备初始化 → GPT），从磁盘挂根（`rootdev=disk1s1 ufs_standalone=1 root_unsealed=1`，无 ramdisk），`BSD root: disk1s1, major 1, minor 34`；launchd 已 exec，阻塞在 darwin 分区里的旧卷内容（无 dyld cache），已按 2026-12-10 同法把合成 root45 写回 darwin。RAM 启动线 GPU（Adreno 660，778 MHz 钉频）与触摸（内核 STM FTM5 + backboardd HID 注入）均已工作，SpringBoard 可跑。细节见 `docs/DARWIN-PARTITION.md` §29–30。
+- 状态（2026-12-14）：**非内存启动到达系统壳与首帧**。内核自带 UFS 控制器（PHY → UniPro → UTRL → 设备初始化 → GPT），从 darwin 分区挂根；`ufs_hs=3` 把链路按 U-Boot 的顺序切到 **HS-G3 rate B、双 lane**，单条命令从 ~140 ms 降到毫秒级——root mount 后约 17 s 完成 boot tasks，SpringBoard/backboardd/WindowServer/SystemShell 全部起来，`milestone: first_frame`，MiniIOMobileFramebuffer 持续换帧（1125×2436 BGRA）。同一 payload（`gpu=1 touchscreen=1`）里 GPU 固件从 staged ramdisk 的 APFS（`/dev/md0`）加载：Adreno 642L、GMU 计数 19.2 MHz、`THE GPU STAYS ON`，AnnibaleMetal 驱动被 backboardd/SpringBoard 载入并完成 Metal 管线预热；Goodix STM 触摸 `touch screen ready`。细节见 `docs/DARWIN-PARTITION.md` §31–36。
 
 ## 路线
 

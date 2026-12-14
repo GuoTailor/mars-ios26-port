@@ -1185,3 +1185,35 @@ gear 3）结果：
 
 结论：非内存启动的 I/O 瓶颈已经解决（HS-G3 rate B 2 lanes），
 后续工作回到 GPU/触摸/UI。
+
+### 36. run180：HS-G3 上 GPU 固件 + Metal + 触摸 + 首帧
+
+非内存启动（`rootdev=disk1s1`）要同时拿到 GPU 固件，需要一个小镜像：
+Adreno 驱动用 `annibale_image_file()` 在 `/dev/md0`/`md1` 的 APFS 里找
+`fw/a660_*`。ram-only 启动时有 staged 小镜像，磁盘根启动没有。做法
+（run180，与 run100 相同顺序）：payload 之后 `oem ramdisk` → stage
+`root35-1.bin` → `oem ramdisk append` → stage `root35-2.bin`，再
+`oem run`；root 仍是 `disk1s1`，md0 只提供固件。
+
+结果（cl60 内核 + `gpu=1 touchscreen=1 adreno_speed=9` + `ufs_hs=3`）：
+
+- `adreno: speed bin 0: an Adreno 642L`；
+- `the GMU's counter counts at 19199909 Hz: the 19.2 MHz crystal:
+  THE GPU BLOCK IS ALIVE`；
+- `fw/a660_gmu.bin: 55256 bytes in the image of /dev/md0`（其余
+  sqe/zap 同）；
+- `THE GPU STAYS ON for the system to draw with: the service AnnibaleGPU`；
+- backboardd/SpringBoard 里 `annibalemetal[...] targetDeviceInfo answers
+  Adreno7c+Gen3(chip0x60600ff,Annibale)`，`Metal failed to load binary
+  archive → AIR pipelines compiled at runtime`，
+  `Render pipeline warmup took 0.27s`，命令缓冲状态可见；
+- `[SystemShell] System shell connected: SpringBoard.29`、
+  `Now monitoring "com.apple.springboard"`；
+- `milestone: first_frame at ... (swap 1)`，随后
+  `MiniIOMobileFramebuffer: swap 2 ... surface 1125x2436 'BGRA'`，
+  连续换帧；
+- `goodix: stm touch screen ready; the interrupt line is looked at
+  every 4000 us`（触摸就绪，等待实际触摸事件）。
+
+即：非内存启动下 GPU、显示、系统壳与触摸输入链路都已就位，
+`sufs_hs=3` 是其中的关键开关。

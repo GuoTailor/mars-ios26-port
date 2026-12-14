@@ -1257,3 +1257,39 @@ SpringBoard/backboardd/WindowServer → GPU/Metal → 首帧 → 触摸就绪）
   重启或物理重插 USB 才能恢复。恢复后要重新走
   `mars-boot-v4m → mars28 → hakios → loader` 链，再跑 bench 和
   截图。
+
+### 39. run183：内核侧基准（star_bench=1）与首张截图
+
+链路 HS-G3（rate B、2 lanes、默认）下，`star_bench=1` 在 UFS 初始化
+完成后测得的原始数字（cl63 内核，单核 X1 大核跑）：
+
+| 项目 | 结果 |
+| --- | --- |
+| CPU 整数 1 线程 | 64000000 次依赖链迭代 / 843808 us = **606 Mops/s**（8 ops/iter） |
+| CPU 整数 4 线程 | 4 × 64000000 / 843763 us = **2427 Mops/s**（4.0× 扩展） |
+| 内存写 16 MB | 1231 us = **13628 MB/s** |
+| 内存读 16 MB | 1369 us = **12255 MB/s** |
+| 内存拷贝 16 MB | 1833 us = **9152 MB/s** |
+| UFS 顺序 4 MB | 4158 us = **1008 MB/s**，每 256 KB 命令 259 us |
+| UFS 随机 4K ×64 | 1362 us = **46989 IOPS**，每命令 21 us |
+
+对比与说明：
+
+- 这些不是 Geekbench 分数：内核里不能跑 Geekbench 的工作负载，
+  整数链与 GB 的加密/压缩/JSON 等负载不同；内核也不用 FP/SIMD
+  （属于被中断线程），没有浮点分；GPU 由用户态 Metal 插件驱动，
+  内核侧没有 GPU 负载。
+- CPU：与 PWM 时代对比，同样这段依赖链在 cl55（PWM）下没测过，
+  但 UFS 命令延迟从 140 ms 降到 21 us（随机 4K）说明 I/O 不再是
+  瓶颈；606 Mops/s 单线程是 X1 大核在该整数链上的正常量级。
+- UFS：HS-G3 rate B 双 lane 理论 1450 MB/s，实测顺序 1008 MB/s
+  （约 70% 效率）；随机 4K 46989 IOPS（depth 1）。Android 上
+  Mi 11 Pro 的 UFS 3.1 顺序读约 1700–1800 MB/s、4K 随机约
+  50–70k IOPS（多队列），即顺序约为 Android 的 ~56–59%，随机
+  （单命令、无队列）已接近。
+- 内存：单线程 12–14 GB/s，与 Android 单线程 memcpy 同量级；
+  SD888 的 LPDDR5 理论峰值约 44 GB/s，单线程达不到峰值是正常的。
+- 截图：loader 的 `oem screenshot` 在运行时即可取帧（同一
+  framebuffer）。首张 `docs/shots/ios26-boot-apple-logo-1440x3200.png`
+  是白苹果 logo（first_frame 后）；loader 的状态行仍叠画在上下
+  边缘。`tools/fb2png.py` 把原始 BGRA 转 PNG。

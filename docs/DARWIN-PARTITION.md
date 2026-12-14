@@ -1293,3 +1293,41 @@ SpringBoard/backboardd/WindowServer → GPU/Metal → 首帧 → 触摸就绪）
   framebuffer）。首张 `docs/shots/ios26-boot-apple-logo-1440x3200.png`
   是白苹果 logo（first_frame 后）；loader 的状态行仍叠画在上下
   边缘。`tools/fb2png.py` 把原始 BGRA 转 PNG。
+
+### 40. root45 补字体与 CoreEmoji；SpringBoard 不再 abort；内核录屏通道
+
+- 症状：run183 里 SpringBoard 7 分钟后 `userabort`，符号化调用栈是
+  `_abort`(libsystem_c) ← CoreEmoji ← libdispatch ← TextInput。
+  原因：`/root/star26/ios26/tree-build`（root45 的来源树）里
+  `/System/Library/Fonts` 是空的（0 个文件），
+  `CoreEmoji.framework` 目录也缺失。源 APFS 镜像
+  `os-apfs.img`（卷 "LuckF23F84.V54OS"，23F84）里两样都有。
+- 修复：apfs-fuse 挂载源镜像（需 `user_allow_other`），把
+  `/System/Library/Fonts`（266 个文件，382 MB）和
+  `CoreEmoji.framework` 拷进 tree-build；用 `rsync --ignore-existing`
+  把 PrivateFrameworks（+9814 文件）、Frameworks（+442）、
+  usr/libexec（+199）、CoreServices（+12）缺失项补齐；重建
+  root45（4.98 GB），从 Android adb 写回 darwin（md5 校验通过）。
+- 结果（run184）：SpringBoard **不再 abort**（无 userabort /
+  P28EXIT SpringBoard），GPU、SystemShell、first_frame 均正常。
+  新问题：`pkd` 缺 `PlugInKitDaemon.framework/PlugInKitDaemon`
+  （磁盘上没有该二进制，dyld 缓存里也没有——见下），pkd 每轮
+  abort 后被 launchd 重启，不影响 SpringBoard 存活。
+- dyld 缓存版本问题：root 里的
+  `/System/Library/Caches/com.apple.dyld` 来自 **23F81**（主缓存
+  strings 可见），而 root 用户态文件是 **23F84**；缓存里没有
+  PlugInKitDaemon 映像，磁盘 framework 目录只有 Info.plist +
+  _CodeSignature（系统 framework 二进制本应在缓存里）。源
+  System 卷不含 dyld 缓存（iOS 26 把缓存移出根卷），暂时无
+  23F84 缓存可换。pkd 的 abort 属此不一致，暂不阻塞。
+- 内核录屏通道（截图正路）：star 树的 MiniIOMobileFramebuffer 支持
+  `rec_secs/rec_start/rec_mb/rec_ring/rec_step`；录制经
+  `loader_recording` 交给 loader，`oem stop` 让内核返回后
+  `oem recording` + `get_staged` 取回（kernel 运行时该命令被拒）。
+  hackios-mars 的 `tools/recording.py --frames` 解出每帧 PPM。
+  run185 取回 375×812、2 帧，画面是干净的白苹果（无 loader 覆盖）：
+  `docs/shots/ios26-boot-apple-logo-kernel-recording.png`。
+- pac_patch A/B（run186，`pac_patch=3`）：首帧 1229 s、trap 2.6 亿，
+  与基线持平——`pac_patch` 默认 `pac_patch_delay=900`（等 fips 与
+  桌面后才改写，见 sleh.c 注释：启动期改写曾把 10 分钟启动拖到
+  19 分钟）。启动期提速不能靠它。

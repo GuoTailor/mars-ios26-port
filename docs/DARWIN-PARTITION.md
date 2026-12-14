@@ -1331,3 +1331,36 @@ SpringBoard/backboardd/WindowServer → GPU/Metal → 首帧 → 触摸就绪）
   与基线持平——`pac_patch` 默认 `pac_patch_delay=900`（等 fips 与
   桌面后才改写，见 sleh.c 注释：启动期改写曾把 10 分钟启动拖到
   19 分钟）。启动期提速不能靠它。
+
+### 41. 离线 PAC 消除（zeta 工具）与首次启动
+
+采用 UniXNU-zeta 的离线改写路线（LISA 同款）：
+
+1. 从 IPSW 的 SystemCryptex（`094-54345-109.dmg.aea`，已解密）
+   取 23F84 的 dyld 共享缓存（86 个文件，与 root 用户态版本一致，
+   替换掉原来的 23F81 缓存）；从 IPSW 取两个 IM4P trust cache。
+2. `rewrite-zeta-userland-tree.py`：树内 2242 个 thin arm64e 镜像，
+   790 万条 PAC 指令降级为普通 ARM64，重签为 arm64；
+   14 个本地构建的库因不在 Apple trust cache 里被拒绝（保留原样）。
+3. `prove-zeta-dyld-cache.py` + `rewrite-zeta-dyld-cache.py`
+   （`--page-shift 12`，4 KiB 代码签名页）：46 个缓存文件、
+   2958 万条指令降级，FIPS HMAC 重新封装。
+4. 重建 root45（7.64 GB）写回 darwin。
+
+结果：
+
+- run187：launchd exec 失败 errno 13——改写工具输出文件默认 0644，
+  丢了执行位。按 `tree.json` 报告恢复 2242 个镜像的 mode/uid/gid 后，
+  run188 launchd exec 成功（`LIP_RET /sbin/launchd a=0x0`）。
+- **PAC trap 从 2.5 亿降到 26 万**（`pac: traps=262144`），
+  启动明显变快：189 秒内所有 daemon 起完。
+- 新阻塞：backboardd 在 `[Indicators] CoreAnimation: Failed to create
+  SILManager, aborting...` 处 abort（SIL 资产在
+  `/private/preboot/Cryptexes/ExclaveOS/...`，来自 AEA 加密的
+  `094-54539-112.dmg.aea` ExclaveOS cryptex，本地无密钥）；launchd
+  视 backboardd 为关键进程，连续崩溃后
+  `rebooting due to critical process crashes: backboardd`。
+  该 abort 在改写前（run184/186）也出现过，是间歇性的（run180/185
+  未触发）。
+- 绕法测试：给 `com.apple.backboardd.plist` 加 `ThrottleInterval=120`，
+  拉开重启间隔，避免触发整机重启（run186 里它崩 4 次后仍成功出首帧）。

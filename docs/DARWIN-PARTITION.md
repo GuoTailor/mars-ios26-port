@@ -1689,3 +1689,216 @@ guest 通讯——实时截图、在 guest 里执行命令/看输出，并能操
 - 未做/后续：`oem sh` 邮箱目前 cmd[120]，每次命令需串行；
   网络通道（USB/网络双向）与文件上传尚未加；SpringBoard 自动锁屏
   可在 guest 偏好里关闭以免 host 每次唤醒。
+
+## 47. 2026-12-15 持久化 /private/var、主机文件上传与四种安装方式（run204–206）
+
+目标：把「安装软件」的四条路做进本移植——TrollStore IPA、Sileo +
+Procursus rootless、直接放 `/Applications`、App Store（sapd +
+FairPlay/StoreKit 注入）——并让 `/private/var` 跨重启保留。
+
+### 47.1 内核：standalone UFS 写与 darwin 尾部数据卷（`patches/ci-varwrite.patch`）
+
+- `bsd/dev/star/annibale_ufshc.c` 新增
+  `annibale_ufshc_standalone_write(lun, offset, src, len)`：走本内核自带的
+  控制器单槽（`hc_standalone_slot`），按 256 KiB 块（`per = 256 KiB / 4 KiB`）
+  循环，`hc_make_write` 填 UPIU（WRITE(10)，tag = slot number）→
+  `memcpy(s->data, src)` → 清读缓存窗口（`hc_standalone_cache_blocks = 0`）
+  → `ufsphy_slot_run(..., "standalone write")`；全程持有 `hc_lock`；只接受
+  4 KiB 对齐的 offset/len，lun 仅 0。
+- `annibale_ufshc_rw.inc` 的 `ufshc_write()` 开头：
+  `if (hc_standalone_active) return annibale_ufshc_standalone_write(...)`；
+  `annibale_ufshc.h` 加声明。
+- `annibale_ufs_rw.inc` 的 `ufs_write()` 去掉 standalone 的 `EROFS`
+  早退；`annibale_ufs.c` 的 `ufs_standalone_setup()` 解析 boot-arg
+  `ufs_write=1`：当存在 `darwin` 分区且容量 > 12 GiB 时把 `darwin` 尾部
+  第 3145728 块（12 GiB）起当作数据卷：
+  `page->write_part_plus_one = darwin+1`、`page->write_first = 3145728`、
+  `ufs_var_in_darwin = true`、`ufs_var_base_bytes = 12 GiB`、
+  `ufs_var_bytes = ufs_darwin_bytes - 12 GiB`、`ufs_darwin_var_bytes =
+  ufs_var_bytes`（`kern.annibale.darwin_var_bytes = 12884901888`）。
+  读仍走 `ufs_read_native → ufshc_read → annibale_ufshc_standalone_read`，
+  写走 `ufs_write → ufshc_write → standalone_write`。
+- `ramfs` 的 `annibale_ufs_var_io(true, ...)` 因此直接落盘；
+  `ramfs_disk_mount` 在 `/private/var` 挂载时自动发现 `annibale_ufs_var_info`。
+
+### 47.2 内核：inbox 与启动自愈（`patches/ci-inbox.patch`、`patches/ci-varfix.patch`）
+
+- `ci-inbox.patch`：
+  - `osfmk/arm64/loader_return.c` 的 `loader_live_inbox()` 在读取
+    `loader_live.inbox_len/inbox_seq` 前 `dc civac` 这两行、读到长度后
+    `dc civac` 整个 16 MiB `loader_inbox` 区间：loader 在另一个核上写
+    inbox，本核缓存行可能是旧的。
+  - `bsd/dev/star/star_platform_stubs.c` 新增 `kern.annibale.inbox`
+    （`CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY`）：输出
+    `"SEQ LEN\n"` + LEN 字节。
+- `ci-varfix.patch`：
+  - `bsd/miscfs/ramfs/ramfs_disk_mount.inc`：空元数据首次挂载时
+    `rm_seed_done = true`、`ramfs_var_seed_done = 1`，并立即调用
+    `ramfs_disk_sync(rm)` 写入 generation 1 检查点（两个槽）。原逻辑要求
+    用户态先「unpack seed」再置 `kern.annibale.var_seed_done=1`，否则
+    1.5 s 周期元数据同步永不启动、重启后数据卷仍是空的（cl76 首启就因此
+    丢失了正在拷贝的 `/private/var/jb`）。
+  - `bsd/dev/star/annibale_ufshc.c`：`ufsphy_slot_run()` 在 `IOSleep(1)`
+    之前先做与 `hc_standalone_fetch` 相同的 100000 次紧自旋（原实现每次
+    命令至少睡 1 ms）；`annibale_ufshc_standalone_write()` 增加
+    `hc_standalone_writes/bytes/us/errors` 统计，每 1024 次写一行
+    `ufsphy: standalone writes: N, KiB, us each, ... errors E`，出错打
+    `ufsphy: standalone write: error ...`。
+
+### 47.3 loader：`oem push` + mars34（iPhone 16e identity）
+
+- WSL `/root/star26/hxu/arch/arm64/boot/src`：
+  - `usb.c` 新增 `download_to_inbox`；
+  - `commands.c`：`oem push`（无内核运行/无 inbox 时 FAIL，否则置位、
+    清 ramdisk/patch 目标）；busy 时 `(!download_to_inbox &&
+    starts_with(cmd, "download:"))` 才拒绝；`getvar:max-download-size`
+    在 inbox 模式返回 `running_live->inbox_size`（16 MiB）；`download:`
+    目标为 `running_live->inbox + running_slide`（物理地址，偏移来自
+    loader 侧 `kernel_live` 结构）；收完后按顺序
+    `clean_dcache(data)` → `inbox_len` → `dmb ish` → `clean_dcache(len)` →
+    `inbox_seq++` → `dmb ish` → `clean_dcache(seq)` → `OKAY`。
+  - loader 必须用 clang-15 编译：`LOADER_CC=clang-15`（clang-14 的
+    integrated assembler 报 `fixup value out of range`）。
+  - **identity 陷阱**：`build.sh` 默认用 `identity.h`，它是 iPhone18,2
+    占位头；直接 `bash build.sh` 生成的 loader 会让 SpringBoard 在锁屏后
+    以未捕获异常 `CASecureIndicatorLayerInvalidName: Invalid indicator
+    name Camera` 反复 SIGABRT，launchd 报 `rebooting due to critical
+    process crashes: SpringBoard` 并 `haltRestart(1)` 返回 loader（cl76
+    首启即如此）。必须
+    `LOADER_CC=clang-15 LOADER_IDENTITY=$PWD/identity-v59ap.h bash build.sh`
+    → loader.efi 97,792 B，`iPhone17,5`/`V59AP` 在镜像内；输出
+    `out/mars34.hkub.gz`（46,317 B）。正确 identity 下日志
+    `GenericARMPE: platform "V59AP"`，无该异常。
+
+### 47.4 annagent、iosctl 与 root 镜像
+
+- `userland/annagent.c`（Mac `clang -target arm64e-apple-ios16.0 -O2`
+  + `codesign -f -s -` + zeta `rewrite_one.py`，87,056 B，66 edits，
+  cdhash `655815b2…`）：
+  - `main()` 设置 `PATH=/var/jb/bin:/var/jb/usr/bin:/var/jb/usr/sbin:
+    /var/jb/sbin:/bin:/usr/bin:/sbin:/usr/sbin`，`send "R annagent ready"`
+    后 fork 子进程执行 `jb_prepare()`；
+  - `jb_prepare()`：`/private/var/tmp/ipa`；若
+    `/private/var/jb/.annprep` 不存在则把 `/jb`（130 MB，6926 项）完整
+    复制到 `/private/var/jb` 并写 marker；创建
+    `var/mobile/Library/{Caches,Preferences}`、`Documents`、
+    `var/lib/apt/sileolists{,/partial}`；`jb_own_tree()` 把
+    `var/mobile` 与 `sileolists` 递归 `lchown(501,501)`（Sileo 的
+    SQLite/cache 需要）；`jb_run_prep()` fork 执行
+    `/var/jb/bin/sh /var/jb/prep.sh`，输出以 `AGENT 0 L prep: ...`
+    行写入内核日志；
+  - 新内置命令 `pull PATH`：`sysctlbyname("kern.annibale.inbox")`
+    读 `SEQ LEN\n` + 数据，校验长度后写到 PATH，返回
+    `pulled N bytes (seq S) to PATH`。
+- `tools/iosctl.py` 新命令 `push LOCAL REMOTE`：检查 1..16 MiB 与 118 字节
+  邮箱上限 → `fastboot oem push` → `fastboot stage LOCAL` →
+  `oem sh "pull REMOTE"`。实测 3,803,635 B 用时 1.7 s，guest md5 与主机
+  一致。Git Bash 下绝对路径 REMOTE 会被 MSYS 路径转换改写，需
+  `MSYS_NO_PATHCONV=1`。
+- root45 重建（7,961,620,480 B；split part1 md5
+  `2578887f01744861df528c9cd5c2394a`，part2 md5
+  `81601622f5487e0071ef5594e0a59f21`，tail md5 `7582a154…`，写入 darwin
+  校验 OK）：
+  - `/Applications` 恢复 260 个系统 app（`/mnt/osimg/root/Applications`
+    排除 `*.appex` + `staged_system_apps/*` 移入），无 appex；
+  - `/jb` = Procursus rootless（130 MB）；`/Applications/Sileo.app`；
+  - `/annibale/Applications/TrollStore.app`（重写后的 `TrollStore`
+    289,072 B + `trollstorehelper` 163,920 B）、`/annibale/bin/`
+    与 `/bin/trollstorehelper`；
+  - `/bin` 符号链接：`sh chmod cp mkdir mv rm ln ls cat dpkg dpkg-query
+    apt apt-get uicache uiopen → /var/jb/usr/bin/*`（保留 `df`、setuid
+    `ps`）；
+  - `/System/Library/LaunchDaemons/com.hakios.annagent.plist` 以及
+    launchd 缓存 `/System/Library/xpc/launchd.plist` 中的
+    `LaunchDaemons` 条目（annagent + 后来的 TrollStore watch）。
+- root46（7,961,989,120 B）在 launchd.plist 缓存、LaunchDaemons 目录新增
+  `com.annibale.trollstore`: `/annibale/bin/trollstorehelper watch`
+  （RunAtLoad/KeepAlive）。
+
+### 47.5 run204：cl77 首启（空 ANNFS 元数据 → 建卷 + 写穿）
+
+- loader mars34（identity-v59ap），payload `payload-ios26cl77.bin`
+  （local-varfix 内核，`ufs_write=1 ufs_standalone=1 root_unsealed=1
+  loader_return_after=1200 hv_wdt_pet=1 annibale_touch_replay=2`），
+  root35 ramdisk（GPU 固件）。
+- 日志要点：`GenericARMPE: platform "V59AP"`；
+  `ufs: standalone: darwin tail (blocks 3145728..) is the data volume`；
+  `ufsphy: standalone writes` 每 1024 次一行——启动 + jb 拷贝共 89,088
+  次写、1,735,000 KiB（约 1.7 GB）、平均 91 µs/次、等待 35 µs、
+  **errors 0**（含 3.8 MB ×2 IPA 上传后更晚）；
+  `AGENT 0 L jb: copying /jb to /private/var/jb` → `jb: copied` →
+  `prep done rc=0`；`milestone: first_frame at 177.125 s`；
+  `lockScreenVisible: 1` → `unlockedEnvironmentMode: home-screen`；
+  无 `Invalid indicator name` / CASecureIndicatorLayerInvalidName /
+  SpringBoard 重启。
+- 主机上传与离线 dpkg：`push test-hello.deb /private/var/tmp/test-hello.deb`
+  → `sh "sh dpkg -i /private/var/tmp/test-hello.deb"` → 安装
+  `com.annibale.hello 1.0`，`cat /var/jb/usr/share/annibale-test/hello.txt`
+  → `hello from a pushed deb`，`dpkg-query -W` 返回 1.0（dpkg 对预装包
+  打印 files-list 警告，不影响安装）。
+- TrollStore：
+  - `exec /bin/trollstorehelper register-system` → 创建
+    `/private/var/containers/Bundle/Application/10E4644C-…/TrollStore.app`
+    + `_TrollStore` marker + `.annibale-source-sha256`；
+  - 原版 Sileo IPA（bundle id `org.coolstar.SileoStore`）被拒
+    `179`：`/Applications/Sileo.app` 已作为系统 app 注册，TrollStore 的
+    immutable 列表包含它；改用改 id 的 `test2.ipa`
+    (`com.annibale.sileotest`) → `trollstorehelper install` 成功，装入
+    `/private/var/containers/Bundle/Application/E2847E61-…/Sileo.app`；
+    `trollstorehelper list` 列出 `com.opa334.TrollStore` 与
+    `com.annibale.sileotest`；`open` 在锁屏时报
+    `FBSOpenApplicationErrorDomain code 7 ("Locked")`，解锁后成功启动
+    SileoTest（截图 `docs/shots/ios26-trollstore-installed-sileotest-1440x3200.png`、
+    `ios26-sileo-featured-1440x3200.png`）。
+- 直装 `/Applications`：`trollstorehelper open org.coolstar.SileoStore`
+  （走 LSApplicationWorkspace 打开 `/Applications/Sileo.app`）弹出系统
+  Sileo 通知授权框并进入 Featured 界面；点 home 屏 App Store 图标后
+  `com.apple.AppStore`（pid 2281）为 `running-active-Visible`、
+  `appstored` (2287) 打开 AppleKeyStore，界面为白屏（无网络驱动，无法
+  登录/下载）。
+
+### 47.6 run205：第二次启动验证持久化
+
+- `iosctl.py stop` 返回 loader，重新 stage cl77 + root35 后 `oem run`。
+- 日志/状态：`kern.annibale.var_disk_loaded = 1`、
+  `kern.annibale.var_seed_done = 1`；annagent 22 s 内就绪；
+  `dpkg-query -W com.annibale.hello` → `1.0`；
+  `cat .../hello.txt` → `hello from a pushed deb`；
+  `/private/var/tmp/ipa/{test-Sileo.ipa,test2.ipa}` 仍在；
+  `/private/var/containers/Bundle/Application/` 中两个容器仍在；
+  `/private/var/jb/.annprep` inode 仍为 22375（未重新拷贝）；
+  主屏真实图标从持久化的 iconservices 缓存渲染
+  （`docs/shots/ios26-home-persisted-var-1440x3200.png`）。
+
+### 47.6b run206：root46 与 TrollStore watch 守护进程
+
+- root46（7,961,989,120 B，part1 md5 `0a31d4656ffdafd539ce3c2f42861dbc`，
+  part2 md5 `329f957b05a66188a5fc6f02348313f3`，tail md5
+  `f24a985c228a808b969090cac03c606e`，写入 darwin 校验 OK）在 launchd
+  缓存中加入 `com.annibale.trollstore`（`/annibale/bin/trollstorehelper
+  watch`）。写入只覆盖前 7.96 GB，12 GiB 起的 ANNFS 数据卷不受影响。
+- 重启（chain34 + cl77 + root35）：`var_disk_loaded=1`、`var_seed_done=1`；
+  `ps` 中 pid 83 `/annibale/bin/trollstorehelper watch`、pid 84
+  `/usr/libexec/annagent`；旧的 dpkg 包、TrollStore 容器仍在。
+- 主机 `iosctl.py push test3.ipa /private/var/tmp/ipa/test3.ipa`
+  （`com.annibale.watchtest`）：watch 在 2 s 轮询内自动签名安装到
+  `/private/var/containers/Bundle/Application/8ED59788-…/Sileo.app` 并删除
+  IPA；随后 test2.ipa 被同名更新并删除；原版 Sileo IPA
+  （`org.coolstar.SileoStore`，immutable）安装失败留在目录中（预期）。
+
+### 47.7 四种安装方式现状
+
+| 方式 | 状态 | 说明 |
+|---|---|---|
+| 1. TrollStore IPA | 已实机验证（离线） | `trollstorehelper install/open/list/register-system` 可用；IPA 由主机 `iosctl.py push` 经 inbox 送达（≤16 MiB）；root46 的 `watch` 守护进程可自动安装 `/private/var/tmp/ipa/*.ipa` |
+| 2. Sileo + Procursus rootless | 已实机验证（离线） | `/var/jb` 持久化，`dpkg -i` 安装推送的 `.deb`；Sileo GUI 正常；无 Wi-Fi/网络驱动，在线源无法刷新 |
+| 3. 直接 `/Applications` | 已实机验证 | 恢复 Apple 系统 app，LS 登记并在 home 屏显示，Sileo/App Store 可直接启动 |
+| 4. App Store（sapd / FairPlay） | 部分 | `AppStore.app` 可启动、`appstored` 运行；原生登录/购买/安装依赖网络 + SEP/FairPlay（本移植均无），不可行；替代路线是主机端用 ipatool（需主机网络）下载解密 IPA，再走方式 1 |
+
+- 备注：`libobjc-trampolines.dylib` 是 zeta 改写的 arm64 版，arm64e 的
+  cache 进程（PosterBoard）加载它会报
+  `incompatible architecture (have 'arm64', need 'arm64e')` 并退出（不影响
+  SpringBoard 主流程）；后续可做 arm64+arm64e fat 版或原 arm64e 版。
+- USB 在多次大帧 `get_staged` 后偶发 wedge（error 31）；用 PowerShell
+  `Get-PnpDevice ... 'VID_18D1' | Disable-PnpDevice/Enable-PnpDevice`
+  复位后即可恢复，loader 与内核都继续运行。

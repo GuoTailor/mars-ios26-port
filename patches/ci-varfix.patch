@@ -1,0 +1,83 @@
+diff --git a/bsd/miscfs/ramfs/ramfs_disk_mount.inc b/bsd/miscfs/ramfs/ramfs_disk_mount.inc
+--- a/bsd/miscfs/ramfs/ramfs_disk_mount.inc
++++ b/bsd/miscfs/ramfs/ramfs_disk_mount.inc
+@@ -123,10 +123,12 @@
+ 	/* Publish only after every allocation and recovery check has succeeded. */
+ 	rm->rm_disk_loading = false;
+ 	rm->rm_disk_backed = true;
+-	rm->rm_seed_done = loaded;
++	/* The port populates /private/var live as the daemons start, so an empty volume is
++	 * seed-done at once and the periodic metadata checkpoints begin with the first one. */
++	rm->rm_seed_done = true;
+ 	rm->rm_meta_slot = loaded ? win_slot : 1;
+ 	ramfs_var_disk_loaded = loaded ? 1 : 0;
+-	ramfs_var_seed_done = loaded ? 1 : 0;
++	ramfs_var_seed_done = 1;
+ 	ramfs_disk_rm = rm;
+ 	ramfs_disk_claimed = true;
+ 	if (loaded && !ramfs_bl_saved && sup[win_slot]->bl_magic == ANNFS_BL_MAGIC &&
+@@ -145,6 +147,13 @@
+ 	}
+ 	for (unsigned i = 0; i < 2; i++) kfree_type(struct annfs_super, sup[i]);
+ 	ramfs_disk_restore_panic_log(rm);
++	if (!loaded) {
++		int sync_error = ramfs_disk_sync(rm);
++
++		if (sync_error != 0) {
++			printf("ramfs: the first checkpoint failed (%d)\n", sync_error);
++		}
++	}
+ 	return 0;
+ 
+ fail:
+diff --git a/bsd/dev/star/annibale_ufshc.c b/bsd/dev/star/annibale_ufshc.c
+--- a/bsd/dev/star/annibale_ufshc.c
++++ b/bsd/dev/star/annibale_ufshc.c
+@@ -1325,6 +1325,14 @@
+ 	ufshc[UFSHC_UTRLDBR / 4] = bit;
+ 	__builtin_arm_dsb(15);
+ 	for (ms = 0; ms < 10000; ms += 1) {
++		int spins;
++
++		for (spins = 0; spins < 100000; spins++) {
++			if ((ufshc[UFSHC_UTRLDBR / 4] & bit) == 0) {
++				break;
++			}
++			__builtin_arm_isb(15);
++		}
+ 		if ((ufshc[UFSHC_UTRLDBR / 4] & bit) == 0) {
+ 			break;
+ 		}
+@@ -1576,6 +1584,7 @@
+ #define hc_standalone_slot hc_standalone_slots[0]
+ /* what the disk root costs: calls, commands, bytes, and the time each call took (hc_us_since) */
+ static uint64_t hc_standalone_reads, hc_standalone_cmds, hc_standalone_bytes, hc_standalone_us, hc_standalone_wait_us;
++static uint64_t hc_standalone_writes, hc_standalone_write_bytes, hc_standalone_write_us, hc_standalone_write_errors;
+ static uint64_t hc_standalone_cmd_us;
+ static uint64_t hc_standalone_poll_us, hc_standalone_place_us, hc_standalone_post_us;
+ /* a window of the slots' data buffers, kept in memory: a read that falls in it is a memcpy,
+@@ -2207,10 +2216,20 @@
+ 		len -= blocks * BLOCK;
+ 	}
+ 	lck_mtx_unlock(&hc_lock);
+-	hc_standalone_cmds++;
+-	hc_standalone_bytes += wanted;
+-	hc_standalone_us += hc_us_since(started);
+-	hc_standalone_wait_us += hc_us_since(entered);
++	hc_standalone_writes++;
++	hc_standalone_write_bytes += wanted;
++	hc_standalone_write_us += hc_us_since(started);
++	if (error != 0) {
++		hc_standalone_write_errors++;
++		ufsphy_log("ufsphy: standalone write: error %d at offset %llu, %llu bytes (read %llu, wrote %llu)\n",
++		    error, offset, wanted, hc_standalone_reads, hc_standalone_writes);
++	}
++	if ((hc_standalone_writes & 0x3ff) == 0) {
++		ufsphy_klog("ufsphy: standalone writes: %llu, %llu KiB, %llu us each, %llu us per write waited, errors %llu; last %llu us\n",
++		    hc_standalone_writes, hc_standalone_write_bytes >> 10,
++		    hc_standalone_write_us / hc_standalone_writes, hc_us_since(entered),
++		    hc_standalone_write_errors, hc_us_since(started));
++	}
+ 	return error;
+ }
+ 

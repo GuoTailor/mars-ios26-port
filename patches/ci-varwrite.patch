@@ -1,0 +1,134 @@
+diff --git a/bsd/dev/star/annibale_ufshc.c b/bsd/dev/star/annibale_ufshc.c
+--- a/bsd/dev/star/annibale_ufshc.c
++++ b/bsd/dev/star/annibale_ufshc.c
+@@ -159,6 +159,7 @@
+ static uint32_t hc_leave;                       /* ufs_native_leave=1 (a test): the list left in at the end, for the loader */
+ static bool hc_standalone_active;     /* ufs_standalone=1: this kernel's own controller, no loader */
+ int annibale_ufshc_standalone_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len);
++int annibale_ufshc_standalone_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len);
+ static volatile bool hc_in, hc_closed, hc_dead;
+ static uint32_t hc_is_in, hc_cnr_in;            /* IS and UTRLCNR when this kernel's list went in */
+ static uint64_t hc_requests, hc_errors, hc_bytes, hc_wait_us, hc_refused, hc_most_in_flight, hc_proofs;
+@@ -2162,7 +2163,57 @@
+ 	}
+ 	return error;
+ }
++
++/* One write through the standalone slot, in 4 KB blocks of the unit. The slot's data buffer is
++ * 256 KB, so larger requests go a chunk at a time; a write makes the read cache stale. */
++int
++annibale_ufshc_standalone_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len)
++{
++	struct hc_slot *s = &hc_standalone_slot;
++	uint64_t per = (256 * 1024) / BLOCK;
++	uint64_t entered, started, wanted = len;
++	int error = 0;
+ 
++	if (!hc_standalone_active || hc_standalone_ufshc == NULL || lun != 0) {
++		return ENXIO;
++	}
++	if (offset % BLOCK != 0 || len % BLOCK != 0) {
++		return EINVAL;
++	}
++	entered = mach_absolute_time();
++	lck_mtx_lock(&hc_lock);
++	started = mach_absolute_time();
++	while (len > 0) {
++		uint64_t first = offset / BLOCK;
++		uint64_t blocks = len / BLOCK;
++		struct hc_cmd c;
++
++		if (blocks > per) {
++			blocks = per;
++		}
++		if (first + blocks > 0xffffffffULL) {
++			error = EINVAL;
++			break;
++		}
++		hc_make_write(&c, lun, (uint8_t)s->number, (uint32_t)first, (uint32_t)blocks);
++		memcpy(s->data, src, (size_t)blocks * BLOCK);
++		hc_standalone_cache_blocks = 0;
++		error = ufsphy_slot_run(hc_standalone_ufshc, s, &c, (uint32_t)(blocks * BLOCK), "standalone write");
++		if (error != 0) {
++			break;
++		}
++		offset += blocks * BLOCK;
++		src += blocks * BLOCK;
++		len -= blocks * BLOCK;
++	}
++	lck_mtx_unlock(&hc_lock);
++	hc_standalone_cmds++;
++	hc_standalone_bytes += wanted;
++	hc_standalone_us += hc_us_since(started);
++	hc_standalone_wait_us += hc_us_since(entered);
++	return error;
++}
++
+ /* The PHY sequence (the vendor's) and its outcome; *ufshc_out is the controller's registers. */
+ static bool
+ ufsphy_wake(volatile uint32_t **ufshc_out)
+diff --git a/bsd/dev/star/annibale_ufshc.h b/bsd/dev/star/annibale_ufshc.h
+--- a/bsd/dev/star/annibale_ufshc.h
++++ b/bsd/dev/star/annibale_ufshc.h
+@@ -33,5 +33,6 @@
+ void annibale_ufsphy_probe(void);
+ bool annibale_ufshc_standalone(void);
+ int annibale_ufshc_standalone_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len);
++int annibale_ufshc_standalone_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len);
+ 
+ #endif
+diff --git a/bsd/dev/star/annibale_ufs.c b/bsd/dev/star/annibale_ufs.c
+--- a/bsd/dev/star/annibale_ufs.c
++++ b/bsd/dev/star/annibale_ufs.c
+@@ -1015,6 +1015,24 @@
+ 		if (strcmp(page->part[i].name, "darwin_var") == 0) {
+ 			ufs_darwin_var_part = (int)i;
+ 			ufs_darwin_var_bytes = ufs_part_bytes(i);
++		}
++	}
++	{
++		uint32_t wr = 0;
++
++		/* ufs_write=1: the tail of darwin (from 12 GiB) is the persistent data volume */
++		if (ufs_darwin_part >= 0 && PE_parse_boot_argn("ufs_write", &wr, sizeof(wr)) && wr != 0 &&
++		    ufs_darwin_bytes > UFS_VAR_FIRST_BLOCKS * 4096ULL) {
++			uint64_t base = UFS_VAR_FIRST_BLOCKS * 4096ULL;
++
++			page->write_part_plus_one = (uint32_t)ufs_darwin_part + 1;
++			page->write_first = UFS_VAR_FIRST_BLOCKS;
++			ufs_var_in_darwin = true;
++			ufs_var_base_bytes = base;
++			ufs_var_bytes = ufs_darwin_bytes - base;
++			ufs_darwin_var_bytes = ufs_var_bytes;
++			IOLog("ufs: standalone: darwin tail (blocks %llu..) is the data volume\n",
++			    UFS_VAR_FIRST_BLOCKS);
+ 		}
+ 	}
+ 	ufs_ready = true;
+diff --git a/bsd/dev/star/annibale_ufs_rw.inc b/bsd/dev/star/annibale_ufs_rw.inc
+--- a/bsd/dev/star/annibale_ufs_rw.inc
++++ b/bsd/dev/star/annibale_ufs_rw.inc
+@@ -125,10 +125,6 @@
+ 	uint64_t nbs, per;
+ 	int error = 0;
+ 
+-	if (ufs_standalone) {
+-		ufs_write_refused++;
+-		return EROFS;           /* standalone is read only: nothing was asked for this path */
+-	}
+ 	if (!ufs_ready || part >= ufs_parts ||
+ 	    !((ufs_darwin_var_part >= 0 && part == (uint32_t)ufs_darwin_var_part) ||
+ 	      (ufs_var_in_darwin && part == (uint32_t)ufs_darwin_part))) {
+diff --git a/bsd/dev/star/annibale_ufshc_rw.inc b/bsd/dev/star/annibale_ufshc_rw.inc
+--- a/bsd/dev/star/annibale_ufshc_rw.inc
++++ b/bsd/dev/star/annibale_ufshc_rw.inc
+@@ -603,6 +603,9 @@
+ 	uint32_t head = 0, tail = 0, per = hc_slot_buffer / BLOCK;
+ 	int error = 0;
+ 
++	if (hc_standalone_active) {
++		return annibale_ufshc_standalone_write(lun, offset, src, len);
++	}
+ 	if (!hc_usable || !hc_in || hc_dead || hc_closed || !hc_write_enabled) {
+ 		return ENXIO;
+ 	}

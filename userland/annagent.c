@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <signal.h>
 #include <poll.h>
+#include <stdarg.h>
 
 static uint64_t g_seq;
 static unsigned long g_sent;
@@ -601,6 +602,90 @@ builtin_hexdump(int argc, char **argv, struct outbuf *o)
 	return 0;
 }
 
+/*
+ * pull PATH: write the file the host pushed through the loader ("oem push" and a download,
+ * kern.annibale.inbox: "SEQ LEN\n" and LEN bytes) to PATH.
+ */
+static int
+builtin_pull(int argc, char **argv, struct outbuf *o)
+{
+	const size_t cap = (16u << 20) + 256;
+	char line[256];
+	char *buf, *end, *data;
+	unsigned long long seq, len;
+	size_t got = cap, avail, off;
+	ssize_t n;
+	int fd;
+
+	if (argc < 2) {
+		out_string(o, "pull: need a path");
+		return 2;
+	}
+	buf = malloc(cap);
+	if (buf == NULL) {
+		out_string(o, "pull: out of memory");
+		return 1;
+	}
+	if (sysctlbyname("kern.annibale.inbox", buf, &got, NULL, 0) != 0) {
+		snprintf(line, sizeof(line), "pull: kern.annibale.inbox: %s", strerror(errno));
+		out_string(o, line);
+		free(buf);
+		return 1;
+	}
+	seq = strtoull(buf, &end, 10);
+	if (end == buf || *end != ' ') {
+		out_string(o, "pull: bad inbox header");
+		free(buf);
+		return 1;
+	}
+	{
+		char *num = end + 1;
+
+		len = strtoull(num, &end, 10);
+		if (end == num || *end != '\n' || end >= buf + got) {
+			out_string(o, "pull: bad inbox header");
+			free(buf);
+			return 1;
+		}
+	}
+	data = end + 1;
+	avail = got - (size_t)(data - buf);
+	if (seq == 0 || len == 0) {
+		snprintf(line, sizeof(line), "pull: empty inbox (seq %llu)", seq);
+		out_string(o, line);
+		free(buf);
+		return 1;
+	}
+	if (len > avail) {
+		snprintf(line, sizeof(line), "pull: inbox says %llu bytes, %lu came", len, (unsigned long)avail);
+		out_string(o, line);
+		free(buf);
+		return 1;
+	}
+	fd = open(argv[1], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0) {
+		snprintf(line, sizeof(line), "pull: %s: %s", argv[1], strerror(errno));
+		out_string(o, line);
+		free(buf);
+		return 1;
+	}
+	for (off = 0; off < len; off += (size_t)n) {
+		n = write(fd, data + off, len - off);
+		if (n <= 0) {
+			snprintf(line, sizeof(line), "pull: write %s: %s", argv[1], strerror(errno));
+			out_string(o, line);
+			close(fd);
+			free(buf);
+			return 1;
+		}
+	}
+	close(fd);
+	snprintf(line, sizeof(line), "pulled %llu bytes (seq %llu) to %s", len, seq, argv[1]);
+	out_string(o, line);
+	free(buf);
+	return 0;
+}
+
 static int
 builtin_sysctl(int argc, char **argv, struct outbuf *o)
 {
@@ -776,7 +861,7 @@ run_command(uint64_t seq, char *cmd)
 		return;
 	}
 	if (strcmp(argv[0], "help") == 0 || strcmp(argv[0], "?") == 0) {
-		out_string(&o, "builtins: ls [-l] [path] cat path hexdump path [bytes] echo text id uname stat path sysctl name");
+		out_string(&o, "builtins: ls [-l] [path] cat path hexdump path [bytes] echo text id uname stat path sysctl name pull path");
 		out_string(&o, "          tap X Y [ms] swipe X1 Y1 X2 Y2 [steps] [ms] button 1-4 [ms] down/move/up X Y");
 		out_string(&o, "          exec program [args...] sh text (needs /bin/sh)");
 	} else if (strcmp(argv[0], "ls") == 0) {
@@ -795,6 +880,8 @@ run_command(uint64_t seq, char *cmd)
 		rc = builtin_stat(argc, argv, &o);
 	} else if (strcmp(argv[0], "sysctl") == 0) {
 		rc = builtin_sysctl(argc, argv, &o);
+	} else if (strcmp(argv[0], "pull") == 0) {
+		rc = builtin_pull(argc, argv, &o);
 	} else if (strcmp(argv[0], "tap") == 0) {
 		rc = builtin_tap(argc, argv, &o);
 	} else if (strcmp(argv[0], "swipe") == 0) {
@@ -823,14 +910,303 @@ run_command(uint64_t seq, char *cmd)
 	send_line("E", status);
 }
 
+/* ---- Procursus rootless prefix: /jb in the read-only image, copied to /private/var/jb ----
+ * /private/var is a memory-backed volume that starts empty at every boot, so the prefix
+ * (130 MB, 6900 files) is copied once per boot; Sileo and dpkg/apt then work on /var/jb as on
+ * a rootless jailbreak.  /var/jb/prep.sh runs the bootstrap's per-boot preparation. */
+#define JB_SOURCE "/jb"
+#define JB_DEST "/private/var/jb"
+#define JB_MARKER "/private/var/jb/.annprep"
+
+static void
+jb_log(const char *fmt, ...)
+{
+	char text[200];
+	va_list ap;
+	uint64_t saved = g_seq;
+
+	va_start(ap, fmt);
+	vsnprintf(text, sizeof(text), fmt, ap);
+	va_end(ap);
+	g_seq = 0;
+	send_line("L", text);
+	g_seq = saved;
+}
+
+static int
+jb_copy_file(const char *src, const char *dst, mode_t mode)
+{
+	int in = open(src, O_RDONLY), out;
+	char buf[65536];
+	ssize_t n;
+
+	if (in < 0) {
+		return -1;
+	}
+	out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (out < 0) {
+		close(in);
+		return -1;
+	}
+	while ((n = read(in, buf, sizeof(buf))) > 0) {
+		ssize_t off = 0;
+		while (off < n) {
+			ssize_t w = write(out, buf + off, (size_t)(n - off));
+			if (w <= 0) {
+				close(in);
+				close(out);
+				return -1;
+			}
+			off += w;
+		}
+	}
+	close(in);
+	if (n < 0) {
+		close(out);
+		return -1;
+	}
+	fchmod(out, mode & 07777);
+	fchown(out, 0, 0);
+	close(out);
+	return 0;
+}
+
+static int
+jb_copy_tree(const char *src, const char *dst)
+{
+	DIR *d = opendir(src);
+	struct dirent *de;
+	struct stat st;
+
+	if (d == NULL) {
+		return -1;
+	}
+	while ((de = readdir(d)) != NULL) {
+		char s[1024], t[1024];
+
+		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
+			continue;
+		}
+		snprintf(s, sizeof(s), "%s/%s", src, de->d_name);
+		snprintf(t, sizeof(t), "%s/%s", dst, de->d_name);
+		if (lstat(s, &st) != 0) {
+			continue;
+		}
+		if (S_ISDIR(st.st_mode)) {
+			if (mkdir(t, 0700) != 0 && errno != EEXIST) {
+				closedir(d);
+				return -1;
+			}
+			chown(t, 0, 0);
+			if (jb_copy_tree(s, t) != 0) {
+				closedir(d);
+				return -1;
+			}
+			chmod(t, st.st_mode & 07777);
+		} else if (S_ISLNK(st.st_mode)) {
+			char target[1024];
+			ssize_t l = readlink(s, target, sizeof(target) - 1);
+
+			if (l < 0) {
+				continue;
+			}
+			target[l] = '\0';
+			unlink(t);
+			if (symlink(target, t) != 0) {
+				closedir(d);
+				return -1;
+			}
+		} else if (S_ISREG(st.st_mode)) {
+			unlink(t);
+			if (jb_copy_file(s, t, st.st_mode) != 0) {
+				closedir(d);
+				return -1;
+			}
+		}
+	}
+	closedir(d);
+	return 0;
+}
+
+static void
+jb_remove_tree(const char *path)
+{
+	struct stat st;
+
+	if (lstat(path, &st) != 0) {
+		return;
+	}
+	if (S_ISDIR(st.st_mode)) {
+		DIR *d = opendir(path);
+		struct dirent *de;
+
+		if (d != NULL) {
+			while ((de = readdir(d)) != NULL) {
+				char child[1024];
+
+				if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
+					continue;
+				}
+				snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
+				jb_remove_tree(child);
+			}
+			closedir(d);
+		}
+		rmdir(path);
+	} else {
+		unlink(path);
+	}
+}
+
+/* Run /var/jb/prep.sh and put its output into the kernel log as AGENT 0 L lines. */
+static void
+jb_run_prep(void)
+{
+	int fds[2];
+	pid_t pid;
+
+	if (pipe(fds) != 0) {
+		return;
+	}
+	pid = fork();
+	if (pid == 0) {
+		char *argv[] = { "/var/jb/bin/sh", "/var/jb/prep.sh", NULL };
+		char *envp[] = { "PATH=/var/jb/bin:/var/jb/usr/bin:/var/jb/usr/sbin:/var/jb/sbin:/bin:/usr/bin:/sbin:/usr/sbin",
+		    "HOME=/var/root", NULL };
+
+		dup2(fds[1], STDOUT_FILENO);
+		dup2(fds[1], STDERR_FILENO);
+		close(fds[0]);
+		close(fds[1]);
+		execve(argv[0], argv, envp);
+		_exit(127);
+	}
+	close(fds[1]);
+	if (pid > 0) {
+		char line[161];
+		size_t used = 0;
+		char buf[512];
+		ssize_t n;
+		int status;
+
+		while ((n = read(fds[0], buf, sizeof(buf))) > 0) {
+			for (ssize_t i = 0; i < n; i++) {
+				if (buf[i] == '\r') {
+					continue;
+				}
+				if (buf[i] == '\n' || used == sizeof(line) - 1) {
+					line[used] = '\0';
+					if (used != 0) {
+						jb_log("prep: %s", line);
+					}
+					used = 0;
+					if (buf[i] != '\n') {
+						line[used++] = buf[i];
+					}
+				} else {
+					line[used++] = buf[i];
+				}
+			}
+		}
+		if (used != 0) {
+			line[used] = '\0';
+			jb_log("prep: %s", line);
+		}
+		close(fds[0]);
+		if (waitpid(pid, &status, 0) > 0) {
+			jb_log("prep done rc=%d", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+		}
+	} else {
+		close(fds[0]);
+	}
+}
+
+static void
+jb_own_tree(const char *path, uid_t uid, gid_t gid)
+{
+	struct stat st;
+
+	if (lstat(path, &st) != 0) {
+		return;
+	}
+	lchown(path, uid, gid);
+	if (S_ISDIR(st.st_mode)) {
+		DIR *d = opendir(path);
+		struct dirent *de;
+
+		if (d != NULL) {
+			while ((de = readdir(d)) != NULL) {
+				char child[1024];
+
+				if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
+					continue;
+				}
+				snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
+				jb_own_tree(child, uid, gid);
+			}
+			closedir(d);
+		}
+	}
+}
+
+static void
+jb_prepare(void)
+{
+	static const char *const mobile_dirs[] = {
+		"/private/var/jb/var/mobile/Library/Caches",
+		"/private/var/jb/var/mobile/Library/Preferences",
+		"/private/var/jb/var/mobile/Documents",
+		"/private/var/jb/var/lib/apt/sileolists",
+		"/private/var/jb/var/lib/apt/sileolists/partial",
+	};
+	struct stat st;
+	int fd;
+
+	mkdir("/private/var/tmp", 0755);
+	mkdir("/private/var/tmp/ipa", 0755);
+	if (stat(JB_MARKER, &st) != 0) {
+		jb_log("jb: copying %s to %s", JB_SOURCE, JB_DEST);
+		jb_remove_tree(JB_DEST);
+		if (mkdir(JB_DEST, 0755) != 0 && errno != EEXIST) {
+			jb_log("jb: mkdir failed: %s", strerror(errno));
+			return;
+		}
+		if (jb_copy_tree(JB_SOURCE, JB_DEST) != 0) {
+			jb_log("jb: copy failed: %s", strerror(errno));
+			return;
+		}
+		fd = open(JB_MARKER, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (fd >= 0) {
+			close(fd);
+		}
+		jb_log("jb: copied");
+	}
+	/* mobile's corner of the prefix (Sileo's caches and database, apt's sileo lists) */
+	for (size_t i = 0; i < sizeof(mobile_dirs) / sizeof(mobile_dirs[0]); i++) {
+		if (mkdir(mobile_dirs[i], 0755) != 0 && errno != EEXIST) {
+			jb_log("jb: mkdir %s: %s", mobile_dirs[i], strerror(errno));
+		}
+		chown(mobile_dirs[i], 501, 501);
+	}
+	jb_own_tree("/private/var/jb/var/mobile", 501, 501);
+	jb_own_tree("/private/var/jb/var/lib/apt/sileolists", 501, 501);
+	jb_run_prep();
+}
+
 int
 main(void)
 {
 	char buf[512];
 	uint64_t last_seq = 0;
+	pid_t jb;
 
-	setenv("PATH", "/bin:/usr/bin:/sbin:/usr/sbin", 1);
+	setenv("PATH", "/var/jb/bin:/var/jb/usr/bin:/var/jb/usr/sbin:/var/jb/sbin:/bin:/usr/bin:/sbin:/usr/sbin", 1);
 	send_str("R", "annagent ready");
+	jb = fork();
+	if (jb == 0) {
+		jb_prepare();
+		_exit(0);
+	}
 	for (;;) {
 		size_t len = sizeof(buf);
 		uint64_t seq = 0;

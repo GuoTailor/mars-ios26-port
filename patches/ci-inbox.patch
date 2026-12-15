@@ -1,0 +1,73 @@
+diff --git a/osfmk/arm64/loader_return.c b/osfmk/arm64/loader_return.c
+--- a/osfmk/arm64/loader_return.c
++++ b/osfmk/arm64/loader_return.c
+@@ -423,11 +423,22 @@
+ uint64_t
+ loader_live_inbox(const char **data, uint64_t *len)
+ {
+-	uint64_t seq = loader_live.inbox_seq;
++	uint64_t seq;
+ 
++	/* the loader wrote these from its own core: drop any line we still hold */
++	__asm__ volatile ("dc civac, %0" : : "r" (&loader_live.inbox_seq) : "memory");
++	__asm__ volatile ("dc civac, %0" : : "r" (&loader_live.inbox_len) : "memory");
++	__asm__ volatile ("dsb sy" ::: "memory");
++	seq = loader_live.inbox_seq;
+ 	__asm__ volatile ("dmb ish" ::: "memory");
+ 	*len = seq != 0 && loader_live.inbox_len <= LOADER_INBOX_SIZE ? loader_live.inbox_len : 0;
+ 	*data = loader_inbox;
++	if (*len != 0) {
++		for (uintptr_t p = (uintptr_t)loader_inbox; p < (uintptr_t)loader_inbox + *len; p += 64) {
++			__asm__ volatile ("dc civac, %0" : : "r" (p) : "memory");
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++	}
+ 	return seq;
+ }
+ 
+diff --git a/bsd/dev/star/star_platform_stubs.c b/bsd/dev/star/star_platform_stubs.c
+--- a/bsd/dev/star/star_platform_stubs.c
++++ b/bsd/dev/star/star_platform_stubs.c
+@@ -153,6 +153,42 @@
+     "host command from the loader: seq, newline, text");
+ 
+ /*
++ * kern.annibale.inbox: the last file the host pushed through the loader ("oem push" then a
++ * download), as "SEQ LEN\n" followed by LEN bytes (loader_return.c loader_live_inbox).
++ * Read by annagent's "pull PATH" builtin to put the file on disk.
++ */
++extern uint64_t loader_live_inbox(const char **data, uint64_t *len);
++
++static int
++star_inbox_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
++    struct sysctl_req *req)
++{
++	const char *data = NULL;
++	char head[48];
++	uint64_t seq, len;
++	int length, error;
++
++	if (req->newptr != USER_ADDR_NULL) {
++		return EPERM;
++	}
++	seq = loader_live_inbox(&data, &len);
++	length = snprintf(head, sizeof(head), "%llu %llu\n", (unsigned long long)seq, (unsigned long long)len);
++	if (length < 0) {
++		return EINVAL;
++	}
++	error = SYSCTL_OUT(req, head, length);
++	if (error != 0 || seq == 0 || len == 0) {
++		return error;
++	}
++	return SYSCTL_OUT(req, data, (size_t)len);
++}
++
++SYSCTL_PROC(_kern_annibale, OID_AUTO, inbox,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 0, star_inbox_sysctl, "A",
++    "the last file the host pushed through the loader: seq and length, newline, bytes");
++
++/*
+  * kern.annibale.agent: a line from the annagent daemon into the kernel log, framed as
+  * "AGENT <text>" for the host to read through "oem log".
+  */

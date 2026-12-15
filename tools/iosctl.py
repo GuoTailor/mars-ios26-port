@@ -10,6 +10,7 @@ through loader_live.screen).
 
 Usage:
   iosctl.py sh "ls /"        run a command in the guest and print its output
+  iosctl.py push local rem   push a file (<= 16 MB) into the guest at path rem
   iosctl.py shot out.png     take a screenshot (live panel frame) -> PNG
   iosctl.py log [pattern]    fetch the kernel log snapshot (optionally grep)
   iosctl.py stop             ask the kernel to return to the loader (oem stop)
@@ -183,6 +184,30 @@ def cmd_shot(path):
     return 1
 
 
+def cmd_push(local, remote, timeout=120.0):
+    """Send a file to the guest: "oem push" arms the loader's inbox, fastboot stage
+    downloads into it, then annagent's "pull REMOTE" writes it to disk."""
+    if not os.path.isfile(local):
+        print('no such file: ' + local, file=sys.stderr)
+        return 1
+    size = os.path.getsize(local)
+    if size == 0 or size > (16 << 20):
+        print('file size %d: the loader inbox holds 1..16777216 bytes' % size, file=sys.stderr)
+        return 2
+    if len(('pull ' + remote).encode()) > 118:
+        print('remote path too long for the 120-byte loader mailbox', file=sys.stderr)
+        return 2
+    rc, out = fb(['oem', 'push'], timeout=15)
+    if rc != 0 or 'OKAY' not in out:
+        print('oem push failed: ' + out.strip(), file=sys.stderr)
+        return 1
+    rc, out = fb(['stage', local], timeout=600)
+    if rc != 0 or 'FAILED' in out or 'OKAY' not in out:
+        print('stage failed: ' + out.strip(), file=sys.stderr)
+        return 1
+    return cmd_sh('pull ' + remote, timeout=timeout)
+
+
 def cmd_log(pattern=None):
     log = fetch_log()
     if not log:
@@ -205,6 +230,8 @@ def main():
     cmd = sys.argv[1]
     if cmd == 'sh' and len(sys.argv) >= 3:
         return cmd_sh(' '.join(sys.argv[2:]))
+    if cmd == 'push' and len(sys.argv) == 4:
+        return cmd_push(sys.argv[2], sys.argv[3])
     if cmd == 'shot' and len(sys.argv) == 3:
         return cmd_shot(sys.argv[2])
     if cmd == 'log':

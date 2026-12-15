@@ -1959,3 +1959,25 @@ bootloader 已留下 `seq_start=0x21`、`enable=0x80000001`。`gpu_pdc=0` 跳过
 后续线索：挂死依赖根文件系统/用户态（磁盘根 vs 旧 root35 的负载或命令提交时序），
 下一步对比磁盘根用户态 GPU 驱动/提交序列与旧 root35 的差异，并查 GMU 切低 OPP
 （SVS_L1 及以下）与 AOSS/PDC、ACD 的交互。
+
+## 49. 2026-12-15 修复设置/组件打不开与卡顿：libobjc-trampolines fat（root47）
+
+- 现象：主屏卡顿，Settings 点开即退出，天气/日历小组件一直 "Waiting..."。
+- 原因：磁盘 root 的 `/usr/lib/libobjc-trampolines.dylib` 被 zeta 静态降级成只有
+  arm64 slice；arm64e 的 `Preferences`、`Spotlight`、`WidgetRenderer_Default`、
+  `PosterBoard` 等进程在 `dlopen` 时报
+  `incompatible architecture (have 'arm64', need 'arm64e')` 后 SIGABRT
+  （domain objc code 1 / exit 128）。SpringBoard 每秒重试 Spotlight 和
+  widget 启动，导致卡顿。Sileo（arm64）不受影响。
+- 修复：构造 arm64+arm64e fat dylib（arm64 slice 用 tree-build 现有降级版，
+  arm64e slice 用 Dec 10 签名的原版；代码均为无 PAC 的普通 arm64 指令）。
+  把 fat 文件放进 WSL `tree-build/usr/lib/libobjc-trampolines.dylib`，用
+  `mkapfs_lowmem.py` 生成 root47（7,962,001,408 B），split 成
+  `root47-1.bin`（4,026,531,840 B，md5 `66beb5bcd90c92aecc8d0ab47a7c620f`）
+  与 `root47-2.bin`（3,935,469,568 B），从 Android `su -c dd` 写 darwin
+  （part1 + part2 seek=960），回读 md5 OK。
+- 验证（chain34 + cl78 + root35）：guest
+  `/usr/lib/libobjc-trampolines.dylib` = 99,168 B；`launch failed` 0 条、
+  `Library not loaded` 0 条；`Preferences`（Settings）、`PosterBoard`、
+  `WidgetRenderer_Default`、`Spotlight` 均正常运行，Settings 主界面显示
+  正常（设置项图标部分仍缺图标服务渲染，但可打开）。

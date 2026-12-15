@@ -1,0 +1,12 @@
+diff --git a/iokit/Kernel/AnnibaleGPU.cpp b/iokit/Kernel/AnnibaleGPU.cpp
+--- a/iokit/Kernel/AnnibaleGPU.cpp
++++ b/iokit/Kernel/AnnibaleGPU.cpp
+@@ -223,7 +223,7 @@
+ #define GPU_SUBMIT_BOS          8192
+ #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
+ #define GPU_ASK_AGAIN_US        200             /* while waiting for the core: how long between two looks at how far it is */
+-#define GPU_ASK_LONGEST_US      2000            /* ... and with its completion interrupt (gpu_irq): the longest sleep between two */
++#define GPU_ASK_LONGEST_US      300             /* ... and with its completion interrupt (gpu_irq): the longest sleep between two (the fence is one word of DRAM; the core does not raise the interrupt, so a 2 ms sleep was the wait's own delay) */
+ #define GPU_PUSH_AGAIN_MS       4               /* a surface is pushed out of the cache again for a submission this long after the last */
+ 
+ static IOLock * gGPULock;                       /* around everything that is the GPU's (annibale_gpu_...) */

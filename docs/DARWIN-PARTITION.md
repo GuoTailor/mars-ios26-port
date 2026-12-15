@@ -1981,3 +1981,41 @@ bootloader 已留下 `seq_start=0x21`、`enable=0x80000001`。`gpu_pdc=0` 跳过
   `Library not loaded` 0 条；`Preferences`（Settings）、`PosterBoard`、
   `WidgetRenderer_Default`、`Spotlight` 均正常运行，Settings 主界面显示
   正常（设置项图标部分仍缺图标服务渲染，但可打开）。
+
+## 50. 2026-12-15 动画卡顿/残影/割裂定位：CPU 844 MHz、写合并内存读回（ci-cpufreq / ci-fbperf / ci-gpuwait）
+
+用户反馈主屏动画卡顿、残影、割裂。逐项实测：
+
+1. **CPU 没有调频驱动，卡在 bootloader 留下的 844 MHz**。`annibale_input_init`
+   里没有任何 cpufreq 代码；guest 里编译 `cpubench2`（8 个依赖 add 链）实测
+   单线程 842 Mops/s；同一二进制在提频后 2684 Mops/s（X1 2.84 GHz）。
+   修复（`patches/ci-cpufreq.patch`）：`annibale_input.c` 增加
+   `annibale_cpufreq_raise()`，按 `lahaina.dtsi` `qcom,cpufreq-hw-epss`
+   （0x18591000/0x18592000/0x18593000，表 0x100 每行 4 字节，状态 0x320）
+   把三个域都写到频率表顶行，默认开（`cpufreq=0` 关闭）。实测日志：
+   `cpufreq: domain 0 ... row 12 -> 15 (1804 MHz)`（首次）、
+   `domain 1 ... 15 (2419 MHz)`、`domain 2 ... 18 (2841 MHz)`，读回一致。
+2. **帧缓冲写回时从 write-combined 面板内存读回**。`MiniFramebufferRows.inc`
+   的 `drawRows` 先把缩放行写进 `to`（`ml_io_map_unmappable` 的 VM_WIMG_WCOMB
+   映射），再 `memcpy(fShotBase, to, ...)` 读回整帧（10 MB/帧 uncached 读）；
+   P34 探针（`gProbe=1` 常开）也读面板内存并每帧打两行 IOLog。
+   修复（`patches/ci-fbperf.patch`）：有 `fShotBase` 时先缩放/写入
+   `fShotBase`（cacheable），再 `memcpy` 到面板内存；`unscaled` 路径同样从
+   源行直接写两处；`gProbe = 0`。全屏滑动时 driver 时间由 23–55 ms/帧降到
+   ~2–5 ms/帧。
+3. **GPU 完成中断从不触发**：`annibale_gpu_irq` 已 attach 但统计一直是
+   `0 completion interrupts`，`annibale_gpu_pause` 每轮睡满 2000 µs 才看一次
+   fence。修复（`patches/ci-gpuwait.patch`）：`GPU_ASK_LONGEST_US` 2000→300。
+   空闲等待 2.35 ms→0.25 ms。
+
+效果（cl80i/cl80j，磁盘根 root47，7 核）：解锁等动画窗口出现 60 fps
+（`from one frame to the next: 82 under 18 ms, half under 17 ms`）；
+`fb_filter=2 fb_threads=4` 时全屏滑动明显好转。仍存在：
+- 单缓冲（`fb_flip=0`）导致撕裂；`fb_flip=2` 的 DPU 代码是 SM8750 的
+  偏移，未在 SM8350 验证，不启用。
+- 全屏滑动时仍有约 60 ms 级 commit：`rwa_flush` 等 GPU fence，
+  `the GPU worked 6–8 ms`/提交、每提交约 2 次 `gpuWait`（6–10 ms 级）。
+- Settings 冷启动偶发被 FrontBoard watchdog 杀（`watchdog provision violated`）。
+
+当前 payload `cl80j` = `local-cpufreq3` 内核 + cmdline 追加
+`fb_filter=2 fb_threads=4`。

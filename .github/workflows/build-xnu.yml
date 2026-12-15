@@ -118,6 +118,9 @@ jobs:
           git apply -v "$GITHUB_WORKSPACE/patches/ci-varwrite.patch"
           git apply -v "$GITHUB_WORKSPACE/patches/ci-inbox.patch"
           git apply -v "$GITHUB_WORKSPACE/patches/ci-varfix.patch"
+          git apply -v "$GITHUB_WORKSPACE/patches/ci-cpufreq.patch"
+          git apply -v "$GITHUB_WORKSPACE/patches/ci-fbperf.patch"
+          git apply -v "$GITHUB_WORKSPACE/patches/ci-gpuwait.patch"
 
       - name: Provide private headers
         run: |

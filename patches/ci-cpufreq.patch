@@ -1,0 +1,79 @@
+diff --git a/bsd/dev/star/annibale_input.c b/bsd/dev/star/annibale_input.c
+--- a/bsd/dev/star/annibale_input.c
++++ b/bsd/dev/star/annibale_input.c
+@@ -8,6 +8,7 @@
+  * records; code inside backboardd reads them and synthesizes HID events.
+  */
+ #include <kern/clock.h>
++#include <pexpert/pexpert.h>
+ #include <kern/locks.h>
+ #include <libkern/libkern.h>
+ #include <miscfs/devfs/devfs.h>
+@@ -30,8 +31,59 @@
+ 
+ extern void annibale_adreno_init(void);
+ extern void annibale_goodix_init(void);
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern void IOLog(const char *format, ...) __printflike(1, 2);
+ 
+ /*
++ * The cores' clock: EPSS on the SM8350 (lahaina.dtsi qcom,cpufreq-hw-epss), three domains of
++ * 0x1000 at 0x18591000/0x18592000/0x18593000. A table of 40 rows at 0x100 (each word: clock
++ * source in [31:30], 0 = the 300 MHz alternate, else 19.2 MHz * [7:0]), and the row wanted at
++ * 0x320. The boot loader leaves the groups at a modest row and expects the OS to ask for more;
++ * without this the cores ran at ~844 MHz (842 Mops/s dependent add chain). Every domain is
++ * asked for its top row by default; cpufreq=0 leaves the cores alone. qcom,skip-enable-check
++ * in the device tree: the enable bit is not required for the write to take.
++ */
++static void
++annibale_cpufreq_raise(void)
++{
++	static const uint32_t base[3] = { 0x18591000u, 0x18592000u, 0x18593000u };
++	uint32_t on = 1;
++
++	(void) PE_parse_boot_argn("cpufreq", &on, sizeof(on));
++	if (!on) {
++		return;
++	}
++	for (unsigned d = 0; d < 3; d++) {
++		vm_offset_t b = ml_io_map(base[d], 0x1000);
++		uint32_t top = 0, top_khz = 0, was, en, now;
++
++		if (b == 0) {
++			IOLog("cpufreq: domain %u at %#x: cannot map\n", d, base[d]);
++			continue;
++		}
++		en = *(volatile uint32_t *)(b + 0x0);
++		for (uint32_t r = 0; r < 40; r++) {
++			uint32_t e = *(volatile uint32_t *)(b + 0x100 + 4 * r);
++			uint32_t khz = (e >> 30) ? 19200u * (e & 0xff) : 300000u;
++
++			if (r > 0 && khz <= top_khz) {
++				break;
++			}
++			top = r;
++			top_khz = khz;
++		}
++		was = *(volatile uint32_t *)(b + 0x320);
++		*(volatile uint32_t *)(b + 0x320) = top;
++		__builtin_arm_dsb(0xf);
++		delay_for_interval(20, NSEC_PER_MSEC);
++		now = *(volatile uint32_t *)(b + 0x320);
++		IOLog("cpufreq: domain %u at %#x: enable %#x, row %u -> %u (%u MHz), reads back %u\n", d, base[d], en,
++		    was, top, top_khz / 1000, now);
++	}
++}
++
++
++/*
+  * The touch driver's timing lines ("tl: ..."): tl: s (a swap handed over),
+  * tl: v (a frame drawn into the panel), tl: l (the panel latched a frame) and
+  * "milestone: first_frame".
+@@ -177,6 +229,7 @@
+ 		printf("annibale-touch: device ready\n");
+ 	}
+ 
++	annibale_cpufreq_raise();        /* EPSS: the top row for every group of cores (cpufreq=0 leaves them) */
+ 	annibale_goodix_init();          /* boot-arg touchscreen=1: the FTS touch screen */
+ 	annibale_adreno_init();
+ }

@@ -1593,5 +1593,8 @@ SpringBoard/backboardd/WindowServer → GPU/Metal → 首帧 → 触摸就绪）
   - 无 Misconfigured Device、无 `Invalid indicator name`、无 SILManager
     abort、无 `pac_emu`（PAC trap 0）；sbmetal 注册
     `MetalPluginName=AnnibaleMetal` 正常。
+- run202 结束后取回 rec202.bin（RWREC003，204,625,824 B，224 帧，
+  began=171.300290000 s）：帧 94–109（约 200.5–202.0 s）白苹果→黑→主屏，
+  帧 223（261.1 s）仍为主屏（dock + Search，无对话框）。
 - 结论：以 `mars31.hkub.gz`（iPhone 16e）为新默认 loader identity，
   `mars30.hkub.gz`（iPhone12,1）保留回退。

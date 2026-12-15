@@ -1598,3 +1598,94 @@ SpringBoard/backboardd/WindowServer → GPU/Metal → 首帧 → 触摸就绪）
   帧 223（261.1 s）仍为主屏（dock + Search，无对话框）。
 - 结论：以 `mars31.hkub.gz`（iPhone 16e）为新默认 loader identity，
   `mars30.hkub.gz`（iPhone12,1）保留回退。
+
+## 46. 2026-12-15 主机控制通道：实时截图、guest 命令、触摸注入（run203）
+
+目标：iOS 跑起来后主机（Claude/PC）在不重启 kernel 的情况下持续与
+guest 通讯——实时截图、在 guest 里执行命令/看输出，并能操作 UI。
+
+- **loader 邮箱（WSL hxu）**：`othercore.c` 的 `struct kernel_live`
+  在 `screen_geometry` 后增加 `magic5 / cmd_seq / cmd[120]` 与
+  `magic6 / inbox / inbox_size / inbox_len / inbox_seq`（magic5 =
+  `0x354556494c554e58`，magic6 = `0x364556494c554e58`），与内核
+  `osfmk/arm64/loader_return.c` 的 `struct loader_live` 布局一致。
+  `commands.c` 新增 `oem sh TEXT`：写入 `live->cmd` 并递增 `cmd_seq`；
+  kernel 侧 `loader_live_command()` 读回 `seq\nTEXT`。
+  `oem screenshot` 先按 `live->screen/screen_geometry` 校验并
+  `dc civac` 失效源行，再复制到 `out_buf + 32 MiB` 后作为 staged
+  数据（避免 get_staged 上传期间 U-Boot 再改写源缓冲）。
+- **U-Boot 状态行问题与影子帧缓冲**：U-Boot 的 `[oosexgang] host: …`
+  / `sending …` / `28%` 状态行直接画在面板内存（0xEA600000）上，
+  任何 host fastboot 命令都会弄脏 live 截图。内核
+  `MiniIOMobileFramebuffer` 在 `start()` 分配
+  `fRowBytes * fPanelHeight = 18,432,000 B` 物理连续缓冲
+  （`fShotBuffer/fShotBase/fShotPhys`），
+  `loader_live_screen()` 发布其物理地址；`drawRows()` 每画一行
+  （unscaled 写 `px0..px0+sw`，scaled 写 `cx0..cx1`）同步复制到影子，
+  bottom layer 被清空（锁屏休眠）时同步清零；`oem screenshot` 因此始终
+  读到干净的 1440×3200 面板内容（与 kernel recording 的
+  `ios26-home-screen-375x812.png` 一致）。
+- **内核 sysctl**（`bsd/dev/star/star_platform_stubs.c`）：
+  - `kern.annibale.cmd`（只读字符串）：`loader_live_command()` 返回
+    `"<seq>\n<text>"`；
+  - `kern.annibale.agent`（可写字符串）：把内容经 `IOLog("AGENT %s\n")`
+    写入内核日志环，host 用 `oem log`/`get_staged` 取回。
+- **guest 守护进程 `annagent`**（`userland/annagent.c`，镜像内
+  `/usr/libexec/annagent`，69,888 B，Mac `clang -target
+  arm64e-apple-ios16.0 -O2` 编译 + ad-hoc codesign + zeta 离线改写
+  platform 26，46 edits，cdhash `393138fc…`）；根镜像
+  `/System/Library/xpc/launchd.plist` 的 `LaunchDaemons` 字典加入
+  `/System/Library/LaunchDaemons/com.hakios.annagent.plist`
+  （`Label com.hakios.annagent`，`RunAtLoad/KeepAlive`；
+  同时安装同名 plist 文件）。旧的 plist 文件本身不足以启动，必须进
+  launchd 缓存字典。
+  每 200 ms 轮询 `kern.annibale.cmd`，以
+  `AGENT <seq> S start` / `O <line>` / `E rc=N` 帧回传输出（启动时
+  `AGENT 0 R annagent ready`）。内置命令：`ls [-l]`、`cat`、
+  `hexdump`、`echo`、`id`、`uname`、`stat`、`sysctl`、`ps`、`df`、
+  `exec PROGRAM ARGS…`，以及触摸/按键注入
+  `tap X Y [ms]`、`swipe X1 Y1 X2 Y2 [steps] [step-ms]`、
+  `button 1|2|3|4 [ms]`（1 侧键/电源、2 音量+、3 音量−、4 Home）、
+  `down/move/up X Y`；坐标是逻辑显示 1125×2436 像素，写
+  `/dev/annibale-touch` 结构体 `struct annibale_touch`。
+- **host 工具 `tools/iosctl.py`**：
+  - `iosctl.py sh "CMD"`：校验 ≤118 B，`oem sh CMD` 通过邮箱下发，
+    轮询 `oem log` 解析最后一个 `AGENT 0 R annagent ready` 之后的
+    AGENT 帧，打印 `O` 行并返回 guest rc（`set -e` 可用）；
+  - `iosctl.py shot out.png`：`oem screenshot` + `getvar screen` +
+    `get_staged` + `tools/fb2png.py`；若拿到全零帧
+    （屏幕休眠）自动执行 `button 1` + 底部上滑解锁后重拍；
+  - `iosctl.py log [pattern]`、`iosctl.py stop`。
+- **run203（chain33 = `out/mars33.hkub.gz` 46,046 B，payload
+  `payload-ios26cl72.bin` 12,340,640 B，内核本地 Mac
+  `local-9f16058`，sha256 `9f16058c4470ee35…`，root45 7,645,552,640 B，
+  part1 md5 `a0c3b2c4…`，part2 md5 `7f793a5d…`）**：
+  - 13:31:38 `oem run`，`milestone: first_frame at 175.188 s`；
+    `EXECDBG: loading /usr/libexec/annagent … ncmds 19`，
+    `AGENT 0 R annagent ready`；
+  - 实测 `sh "id"` → `uid=0 euid=0 gid=0 egid=0 pid=83`；
+    `ps`（289 进程）、`df`、`ls /`、`cat`、`stat`、
+    `sysctl hw.memsize` → `8320450560 (0x1eff00000)`、
+    `exec /usr/bin/vm_stat` 正常返回 rc=0，错误命令返回 `(rc=1)`；
+  - live 截图：`button 1` 后 `shot` 得 1440×3200 锁屏
+    （`docs/shots/ios26-live-lock-screen-1440x3200.png`，75,867 B），
+    上滑解锁后 `shot` 得主屏
+    （`docs/shots/ios26-live-home-screen-1440x3200.png`，45,639 B），
+    无 `[oosexgang]` 文本，画面与 kernel recording 主屏一致；
+  - UI 操作：`swipe 562 2350 562 600 12 8` 解锁；
+    `tap 562 2064`（Search）触发加载 spinner，
+    证明 `/dev/annibale-touch` 注入到达 SpringBoard；
+    锁屏约 10 s 休眠、主屏约 60 s 自动休眠，`iosctl.py shot` 自动
+    休眠唤醒复测通过（全零帧 → button 1 + swipe → 主屏）；
+  - `kern.annibale.cmd` 序号每次 loader 重启从 1 开始，而 loader 日志
+    环保留旧 run 的 AGENT 行，`iosctl.py` 通过只解析最后一次
+    `AGENT 0 R annagent ready` 之后的内容隔离旧 run。
+- 代码变更（mars-ios26-port）：新增 `patches/ci-agent.patch`
+  （loader_return.c、MiniIOMobileFramebuffer.cpp、
+  MiniFramebufferRows.inc、star_platform_stubs.c）、
+  `.github/workflows/build-xnu.yml` 应用该 patch、
+  `userland/annagent.c`、`tools/iosctl.py`；Mac `sync_star.sh` 的
+  copy 列表加入 `iokit/Kernel/MiniFramebufferRows.inc`。
+- 未做/后续：`oem sh` 邮箱目前 cmd[120]，每次命令需串行；
+  网络通道（USB/网络双向）与文件上传尚未加；SpringBoard 自动锁屏
+  可在 guest 偏好里关闭以免 host 每次唤醒。

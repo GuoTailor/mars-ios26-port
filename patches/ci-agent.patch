@@ -1,0 +1,214 @@
+diff --git a/bsd/dev/star/star_platform_stubs.c b/bsd/dev/star/star_platform_stubs.c
+index 00f3dbe..62b9013 100644
+--- a/bsd/dev/star/star_platform_stubs.c
++++ b/bsd/dev/star/star_platform_stubs.c
+@@ -119,6 +119,72 @@ SYSCTL_PROC(_kern_annibale, OID_AUTO, say,
+     NULL, 0, star_say_sysctl, "A",
+     "a line for the kernel log, from any process");
+ 
++/*
++ * kern.annibale.cmd: the last command the host sent through the loader ("oem sh TEXT"),
++ * as "SEQ\nTEXT" (loader_return.c loader_live_command). Polled by the annagent daemon.
++ */
++extern uint64_t loader_live_command(char *text, size_t size);
++
++static int
++star_cmd_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
++    struct sysctl_req *req)
++{
++	char text[128], out[160];
++	uint64_t seq;
++	int length;
++
++	if (req->newptr != USER_ADDR_NULL) {
++		return EPERM;
++	}
++	seq = loader_live_command(text, sizeof(text));
++	length = snprintf(out, sizeof(out), "%llu\n%s", (unsigned long long)seq, text);
++	if (length < 0) {
++		return EINVAL;
++	}
++	if (length >= (int)sizeof(out)) {
++		length = (int)sizeof(out) - 1;
++	}
++	return SYSCTL_OUT(req, out, length + 1);
++}
++
++SYSCTL_PROC(_kern_annibale, OID_AUTO, cmd,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 0, star_cmd_sysctl, "A",
++    "host command from the loader: seq, newline, text");
++
++/*
++ * kern.annibale.agent: a line from the annagent daemon into the kernel log, framed as
++ * "AGENT <text>" for the host to read through "oem log".
++ */
++static int
++star_agent_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
++    struct sysctl_req *req)
++{
++	char text[256];
++	size_t length;
++	int error;
++
++	if (req->newptr == USER_ADDR_NULL) {
++		return 0;
++	}
++	length = req->newlen < sizeof(text) - 1 ? (size_t)req->newlen : sizeof(text) - 1;
++	error = SYSCTL_IN(req, text, length);
++	if (error != 0) {
++		return error;
++	}
++	text[length] = '\0';
++	while (length > 0 && (text[length - 1] == '\n' || text[length - 1] == '\0')) {
++		text[--length] = '\0';
++	}
++	IOLog("AGENT %s\n", text);
++	return 0;
++}
++
++SYSCTL_PROC(_kern_annibale, OID_AUTO, agent,
++    CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 0, star_agent_sysctl, "A",
++    "a framed line from annagent for the host");
++
+ /*
+  * kern.annibale.env: the words PROCESS:NAME=VALUE that the userland driver reads at load
+  * (tools/userland-driver/annibalemetal_diag.inc rw_runtime_env) and puts into its own
+diff --git a/iokit/Kernel/MiniFramebufferRows.inc b/iokit/Kernel/MiniFramebufferRows.inc
+index e80e9ec..f79a7fe 100644
+--- a/iokit/Kernel/MiniFramebufferRows.inc
++++ b/iokit/Kernel/MiniFramebufferRows.inc
+@@ -57,6 +57,9 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
+ 			}
+ 			/* not scaled at all */
+ 			memcpy(to + px0, pixels + (size_t) (sy + r) * stride + (size_t) sx * 4, (size_t) sw * 4);
++			if (fShotBase != NULL) {
++				memcpy(fShotBase + (size_t) y * fRowBytes + (size_t) px0 * 4, to + px0, (size_t) sw * 4);
++			}
+ 			continue;
+ 		}
+ 		if (filter) {
+@@ -112,6 +115,9 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
+ 				to[x] = from[fColumn[x]];
+ 			}
+ 		}
++		if (fShotBase != NULL && cx1 > cx0) {
++			memcpy(fShotBase + (size_t) y * fRowBytes + (size_t) cx0 * 4, to + cx0, (size_t) (cx1 - cx0) * 4);
++		}
+ 	}
+ }
+ 
+diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+index 3dd1f41..f753edc 100644
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -258,6 +258,7 @@ struct rec_frame {
+ };
+ 
+ extern "C" uint64_t loader_recording[3];        /* { physical address, bytes, kernel address }: osfmk/arm64/loader_return.c */
++extern "C" void loader_live_screen(uint64_t physical, uint32_t width, uint32_t height, uint32_t stride);
+ 
+ static uint32_t
+ swapWord(const uint8_t * swap, unsigned offset)
+@@ -280,6 +281,11 @@ public:
+ 	IOLock *        fLock;
+ 	uint8_t *       fBase;                  /* where frames are drawn: the boot framebuffer, or the buffer off screen (fb_flip) */
+ 	uint32_t        fPanelWidth, fPanelHeight, fRowBytes;
++	/* Clean copy of the panel, kept as rows are drawn: U-Boot's fastboot status lines go into the
++	 * panel's own memory while the host talks to it, which would otherwise show in live screenshots. */
++	IOBufferMemoryDescriptor * fShotBuffer;
++	uint8_t *       fShotBase;
++	uint64_t        fShotPhys;
+ 	uint32_t        fWidth, fHeight;        /* the display as user space sees it */
+ 	MiniIOSurface * fDefaultSurface;
+ 	uint32_t        fSwapID;
+@@ -518,6 +524,17 @@ IOMobileFramebuffer::start(IOService * provider)
+ 	flip_start(vinfo.v_physaddr, fBase, fRowBytes * fPanelHeight, fPanelHeight);
+ 	fWidth = gFBWidth ? gFBWidth : fPanelWidth;
+ 	fHeight = gFBHeight ? gFBHeight : fPanelHeight;
++	fShotBuffer = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, (mach_vm_size_t) fRowBytes * fPanelHeight, ~0ULL);
++	fShotBase = NULL;
++	fShotPhys = 0;
++	if (fShotBuffer != NULL && fShotBuffer->getBytesNoCopy() != NULL) {
++		fShotBase = (uint8_t *) fShotBuffer->getBytesNoCopy();
++		fShotPhys = fShotBuffer->getPhysicalSegment(0, NULL);
++		bzero(fShotBase, (size_t) fRowBytes * fPanelHeight);
++	}
++	loader_live_screen(fShotBase != NULL && fShotPhys != 0 ? fShotPhys : vinfo.v_physaddr,
++	    fPanelWidth, fPanelHeight, fRowBytes);
+ 	if (gFBScale != 0 && gFBScale != kFBDefaultScale) {
+ 		static const char * const places[][2] = { { "/chosen", "display-scale" }, { "/product", "artwork-scale-factor" } };
+ 		uint32_t scale = gFBScale;
+@@ -982,6 +999,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 				    swapWord(swap, SWAP_ID));
+ 				for (uint32_t y = 0; y < fPanelHeight; y++) {
+ 					bzero(fBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4);
++					if (fShotBase != NULL) {
++						bzero(fShotBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4);
++					}
+ 				}
+ 				flip_whole();
+ 				fAllChangedSeq = ++fRowSeq;
+diff --git a/osfmk/arm64/loader_return.c b/osfmk/arm64/loader_return.c
+index c9969ab..94315c3 100644
+--- a/osfmk/arm64/loader_return.c
++++ b/osfmk/arm64/loader_return.c
+@@ -98,10 +98,16 @@ struct loader_live {
+ 	volatile uint64_t stop;         /* the loader's to write: the host has asked for the run to end */
+ 	uint64_t magic2;                /* "XNULIVE2": what follows is there (a loader may meet an older kernel) */
+ 	const uint64_t *sound;          /* loader_sound: the same for a recording of the sound */
+-	uint64_t magic3;                /* "XNULIVE3": the command mailbox follows */
++	uint64_t crumb;                 /* the last loader_checkpoint(n) the kernel passed */
++	uint64_t magic3;                /* "XNULIVE3": the screen fields follow (hxu loader's kernel_live layout) */
++	uint64_t screen;                /* physical address of the frame on the panel (0: none) */
++	uint64_t magic4;                /* "XNULIVE4": what follows is there */
++	volatile uint64_t screen_seq;   /* odd while the kernel changes screen/screen_geometry */
++	volatile uint64_t screen_geometry; /* width | height << 16 | bytes per row << 32 */
++	uint64_t magic5;                /* "XNULIVE5": the command mailbox follows */
+ 	volatile uint64_t cmd_seq;      /* the loader's to write, after cmd: a new command is in cmd */
+ 	volatile char cmd[120];         /* the loader's to write: "oem sh TEXT" from the host, NUL-terminated */
+-	uint64_t magic4;                /* "XNULIVE4": the inbox follows */
++	uint64_t magic6;                /* "XNULIVE6": the inbox follows */
+ 	char *inbox;                    /* where the loader puts a file the host pushes ("oem push") */
+ 	uint64_t inbox_size;            /* how many bytes it holds */
+ 	volatile uint64_t inbox_len;    /* the loader's to write: the length of the last file */
+@@ -391,9 +397,28 @@ struct loader_live loader_live = {
+ 	.recording = loader_recording,
+ 	.magic2 = 0x324556494c554e58ULL, .sound = loader_sound,
+ 	.magic3 = 0x334556494c554e58ULL,
+-	.magic4 = 0x344556494c554e58ULL, .inbox = loader_inbox, .inbox_size = LOADER_INBOX_SIZE,
++	.magic4 = 0x344556494c554e58ULL,
++	.magic5 = 0x354556494c554e58ULL,
++	.magic6 = 0x364556494c554e58ULL, .inbox = loader_inbox, .inbox_size = LOADER_INBOX_SIZE,
+ };
+ 
++/* The frame on the panel, for "oem screenshot" while the kernel runs (raw BGRA at physical). */
++void
++loader_live_screen(uint64_t physical, uint32_t width, uint32_t height, uint32_t stride)
++{
++	uint64_t geometry = (uint64_t)width | ((uint64_t)height << 16) | ((uint64_t)stride << 32);
++
++	if (loader_live.screen == physical && loader_live.screen_geometry == geometry) {
++		return;
++	}
++	loader_live.screen_seq++;
++	__asm__ volatile ("dmb ish" ::: "memory");
++	loader_live.screen = physical;
++	loader_live.screen_geometry = geometry;
++	__asm__ volatile ("dmb ish" ::: "memory");
++	loader_live.screen_seq++;
++}
++
+ /* The last file the host pushed and its sequence number, 0 before the first. */
+ uint64_t
+ loader_live_inbox(const char **data, uint64_t *len)
+@@ -630,6 +655,7 @@ loader_return(void)
+ void
+ loader_checkpoint(uint64_t n)
+ {
++	loader_live.crumb = n;
+ 	if (loader_stub_slot[2] == n) {
+ 		loader_jump(2, n);
+ 	}

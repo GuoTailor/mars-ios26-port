@@ -1556,3 +1556,42 @@ SpringBoard/backboardd/WindowServer → GPU/Metal → 首帧 → 触摸就绪）
    rec201.bin（RWREC003，267,657,876 B，293 帧），帧中主屏（dock +
    Search，无对话框）确认；run201 全部快照（snap 1–799）无任何
    `pac_emu` / `pac: traps=` 行。
+
+## 45. 2026-12-15 loader identity 换 iPhone 16e（iPhone17,5 / V59AP）
+
+- iPhone 16e 是 iOS 26.5.2 支持的最新无 Exclaves 机型：
+  `iPhone17,5`，board `V59AP`，platform `t8140`（A18）。
+- 取 `iPhone17,5_26.5.2_23F84_Restore.ipsw`
+  （`140-26559/1BB7BFFB-0CF4-4884-8CC5-9379EAE49F35`）的
+  `Firmware/all_flash/DeviceTree.v59ap.im4p`（61,571 B，Range 只读）→
+  `im4p.py` + `lzfse -decode` 得 321,968 B 设备树 → `mkidentity.py` 生成
+  `identity-v59ap.h`：
+  - `IDENTITY_PLATFORM_NAME "t8140"`，屏幕 1170×2532@3；
+  - `has-exclaves = 0`、`exclaves-enabled = 0`；
+  - 属性较 n104 多 `oled-display`、`usb-c-smc-pwr`、`carplay-2`、
+    `collision-sos`、`external-hdr`、`high-bandwidth-radio`、
+    `hme-in-arkit`、`hme-refresh-rate`、`ringer-button-location`、
+    `supports-burnin-mitigation`、`supports-lotx`、
+    `supports-personal-translator`、`supports-recoveryos` 等，
+    少 `disablemigration`、`supports-on-device-siri`。
+- 重编 hxu loader：
+  `LOADER_IDENTITY=…/identity-v59ap.h LOADER_CC=clang-15 LOADER_LINK=lld-link-15 bash arch/arm64/boot/build.sh`
+  → loader.efi 96,256 B → `out/mars31.hkub.gz`（45,932 B）；
+  `out/mars30.hkub.gz`（iPhone12,1 / N104AP）保留为回退。
+- tree-build 的 `EventTimingProfiles` 增加 `V59.Default.plist`、
+  `V59.Touch.plist`（复制 N104）；此时 tree-build 也含 `lskdP7d`
+  改写版（全部 14 个原失败镜像均离线改写），重建 root45 写回 darwin。
+- run202（chain31 + payload cl70，`loader_return_after=120` 短测，
+  `annibale_touch_replay=2`）：
+  - `GenericARMPE: platform "V59AP"`、`libignition hardware target: v59ap`；
+  - `milestone: first_frame at 171.300 s`；StartWindowServer
+    `initial main screen size:{1125, 2436} scale:3`（与旧 identity 相同）；
+  - 触摸 replay 9 轮（126 written，0 failed）→
+    `unlockedEnvironmentMode: home-screen`；
+  - `Event Timing Profile for Touch: ok`（`V59.Touch.plist`；
+    `V59.Pencil.plist` not found 同旧 identity 的 Pencil 提示）；
+  - 无 Misconfigured Device、无 `Invalid indicator name`、无 SILManager
+    abort、无 `pac_emu`（PAC trap 0）；sbmetal 注册
+    `MetalPluginName=AnnibaleMetal` 正常。
+- 结论：以 `mars31.hkub.gz`（iPhone 16e）为新默认 loader identity，
+  `mars30.hkub.gz`（iPhone12,1）保留回退。

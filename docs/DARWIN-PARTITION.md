@@ -1902,3 +1902,60 @@ FairPlay/StoreKit 注入）——并让 `/private/var` 跨重启保留。
 - USB 在多次大帧 `get_staged` 后偶发 wedge（error 31）；用 PowerShell
   `Get-PnpDevice ... 'VID_18D1' | Disable-PnpDevice/Enable-PnpDevice`
   复位后即可恢复，loader 与内核都继续运行。
+
+## 48. 2026-12-15 8 核 CPU 与 840 MHz 失败定位（run207–run214）
+
+### 48.1 8 核 CPU
+
+- loader 的 `oem run` 在 payload cmdline 带 `cpus=8 bootcpu=7` 时把 7 个核交给
+  内核（loader 自己占着 core 0）：`GenericARMPE: 7 of 7 processors are running`，
+  `sysctl hw.ncpu` = 7；8 个物理核中 kernel 可用 7 个，当前 loader 下 7 是上限。
+- payload `cl78`（local-varfix 内核，`cpus=8 bootcpu=7`，GPU 钉 778）：
+  锁屏渲染正常，触摸滑动解锁到主屏，7/7 进程活跃，无 panic/crash。
+- star 参考实现的 `small_cores_after=28` 延迟在本移植是死代码：
+  `l2_access_penalty` 未从 loader 设备树 `small-core` 属性填充，7 个核同时启动。
+
+### 48.2 840 MHz 失败定位
+
+结论：不是 11 Pro 过热烧硬件/PMIC 损坏，也不是 840 这一档本身；是**动态降频**
+（`star_gpu_speed_tick()` 在空闲 500 ms 后下一次提交前发 HFI_GX_BW_PERF_VOTE）
+在磁盘根（`rootdev=disk1s1`）用户态负载下切到低 OPP 时，GMU 回复 ACK 后 GPU
+core 卡死（competing core 停止，RBBM_STATUS 变、cp fault 0、SMMU 正常），
+不是热积累。
+
+实测（均 local-varfix 内核，8 核，磁盘根，除注明外 `gpu_pdc` 默认 1）：
+
+| 配置 | 结果 |
+|---|---|
+| 钉 840（`adreno_speed=10 adreno_speed_floor=10`） | 稳定，420+ 提交 |
+| 钉 540（`speed=5 floor=5`） | 稳定，提交 242 done（t61） |
+| 840→778 / 738 / 676 | 正常（各 1 次换频，长跑） |
+| 840→608（floor=6） | 挂：submission 23 OUTSTANDING `status 0xef95e7` |
+| 840→608 + `gpu_pdc=0` | 正常：`speed is now 608 MHz`，提交 51 done，t49+（90 s 窗口） |
+| 840→540（floor=5） | 挂：submission 6 OUTSTANDING `status 0xc10de5` |
+| 840→540 + `gpu_pdc=0` | 仍挂：同样 submission 6 `0xc10de5` |
+| 778→540（floor=5） | 挂：submission 6 `0xd70505` |
+| 540→315（floor=1） | 挂：submission 22/24/27 OUTSTANDING；投票后 5 ms 延迟无效 |
+| 840→315（无 floor） | t12 左右整机回 Android |
+
+对照实验（定位变量）：
+
+- 同一 local-varfix 内核 + 旧 cmdline/root35（`rootdev=md0`，v4m 旧 root 镜像）：
+  540→315 正常（旧 91b06d2 payload `cd` 与当前内核 `cl79y` 都跑到 t155，
+  submission 7 done；315 下 Q6 13783 words 重帧也完成）。
+- 同一磁盘根 + `cpus=4`：仍挂（submission 24），排除 CPU 核数。
+- 当前 cmdline 用 `rootdev=md0` 配旧 root35：正常（含 touch/ufs/8 核参数）。
+- 钉 315（`speed=1 floor=1`）磁盘根启动：step 17 初始速度投票 GMU 不回复
+  （`fw_init_result 0x100` 即 GMU_STARTED，不是失败位）；GPU 未起，系统继续软件渲染。
+- `gpu_acd=1`（HFI ACD 表 + feature ctrl 在 CORE_FW_START 之前）：表/特性被
+  GMU 接受，但随后 speed vote 不回复，同 fw_init_result 0x100，不可用。
+
+PDC 说明：步骤 16 原本写 `PDC_GPU_SEQ_START_ADDR=0`、`PDC_GPU_ENABLE=0x80000001`；
+bootloader 已留下 `seq_start=0x21`、`enable=0x80000001`。`gpu_pdc=0` 跳过写，
+保留 bootloader 的 0x21；它修好了 840→608，但不修 840→540，故 PDC 序列不是唯一
+原因。当前建议：840 若启用动态，只下到 floor=6（608）并加 `gpu_pdc=0`；仓库默认
+仍保持钉 778（`adreno_speed=9 adreno_speed_floor=9`）。
+
+后续线索：挂死依赖根文件系统/用户态（磁盘根 vs 旧 root35 的负载或命令提交时序），
+下一步对比磁盘根用户态 GPU 驱动/提交序列与旧 root35 的差异，并查 GMU 切低 OPP
+（SVS_L1 及以下）与 AOSS/PDC、ACD 的交互。

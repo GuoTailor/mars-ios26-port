@@ -1552,3 +1552,7 @@ SpringBoard/backboardd/WindowServer → GPU/Metal → 首帧 → 触摸就绪）
    PAC trap 从 run200 的 10,747,904 次（最后一次计数）降为 0**。至此静态改写覆盖率与
    hackios pacstrip 一致（实际启动的 arm64e 镜像全部为普通 arm64），
    运行时兜底指令集与 hackios a64emu 一致。
+   run201 跑满 1800 s，`loader_return_after expired` 正常返回，取回
+   rec201.bin（RWREC003，267,657,876 B，293 帧），帧中主屏（dock +
+   Search，无对话框）确认；run201 全部快照（snap 1–799）无任何
+   `pac_emu` / `pac: traps=` 行。

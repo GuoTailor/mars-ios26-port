@@ -38,7 +38,7 @@
 
 mars-ios26-port 是 Xiaomi 11 Pro（`mars`，Qualcomm SM8350 / Snapdragon 888）的 **iOS 26 / XNU 移植工作区**。目标是在不刷写现有 Android 分区的前提下，把 XNU 内核（xnu-12377.121.6，对应 iOS 26.5.2 / 23F84）和 iOS 26 用户态送进手机，直到 SpringBoard、backboardd、WindowServer 与 Metal 渲染链路在实机上工作。
 
-当前状态（2026-12-15）：**磁盘根启动到达 iOS 26 锁屏**。内核自带 UFS 控制器（QMP v5 PHY → UniPro → UTRL → SCSI 设备初始化 → GPT），从 `darwin` 分区挂根；`ufs_hs=3` 把链路切到 **HS-G3 rate B、双 lane**。root mount 后约 17 s 完成 boot tasks，SpringBoard / backboardd / WindowServer / SystemShell 全部起来，`milestone: first_frame`（约 171 s），随后进入锁屏（`lockScreenVisible: 1`、`Swipe up to open`，见 `docs/shots/ios26-lock-screen-375x812.png`）。用户态走离线 PAC 消除（UniXNU-zeta 改写工具，PAC trap 2.5 亿 → 26 万）；QuartzCore 的 SILManager 失败路径在缓存里改为返回 NULL，loader identity 换成无 exclaves 的 iPhone12,1 以避开 `CASecureIndicatorLayerInvalidName`，root 补回 `/usr/share/langid/langid.inv`。GPU 固件从 staged ramdisk 的 APFS（`/dev/md0`）加载，AnnibaleMetal 完成 Metal 管线预热；触摸驱动 `touch screen ready`。逐日记录见 [`docs/DARWIN-PARTITION.md`](docs/DARWIN-PARTITION.md) §29–42。
+当前状态（2026-12-15）：**磁盘根启动到达锁屏并解锁到 iOS 26 主屏**。内核自带 UFS 控制器（QMP v5 PHY → UniPro → UTRL → SCSI 设备初始化 → GPT），从 `darwin` 分区挂根；`ufs_hs=3` 把链路切到 **HS-G3 rate B、双 lane**。root mount 后约 17 s 完成 boot tasks，SpringBoard / backboardd / WindowServer / SystemShell 全部起来，`milestone: first_frame`，随后进入锁屏（`lockScreenVisible: 1`，见 `docs/shots/ios26-lock-screen-375x812.png`）；触摸回放（`annibale_touch_replay=2`）底部上滑 9 次，`unlockedEnvironmentMode: home-screen`，到达主屏（dock + Search，见 `docs/shots/ios26-home-screen-375x812.png`，run200 确认无 Misconfigured Device 对话框）。用户态走离线 PAC 消除（UniXNU-zeta 改写工具：2242 个树镜像 + dyld 缓存 + 补齐 13 个本地/未在 trust cache 的镜像，lskdP7d 也已离线降级；内核 `pac_emu` 补齐 RCPC2/FJCVTZS/SB，与 hackios a64emu 同集）；run201 PAC trap 由 run200 的 1074 万次降为 **0**。QuartzCore 的 SILManager 失败路径在缓存里改为返回 NULL，loader identity 换成无 exclaves 的 iPhone12,1 以避开 `CASecureIndicatorLayerInvalidName`，root 补回 `/usr/share/langid/langid.inv` 与 N104 EventTimingProfiles。GPU 固件从 staged ramdisk 的 APFS（`/dev/md0`）加载，AnnibaleMetal 完成 Metal 管线预热；触摸驱动 `touch screen ready`。逐日记录见 [`docs/DARWIN-PARTITION.md`](docs/DARWIN-PARTITION.md) §29–44。
 
 **它不是**：不是刷机包，不是越狱工具，不是 iOS 模拟器，也不提供任何 Apple 版权文件。它是一张研究用的试验台。
 
@@ -76,9 +76,9 @@ mars 与小米 11 Ultra（`star`）硬件几乎同板：SM8350、Adreno 660、UF
 | 内核 | 已实机验证 | XNU 12377.121.6，4 KiB 内核页，arm64 内核 + arm64e 用户态（`osfmk/arm64/sleh.c` 软件模拟 PAC）；本机 Mac 为主构建线，GitHub Actions 为手动备份，stage-8 kalloc 闸门通过 |
 | UFS（内核自带） | 已实机验证（只读） | QMP v5 PHY（`0x1d87000`）→ UniPro → UTRL → SCSI 设备初始化 → GPT；根为 darwin 的 `disk1s1`；`ufs_hs=3` 默认 HS-G3 rate B / 2 lanes，单条命令从约 140 ms 降到毫秒级；单槽 256 KiB 窗口 |
 | 显示 | 已实机验证 | MiniIOMobileFramebuffer，面板 1440×3200，surface 1125×2436 BGRA；`milestone: first_frame` 后持续换帧 |
-| 系统壳 | 已实机验证 | root mount 后约 17 s 完成 boot tasks，约 30 s 内 SpringBoard / backboardd / WindowServer / SystemShell 就位；约 200 s 进入锁屏（run194/196） |
+| 系统壳 | 已实机验证 | root mount 后约 17 s 完成 boot tasks，约 30 s 内 SpringBoard / backboardd / WindowServer / SystemShell 就位；随后进入锁屏并解锁到主屏（run194–201） |
 | GPU | 已实机验证 | Adreno 660（驱动日志报 speed bin 0 为 `an Adreno 642L`）；固件从 staged APFS 的 `/dev/md0` 载入，GMU 计数 19.2 MHz，AnnibaleMetal 由 backboardd/SpringBoard 载入，Metal 管线预热 0.27 s；840 MHz 不稳，钉 778 MHz（`adreno_speed=9`） |
-| 触摸 | 部分可用 | FocalTech FTM5 / STM FTS K2（SPI）；内核 `goodix: stm touch screen ready`，用户态 `libannibale-touch` 注入虚拟内置触摸屏；磁盘根线的实际触摸事件与手势待手指验证 |
+| 触摸 | 已实机验证（回放） | FocalTech FTM5 / STM FTS K2（SPI）；内核 `goodix: stm touch screen ready`，用户态 `libannibale-touch` 注入虚拟内置触摸屏；磁盘根线用 `/dev/annibale-touch` 回放 9 次底部上滑完成解锁到主屏（run199–201），手指实触待验证 |
 | `/private/var` | 部分可用 | ramfs 可写但易失；lsd 数据库与 containers 每次启动重建 |
 | Wi-Fi | 未开始 | QCA6490（PCIe）；本移植无 Wi-Fi 栈。hackios-mars 的 ath11k bring-up 停在第 22 阶段：厂商 board data 约 58 KB，radio 每次启动最多接收 4 条 6,144 字节消息 |
 | 音频 | 未开始 | CS35L41 双 I2C 功放 + TERT_MI2S；无驱动，未在 mars 上验证 |
@@ -225,9 +225,9 @@ adb shell getprop sys.boot_completed   # 应为 1
 
 - **loader USB 卡死（run182）**：停止 run181 时 `oem stop` 连续失败，随后 `fastboot stage` 报 `AdbWriteEndpointSync failed`；主机侧 PnP 复位后设备从 USB 总线消失（`fastboot devices`/`adb devices` 均空），需要按电源键重启或物理重插。因此 `star_bench` 基准与截图复验（run183）还没跑；恢复后要重走 `mars-boot-v4m → mars28 → hakios → loader` 全链。
 - **`/private/var` 持久化**：ramfs 易失，lsd 首次建库与 containers 每次启动重建，是启动慢的主因。内核 standalone UFS 目前只读（`ufs_write` 一律 EROFS）；下一步把写路径与 darwin 尾部的数据区（PWM 线已有的 `ufs_write=1` 设计）接到 standalone 控制器。
-- **触摸**：内核 `touch screen ready`、用户态注入库在 RAM 启动线做过端到端验证；磁盘根线还只有 ready，实际点按、拖动与 Home/多任务手势待实机手指验证。
+- **触摸**：内核 `touch screen ready`、用户态注入库已通过 `/dev/annibale-touch` 回放 9 次上滑在磁盘根线解锁到主屏（run199–201）；实际手指点按、拖动与 Home/多任务手势仍待验证。
 - **GPU 频率**：840 MHz 在空闲数秒后的下一次提交必死（与命令流无关），778 MHz 正常，当前用 `adreno_speed=9` 钉频；需要补频率/电压表或在空闲时降档。
-- **首帧之后**：首个画面与 Metal 管线已就位，锁屏、Setup Assistant 与实际交互尚未验证。
+- **首帧之后**：首个画面、锁屏、主屏（回放上滑解锁）与 Metal 管线已就位；Setup Assistant、真实手指交互与更完整的系统功能尚未验证。
 - **UFS 组读**：4 槽组读按 ShengUfs 的 task tag 规则（entry 2i / tag 2i / 门铃 `0x55`）自检通过，但一组 4×256 KiB 实测约 1.31 s，比单槽慢，默认关闭（`ufs_group=1` 才启用）。
 - **Wi-Fi（未开始）**：QCA6490（PCIe）。hackios-mars 的 ath11k bring-up 停在第 22 阶段——厂商 board data 约 58 KB，超过 radio 每次启动 4 条 6,144 字节消息的上限；接入前先要解决 board data 下发。
 - **音频（未开始）**：CS35L41 双 I2C 功放 + TERT_MI2S，本移植还没有驱动。

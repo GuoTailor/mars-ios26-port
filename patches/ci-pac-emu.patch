@@ -1,0 +1,191 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index c2ef4d6..b0ad6fc 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -42,6 +42,7 @@
+ #include <kern/clock.h>
+ #include <kern/debug.h>
+ #include <kern/exc_guard.h>
++#include <kern/misc_protos.h>
+ #include <kern/restartable.h>
+ #include <kern/socd_client.h>
+ #include <kern/task.h>
+@@ -1231,9 +1232,16 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+  *   0xd71f/3f/61f/63f    BRAA/BRAB/BLRAA/BLRAB + Z forms (mask 0xfffffc00)
+  *   0xd65f0bff/0fff      RETAA / RETAB
+  *   0xf8200400           LDRAA/LDRAB (mask 0xff200400), imm10 = S:imm9
++ *   0x19000000           LDAPUR / STLUR (mask 0x3f200c00, RCPC2)
++ *   0x1e7e0000           FJCVTZS (mask 0xfffffc00, JSCVT)
++ *   0xd50330ff           SB
+  * HINT-space instructions (PACIASP/PACIBSP/AUTIASP/.../XPACLRI) are NOPs on
+  * this CPU and never reach this handler.
+  *
++ * The RCPC2, FJCVTZS and SB emulations follow the arm64e userland's use of
++ * instructions ARMv8.2 does not define (same set as hackios-xnu-kernel's
++ * a64emu.c).
++ *
+  * Boot-arg pac_emu=0 disables the emulation for A/B comparison.
+  */
+ static int      pac_emu_enabled = -1;
+@@ -1418,6 +1426,82 @@ pac_emu_set_reg(arm_saved_state64_t *ss, unsigned int n, uint64_t v)
+ 	}
+ }
+ 
++/*
++ * Emulated user accesses for LDAPUR/STLUR (RCPC2).  A 4- or 8-byte access at
++ * an address aligned to its size is one atomic access, as the instruction's
++ * own would be: copyin()/copyout() go a byte at a time under 16 bytes, and
++ * another thread could see, or make, a half-old half-new value.
++ */
++static int
++pac_emu_user_load(user_addr_t address, uint64_t *value, unsigned int size)
++{
++	uint32_t word;
++	int error;
++
++	if (size == 8 && (address & 7) == 0) {
++		return copyin_atomic64(address, value);
++	}
++	if ((size == 4 && (address & 3) == 0) || (size == 2 && (address & 1) == 0)) {
++		error = copyin_atomic32(address & ~(user_addr_t)3, &word);
++		if (error == 0) {
++			*value = (size == 4) ? (uint64_t)word :
++			    (uint64_t)((word >> ((address & 2) * 8)) & 0xffffu);
++		}
++		return error;
++	}
++	return copyin(address, (char *)value, size);
++}
++
++static int
++pac_emu_user_store(user_addr_t address, uint64_t value, unsigned int size)
++{
++	if (size == 8 && (address & 7) == 0) {
++		return copyout_atomic64(value, address);
++	}
++	if (size == 4 && (address & 3) == 0) {
++		return copyout_atomic32((uint32_t)value, address);
++	}
++	return copyout((char *)&value, address, size);
++}
++
++/* JavaScript's ToInt32 of a double, as FJCVTZS: result modulo 2^32, exact flag. */
++static uint32_t
++pac_emu_js_int32(uint64_t bits, bool *exact)
++{
++	bool negative = (bits >> 63) != 0;
++	int exponent = (int)((bits >> 52) & 0x7ff);
++	uint64_t fraction = bits & ((1ULL << 52) - 1);
++	uint64_t mantissa = fraction | (1ULL << 52), integer;
++	uint32_t result;
++	bool inexact, overflow;
++
++	if (exponent == 0x7ff) {                        /* infinity, NaN */
++		*exact = false;
++		return 0;
++	}
++	if (exponent == 0) {                            /* zero, subnormal */
++		*exact = fraction == 0 && !negative;    /* (-0 is not exact) */
++		return 0;
++	}
++	int shift = exponent - 1075;
++	if (shift >= 0) {                               /* |value| >= 2^52: out of range */
++		result = shift < 32 ? (uint32_t)(mantissa << shift) : 0;
++		*exact = false;
++		return negative ? (uint32_t)-result : result;
++	}
++	if (-shift >= 64) {
++		integer = 0;
++		inexact = true;
++	} else {
++		integer = mantissa >> -shift;
++		inexact = (mantissa & ((1ULL << -shift) - 1)) != 0;
++	}
++	overflow = integer > (negative ? 0x80000000ULL : 0x7fffffffULL);
++	result = (uint32_t)integer;
++	*exact = !inexact && !overflow && !(negative && integer == 0);
++	return negative ? (uint32_t)-result : result;
++}
++
+ /*
+  * Translate one FEAT_PAuth encoding into the plain ARM64 instruction that the
+  * emulator above performs by hand.  Returns 0 when the encoding cannot be
+@@ -1743,6 +1827,78 @@ pac_emu_instruction(arm_saved_state_t *state, uint32_t instr)
+ 		goto emulated;
+ 	}
+ 
++	/*
++	 * LDAPUR / LDAPURS* / STLUR* (FEAT_LRCPC2): the access itself, with
++	 * the barrier that provides its acquire/release order.  size = bits
++	 * 31:30 (1, 2, 4, 8 bytes), opc = bits 23:22 (0 store, 1 load,
++	 * 2 signed load, 3 signed load to W), imm9 = bits 20:12 signed.
++	 * Bits 29:24, 21, 11 and 10 are fixed (hence the mask).
++	 */
++	if ((instr & 0x3f200c00u) == 0x19000000u) {
++		const unsigned int size = 1u << (instr >> 30);
++		const uint32_t opc = (instr >> 22) & 3u;
++		const uint32_t rn = (instr >> 5) & 0x1fu;
++		const uint32_t rt = instr & 0x1fu;
++		const int64_t offset =
++		    (int64_t)((uint64_t)((instr >> 12) & 0x1ffu) << 55) >> 55;
++		const uint64_t address = pac_emu_get_reg(ss, rn) + (uint64_t)offset;
++		uint64_t value = 0;
++
++		if (opc == 0) {                         /* STLUR: release, then store */
++			value = (rt == 31) ? 0 : pac_emu_get_reg(ss, rt);
++			__asm__ volatile("dmb ish" ::: "memory");
++			if (pac_emu_user_store((user_addr_t)address, value, size) != 0) {
++				return false;
++			}
++		} else {
++			if ((size == 8 && opc != 1) || (size == 4 && opc == 3)) {
++				return false;           /* unallocated */
++			}
++			if (pac_emu_user_load((user_addr_t)address, &value, size) != 0) {
++				return false;
++			}
++			__asm__ volatile("dmb ishld" ::: "memory");
++			if (opc >= 2 && size < 8) {     /* LDAPURS*: sign-extended */
++				const unsigned int bits = size * 8;
++
++				value = (uint64_t)((int64_t)(value << (64 - bits)) >> (64 - bits));
++				if (opc == 3) {
++					value &= 0xffffffffULL; /* to a W register */
++				}
++			}
++			if (rt != 31) {
++				pac_emu_set_reg(ss, rt, value);
++			}
++		}
++		ss->pc = pc + 4;
++		goto emulated;
++	}
++
++	/* FJCVTZS Wd, Dn: JavaScript's double -> int32, Z when exact. */
++	if ((instr & 0xfffffc00u) == 0x1e7e0000u) {
++		const arm_context_t *context = (const arm_context_t *)(const void *)state;
++		const uint32_t rn = (instr >> 5) & 0x1fu;
++		const uint32_t rd = instr & 0x1fu;
++		uint64_t bits = 0;
++		bool exact = false;
++		uint32_t result;
++
++		__builtin_memcpy(&bits, &context->ns.ns_64.v.q[rn], sizeof(bits));
++		result = pac_emu_js_int32(bits, &exact);
++		if (rd != 31) {
++			pac_emu_set_reg(ss, rd, (uint64_t)result);
++		}
++		ss->cpsr = (ss->cpsr & ~0xf0000000u) | (exact ? 0x40000000u : 0);
++		ss->pc = pc + 4;
++		goto emulated;
++	}
++
++	/* SB: the exception return is the context synchronization. */
++	if (instr == 0xd50330ffu) {
++		ss->pc = pc + 4;
++		goto emulated;
++	}
++
+ 	/* Log the first few unhandled encodings so a missing family is obvious. */
+ 	if (pac_emu_unhandled_logged < 8 &&
+ 	    (hi == 0xdac10000u || hi == 0xd71f0000u || hi == 0xd73f0000u ||

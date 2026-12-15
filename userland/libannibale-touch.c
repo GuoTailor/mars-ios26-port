@@ -376,10 +376,11 @@ send_button(IOHIDServiceClientRef buttons, const struct annibale_touch *t)
 }
 
 /*
- * boot-arg annibale_touch_replay=1|2: post a tap (1) or a swipe up from the bottom edge (2)
+ * boot-arg annibale_touch_replay=1|2: post a tap (1) or swipes up from the bottom edge (2)
  * to /dev/annibale-touch once the service is up -- a touch the system can be seen to take
  * without a finger on the panel. The kernel stamps the samples and its driver posts them
- * back; this thread reads them like any other.
+ * back; this thread reads them like any other. The posts are made from a thread of their
+ * own so the reader here runs at the same time and the events reach the system as posted.
  */
 static int
 replay_mode(void)
@@ -395,19 +396,17 @@ replay_mode(void)
 	return at != NULL ? atoi(at + sizeof("annibale_touch_replay=") - 1) : 0;
 }
 
-static void
-replay_touches(int device)
+static void *
+replay_thread(void *arg)
 {
+	int device = (int)(intptr_t)arg;
 	struct annibale_touch t = { .finger = 0 };
 	int mode = replay_mode(), wrote = 0, failed = 0;
 
-	if (mode == 0) {
-		return;
-	}
 #define POST() do { if (write(device, &t, sizeof(t)) == (ssize_t)sizeof(t)) { wrote++; } else { failed++; } } while (0)
-	usleep(2000000);
-	t.time = mach_absolute_time();
 	if (mode == 1) {
+		usleep(2000000);
+		t.time = mach_absolute_time();
 		t.type = ANNIBALE_TOUCH_DOWN;
 		t.x = 32768;
 		t.y = 32768;
@@ -415,22 +414,35 @@ replay_touches(int device)
 		usleep(80000);
 		t.type = ANNIBALE_TOUCH_UP;
 		POST();
-	} else {
-		t.type = ANNIBALE_TOUCH_DOWN;
-		t.x = 32768;
-		t.y = 64000;
-		POST();
-		for (int i = 1; i <= 12; i++) {
-			t.type = ANNIBALE_TOUCH_MOVE;
-			t.y = (uint32_t)(64000 - (64000 - 26000) * i / 12);
+	} else if (mode == 2) {
+		/*
+		 * The touch service exists seconds before SpringBoard can take touches: run198
+		 * (service 16:03:00.8, SpringBoard's HID connection 16:03:11.8, its touch stream
+		 * 16:03:13.9, lock screen presented 16:03:16.7, idle sleep 16:03:26.4). A single
+		 * swipe 2 s after the service is dropped ("no client connection"). Swipe from the
+		 * bottom edge again and again over that window; a swipe on the home screen after
+		 * the unlock does nothing.
+		 */
+		for (int round = 0; round < 9; round++) {
+			usleep(round == 0 ? 13000000 : 1500000);
+			t.time = mach_absolute_time();
+			t.type = ANNIBALE_TOUCH_DOWN;
+			t.x = 32768;
+			t.y = 64000;
 			POST();
-			usleep(12000);
+			for (int i = 1; i <= 12; i++) {
+				t.type = ANNIBALE_TOUCH_MOVE;
+				t.y = (uint32_t)(64000 - (64000 - 26000) * i / 12);
+				POST();
+				usleep(12000);
+			}
+			t.type = ANNIBALE_TOUCH_UP;
+			POST();
+			say("annibale: input: replay 2 round %d posted: %d written, %d failed\n", round, wrote, failed);
 		}
-		t.type = ANNIBALE_TOUCH_UP;
-		POST();
 	}
 #undef POST
-	say("annibale: input: replay %d posted: %d written, %d failed\n", mode, wrote, failed);
+	return NULL;
 }
 
 static void *
@@ -477,7 +489,15 @@ input_thread(__unused void *arg)
 	if (screen == NULL) {
 		return NULL;
 	}
-	replay_touches(device);
+	if (replay_mode() != 0) {
+		pthread_t replay;
+
+		if (pthread_create(&replay, NULL, replay_thread, (void *)(intptr_t)device) == 0) {
+			pthread_detach(replay);
+		} else {
+			say("annibale: input: no replay thread\n");
+		}
+	}
 	while (read(device, &t, sizeof(t)) == (ssize_t)sizeof(t)) {
 		if (count++ < 4) {
 			say("annibale: input: sample type %u finger %u at %u %u\n", t.type, t.finger, t.x, t.y);

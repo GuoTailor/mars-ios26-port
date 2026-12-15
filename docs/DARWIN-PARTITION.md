@@ -1440,3 +1440,115 @@ SpringBoard/backboardd/WindowServer → GPU/Metal → 首帧 → 触摸就绪）
   已存 `docs/shots/ios26-lock-screen-375x812.png`。
   `oem recording` 在 run196 结束后（loader 返回、设备仍在 xnuloader）
   正常返回 238,425,620 B（RWREC003，261 帧）。
+
+## 43. 2026-12-15 触摸回放上滑解锁到主屏（run197–199）
+
+### 43.1 本地 Mac 内核缺 touch 注入（run197）
+
+- run197 用 cl67（`annibale_touch_replay=2`，内核 local-0b71f98）：
+  日志里 backboardd 没有 `libannibale-touch.dylib` 的连接
+  （`still waiting for a main screen digitizer`），因为本地 Mac 的
+  `sync_star.sh` 只回拷 8 个 ufshc/ufs 文件，`bsd/kern/kern_exec.c`
+  从未回拷 → `ci-touch-inject.patch` 的注入代码没进本地内核。
+- 修正 `sync_star.sh`：按 18 个 patch 的 `+++ b/` 列表回拷全部 24 个
+  文件（含 `kern_exec.c`、`sleh.c`、`kern_cs.c` 等）。重编
+  local-b816159，`strings` 确认含 `libannibale-touch.dylib` 注入串。
+
+### 43.2 run198：触摸链路通，但回放太早
+
+- payload cl68（local-b816159，`annibale_touch_replay=2`，录屏 1800 s）。
+  触摸全链路日志：`/dev/annibale-touch is open` → HID client type 4 →
+  `virtual create returned` → `touch screen service` →
+  `[TouchEvents] digitizer attached` → `BKDirectTouchState ... touchScreen; builtin`。
+- 单次上滑 2 s 后（16:03:02.98）投递：backboardd 收到
+  `contact 1 presence: touching` → `none`，但每条事件都报
+  `[HID] no client connection for port 0x3B03` —— SpringBoard 尚未接上。
+  时间线：HID 连接 16:03:11.8、EventDelivery 规则 16:03:12.5、
+  touch stream 16:03:13.9、锁屏 present 16:03:16.7、
+  `IdleTimer` 息屏 16:03:26.4。窗口约 13–26 s（相对 service ready）。
+
+### 43.3 回放改独立线程 + 多次上滑（run199 解锁成功）
+
+- `userland/libannibale-touch.c`：replay 从 `input_thread` 拆出
+  `replay_thread`（让读线程同时跑、事件实时到达）；mode 2 改为
+  service ready 后 13 s 起每 1.5 s 一次底部上滑、共 9 次（覆盖窗口）。
+- Mac `xcrun iphoneos clang -target arm64e-apple-ios16.0` 重编
+  `shim-touch2/libannibale-touch.dylib`（87,504 B），重建 root45 →
+  split → 写 darwin（此时 Android 是 MIUI user 构建，`adb root` 不可用；
+  Magisk `su` 不在 PATH，需 `/debug_ramdisk/su`；`write_root_darwin3.sh`
+  已加该路径探测）→ chain30 → run199（cl68）。
+- run199 录屏（rec199.bin，114 帧，185.69–265.16 s）：
+  - 185.69 s 白苹果；204.7–206.5 s 同图重复；214.65–214.74 s 渐暗；
+  - **217.56 s 主屏出现**（dock、Search 胶囊、黑色壁纸）；
+  - 236.72–238.24 s 弹出 UIKit 对话框 *Misconfigured Device*：
+    `Default Event Timing Profile is missing (/System/Library/EventTimingProfiles/N104.Default.plist)`；
+  - 265.15 s 息屏。
+- 即触摸回放成功把锁屏上滑解锁到主屏（锁屏在 214.7 s 前一闪即被
+  上滑消掉，录屏只保留了 logo→黑→主屏）；对话框是因为 identity 换成
+  iPhone12,1（N104），root 里只有 V54 的 profile。
+- 已在 tree-build 的 `System/Library/EventTimingProfiles/` 复制
+  `V54.Default.plist`→`N104.Default.plist`、`V54.Touch.plist`→
+  `N104.Touch.plist`（UIKit 提示可先建空文件），重建 root45 后
+  写 darwin 再跑 run200 验证无对话框主屏。
+- 帧已存：`docs/shots/ios26-home-screen-375x812.png`（217.58 s）、
+  `docs/shots/ios26-misconfigured-dialog-375x812.png`（236.72 s）。
+
+## 44. 2026-12-15 N104 profile 修复、解锁验证与 PAC 追平（run200–201）
+
+### 44.1 run200：N104 profiles 消除 Misconfigured Device
+
+- tree-build 的 `/System/Library/EventTimingProfiles/` 补齐
+  `N104.Default.plist`、`N104.Touch.plist`（由 V54 复制），重建 root45
+  （7,645,569,024 B）写回 darwin；payload cl68（local-b816159）。
+- 日志验证：
+  - 触摸链路：`/dev/annibale-touch is open` → HID client type 4 →
+    `touch screen service 0x101891180, buttons 0x101891680`；
+  - replay 9 轮全部投递（round 0–8，累计 126 written，0 failed）；
+  - `lockScreenVisible: 1`（16:03:13.1）→
+    `unlockedEnvironmentMode: home-screen`（16:03:18.3）；
+    `Event Timing Profile for Touch: ok`（`N104.Touch.plist`）；
+    日志中没有 `Misconfigured Device` / `N104.Default.plist` 缺失。
+- 录屏 rec200.bin（RWREC003，105 帧，95,918,372 B；header began=171.192558854 s）：
+  帧 94–104 依次为白苹果、黑屏、主屏（dock + Search，状态栏，
+  无对话框）。与 run199 的主屏截图一致，Misconfigured Device 对话框消失。
+
+### 44.2 PAC 追平（内核 cl69 + 离线改写补齐）
+
+对照 hackios 的 pacstrip + a64emu.c，补齐两处缺口：
+
+1. 内核运行时兜底（`patches/ci-pac-emu.patch`，已加入
+   `sync_star.sh` 与 `build-xnu.yml`）：`sleh.c` 的 `pac_emu_instruction`
+   新增
+   - LDAPUR / LDAPURS* / STLUR*（RCPC2，mask 0x3f200c00）：
+     4/8 字节且对齐时走 `copyin_atomic32/64`、`copyout_atomic32/64`，
+     2 字节对齐读 atomic32 的字；store 前 `dmb ish`，load 后 `dmb ishld`，
+     LDAPURS* 符号扩展，opc=3 截为 32 位；
+   - FJCVTZS（`context->ns.ns_64.v.q[rn]` 的低 64 位，`js_int32`，
+     NZCV 的 Z=exact）；
+   - SB（0xd50330ff，跳过）。
+   运行时覆盖与 hackios a64emu.c 相同（PAC/AUT/XPAC、PACGA、BRAA/BLRAA、
+   RETAA/RETAB、LDRAA/LDRAB、RCPC2、FJCVTZS、SB）；另外保留
+   `pac_patch` 自愈（默认关）。
+2. 离线改写补齐：
+   - 树改写失败的 14 个镜像里，13 个只是 trust cache 查表失败
+     （改写本身成功）：直接调 zeta `rewriter.rewrite()`、不查
+     Apple trust cache（ad-hoc 重签，platform 26），全部改写成功：
+     SpringBoard 1、apfs_boot_util 10、datamigrator 870、
+     AnnibaleMetal 1009、libannibale-sbmetal-experiment 82、
+     libannibale-touch 64、libannibaleair 15018、libannibalemetal 1009、
+     libhakmars-probe 0、libhakmars-sb 29、libobjc-trampolines 0、
+     libramrod 0、tzinit 46（共 18,138 条指令）。
+     本地 Mac codesign 生成的 16 KiB code-signature 页（page=14）也已支持
+     （touch dylib；页哈希逐个校验通过）。
+   - lskdP7d 的 proof 失败是 __text 里 100 个 PAC 形状字（90 braa、
+     5 blraaz、4 blraa、1 retab，均为真实函数的尾调用）不在 unwind/
+     函数起点覆盖内；用同样 1:1 降级规则一起改写（34,346 条，其中
+     unproven 100）并重签；启动日志中该进程未运行。
+   - 所有改写镜像（含内核）页哈希校验通过。
+3. run201（cl69 = local-b9bf3b3，sha256 b9bf3b32…；root45 含上述 13 个
+   改写镜像）：`milestone: first_frame at 169.963 s`，触摸 service 与
+   replay 正常，`unlockedEnvironmentMode: home-screen`；
+   **`pac_emu` 一次都没有触发（没有任何 `pac_emu` / `pac: traps=` 行），
+   PAC trap 从 run200 的 10,747,904 次（最后一次计数）降为 0**。至此静态改写覆盖率与
+   hackios pacstrip 一致（实际启动的 arm64e 镜像全部为普通 arm64），
+   运行时兜底指令集与 hackios a64emu 一致。

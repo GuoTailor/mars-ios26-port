@@ -113,6 +113,7 @@ jobs:
           git apply -v "$GITHUB_WORKSPACE/patches/ci-gpu-pdc.patch"
           git apply -v "$GITHUB_WORKSPACE/patches/ci-ufsphy.patch"
           git apply -v "$GITHUB_WORKSPACE/patches/ci-touch-inject.patch"
+          git apply -v "$GITHUB_WORKSPACE/patches/ci-pac-emu.patch"
 
       - name: Provide private headers
         run: |

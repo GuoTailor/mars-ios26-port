@@ -1,0 +1,95 @@
+diff --git a/iokit/Kernel/MiniFramebufferDCS.inc b/iokit/Kernel/MiniFramebufferDCS.inc
+--- a/iokit/Kernel/MiniFramebufferDCS.inc
++++ b/iokit/Kernel/MiniFramebufferDCS.inc
+@@ -1,6 +1,6 @@
+ /*
+  * The panel's own brightness, DCS 0x51 over DSI0, for the brightness iOS asks for
+- * (MiniAppleARMBacklight.cpp turns IOMFBBrightnessLevel into a panel value of 5 to 0x1a5e).
++ * (MiniAppleARMBacklight.cpp turns IOMFBBrightnessLevel into a panel value of 5 to 0x7ff).
+  *
+  * Boot-arg fb_dcs, DCS_DEFAULT without it:
+  *   1  read only: DSI0's registers as the loader left them, and INTF1's frame count over 100 ms
+@@ -22,7 +22,7 @@
+  * and of Shad0w23333/UniXNU-OnePlus13T's PeripheralIO.h (SM8750, DSI0 at the same address, its
+  * offsets from Qualcomm's dsi_ctrl_hw_cmn.c), which also gives the interrupt enables and error masks.
+  * Offsets marked "unchecked" have no other source here; fb_dcs=1 prints them before anything is sent.
+- *   0x000 HW_VERSION       0x2009xxxx expected (dsi-ctrl-hw-v2.9; PeripheralIO.h's check)
++ *   0x000 HW_VERSION       0x2009xxxx expected (dsi-ctrl-hw-v2.9; PeripheralIO.h's check); 0x2005xxxx (v2.5) on SM8350
+  *   0x004 CTRL             bit 0 DSI_EN, bit 2 CMD_MODE_EN
+  *   0x008 STATUS           bit 1 command DMA busy, bit 2 MDP stream busy (PeripheralIO.h)
+  *   0x00c FIFO_STATUS      error bits 0xcccc0480
+@@ -88,10 +88,10 @@
+ #define DSI_INTF_FRAME_COUNT    0xac
+ 
+ #define DCS_PANEL_MIN           5u              /* qcom,mdss-dsi-bl-min-level */
+-#define DCS_PANEL_MAX           0x1a5eu         /* mi,mdss-fac-brightness-max-level: above it taken as high brightness */
++#define DCS_PANEL_MAX           0x7ffu          /* mars (K2 panel) qcom,mdss-dsi-bl-max-level; 0x1a5e reads back but is above the normal range */
+ #define DCS_TEST_LEVEL          0x35au          /* qcom,mdss-brightness-init-level */
+ #define DCS_TEST_OTHER          0x200u
+-#define DCS_PERIOD_US           8333u           /* one refresh at 120 Hz (qcom,mdss-dsi-panel-framerate) */
++#define DCS_PERIOD_US           16667u          /* one refresh at 60 Hz (the panel link the loader leaves runs at 60) */
+ #define DCS_IDLE_POLLS          200u            /* x 100 us */
+ #define DCS_DONE_SPINS          40u             /* x 50 us, then 1 ms sleeps up to DCS_DONE_MS */
+ #define DCS_DONE_MS             50u
+@@ -376,8 +376,8 @@
+ 	IOLog("MiniIOMobileFramebuffer: dcs: int %08x timeout %08x ack %08x rdbk ctrl %08x data0 %08x datatype0 %08x; intf1 "
+ 	    "frames +%u in 100 ms\n", dcs_rd(DSI_INT_CTRL), dcs_rd(DSI_TIMEOUT_STATUS), dcs_rd(DSI_ACK_ERR_STATUS),
+ 	    dcs_rd(DSI_RDBK_DATA_CTRL), dcs_rd(DSI_RDBK_DATA0), dcs_rd(DSI_RDBK_DATATYPE0), frames);
+-	if (version >> 16 != 0x2009) {
+-		return "DSI0 is not version 2.9";
++	if ((version >> 16) != 0x2009 && (version >> 16) != 0x2005) {
++		return "DSI0 is not version 2.5 or 2.9";
+ 	}
+ 	if ((ctrl & DSI_CTRL_ON) != DSI_CTRL_ON) {
+ 		return "DSI0 is not on in command mode";
+@@ -482,7 +482,7 @@
+ }
+ 
+ /*
+- * MiniAppleARMBacklight.cpp's bl_take, its lock held: VALUE (the panel's 5 to 0x1a5e) for the panel.
++ * MiniAppleARMBacklight.cpp's bl_take, its lock held: VALUE (the panel's 5 to 0x7ff) for the panel.
+  * True when the panel takes the brightness (fb_dcs=4, the start's checks running or passed): then the
+  * mixers leave the picture whole.
+  */
+diff --git a/iokit/Kernel/MiniFramebufferFlip.inc b/iokit/Kernel/MiniFramebufferFlip.inc
+--- a/iokit/Kernel/MiniFramebufferFlip.inc
++++ b/iokit/Kernel/MiniFramebufferFlip.inc
+@@ -11,8 +11,8 @@
+  * fb_flip=1 only looks: the register clocks turned on where they are off, then what the loader left
+  * running (CTL paths, source pipes, layer mixers, interfaces) and how far the interfaces' frame
+  * counters move in 200 ms, in "MiniIOMobileFramebuffer: flip:" lines. fb_flip=0 (the default) leaves
+- * the display controller alone, unless fb_dim asks for its layer mixers (MiniFramebufferDim.inc) or
+- * fb_dcs for the register clocks and INTF1's frame count (MiniFramebufferDCS.inc).
++ * the display controller alone, unless fb_dim asks for its layer mixers (MiniFramebufferDim.inc); fb_dcs
++ * only reads INTF1's frame count (the loader leaves the display clocks on, so it turns none on).
+  *
+  * SM8750's MDSS (0x0ae00000) has a DPU 12.0; the offsets are mainline Linux's (drivers/gpu/drm/msm/
+  * disp/dpu1, dpu_hw_sspp.c, dpu_hw_ctl.c, dpu_hw_intf.c), counted from the MDP block at MDSS + 0x1000.
+@@ -278,8 +278,13 @@
+ {
+ 	uint64_t b;
+ 
+-	if ((gFlip == 0 && gDim == 0 && gDcs == 0) || !flip_clocks() ||
+-	    (flip.mdss = ml_io_map(FLIP_MDSS_PHYS, FLIP_MDSS_SIZE)) == 0) {
++	if (gFlip == 0 && gDim == 0 && gDcs == 0) {
++		return;
++	}
++	if ((gFlip != 0 || gDim != 0) && !flip_clocks()) {
++		return;
++	}
++	if ((flip.mdss = ml_io_map(FLIP_MDSS_PHYS, FLIP_MDSS_SIZE)) == 0) {
+ 		return;
+ 	}
+ 	if (gDim) {
+diff --git a/iokit/Kernel/MiniAppleARMBacklight.cpp b/iokit/Kernel/MiniAppleARMBacklight.cpp
+--- a/iokit/Kernel/MiniAppleARMBacklight.cpp
++++ b/iokit/Kernel/MiniAppleARMBacklight.cpp
+@@ -41,7 +41,7 @@
+  * does: not darkened.
+  */
+ #define kBLValueMin             5u
+-#define kBLValueMax             0x1a5eu
++#define kBLValueMax             0x7ffu           /* mars (K2 panel) qcom,mdss-dsi-bl-max-level */
+ #define kBLMilliNitsMin         5000u
+ #define kBLMilliNitsMax         400000u
+ #define kBLLevelFull            1024u

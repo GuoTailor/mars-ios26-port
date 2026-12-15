@@ -2019,3 +2019,39 @@ bootloader 已留下 `seq_start=0x21`、`enable=0x80000001`。`gpu_pdc=0` 跳过
 
 当前 payload `cl80j` = `local-cpufreq3` 内核 + cmdline 追加
 `fb_filter=2 fb_threads=4`。
+
+
+## 51. 2026-12-15 电源键不亮屏：面板亮度停在 bootloader 值（ci-dcs）
+
+- 现象：锁屏休眠后按电源键，iOS 正常唤醒（backboardd `Off->ActiveOn`，WindowServer
+  恢复 swap，截图/阴影帧有主屏画面），但实体屏幕看起来全黑不亮。
+- 定位：让 loader 截图直接读面板物理内存 `0xEA600000`（临时 `fb_live_phys=1`），
+  唤醒期间读到的就是锁屏/主屏内容，说明内核帧确实在面板内存里、DPU 也在扫描
+  （INTF1 帧计数 +6/100ms，60Hz）。再用只读 DCS（`fb_dcs=2`）读面板：
+  - DSI0 `HW_VERSION=0x20050000`（SM8350 DSI v2.5），ctrl `0x1f5`（command mode on），
+    寄存器偏移与 `dsi_ctrl_hw_cmn` 一致；
+  - DCS 0x0A（RDDPM）返回 `0x9c`，面板处于 display on / sleep out；
+  - DCS 0x52（brightness）返回 `0x00e1`（225）：bootloader 留下的亮度很低（约 11%），
+    而 cmdline `fb_dcs=0 fb_dim=0` 下内核从不改面板硬件亮度；`MiniAppleARMBacklight`
+    只更新软件亮度并打日志（`not darkened`），所以休眠后/亮屏时面板一直停在 225，
+    看起来不亮。
+- DCS 写测试（`fb_dcs=3` 探针）：写 `0x7ff` / `0xfff` / `0x1a5e` / `0x35a` 后读 0x52
+  全部原值返回（面板 DBV 寄存器 ≥13 bit，写后读回一致）。
+- 修复（`patches/ci-dcs.patch`）：
+  - `MiniFramebufferDCS.inc`：接受 DSI v2.5（0x2005，SM8350）与 v2.9（0x2009）；
+    `fb_dcs` 只读 INTF1 帧计数时不再调用 `flip_clocks()`（SM8750 dispcc 偏移在
+    SM8350 不安全；loader 已把显示时钟开着）；K2 面板正常上限用
+    `DCS_PANEL_MAX=0x7ff`（`qcom,mdss-dsi-bl-max-level`，对应 `kBLValueMax`），
+    DCS 限速按 60Hz（16667 µs）。
+  - `MiniAppleARMBacklight.cpp`：`kBLValueMax` 0x1a5e → 0x7ff（mars K2）。
+  - `MiniFramebufferFlip.inc`：`flip_start` 只在 fb_flip/fb_dim 时碰 dispcc 时钟。
+  - payload cmdline：`fb_dcs=4`（同时保留 `fb_filter=2 fb_threads=4`）。
+- 验证（cl80p = local-dcsprod 内核 + root35/root47 + 8 核 + GPU 778）：
+  - 启动：`dcs: DSI0 version 20050000 ...`、`read 52 -> 2047`、`brightness goes to the panel`；
+    iOS 取 NVRAM 亮度 140 nits → `dcs: write #2 51 02 be`，
+    `check 1 of 8: panel reads 702 ... (same)`。
+  - 亮度变化/休眠：backboardd 亮度 274→…→5 nits 一路写 DCS，读回 same。
+  - `button 1` 休眠后再次 `button 1` 唤醒：`Off->ActiveOn`、swap 恢复 layer 0x1、
+    亮度 25→99→119 nits，`dcs: write ...` 读回 same（`check 5..8`）；唤醒后截图主屏正常。
+  - `fb_dcs=4` 后 `IOMFBBrightnessLevel` 由面板 DCS 0x51 直接执行，mixer 保持全亮
+    （日志 `not darkened`）；休眠时 iOS 请求 0 nits，驱动跳过写 0，屏幕由空白 swap 清零为黑。

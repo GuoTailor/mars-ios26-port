@@ -122,6 +122,8 @@ jobs:
           git apply -v "$GITHUB_WORKSPACE/patches/ci-fbperf.patch"
           git apply -v "$GITHUB_WORKSPACE/patches/ci-gpuwait.patch"
           git apply -v "$GITHUB_WORKSPACE/patches/ci-dcs.patch"
+          git apply -v "$GITHUB_WORKSPACE/patches/ci-buttons.patch"
+          git apply -v "$GITHUB_WORKSPACE/patches/ci-flip.patch"
 
       - name: Provide private headers
         run: |

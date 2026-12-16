@@ -1,0 +1,212 @@
+diff --git a/iokit/Kernel/MiniFramebufferFlip.inc b/iokit/Kernel/MiniFramebufferFlip.inc
+index 4ad546e..26c004a 100644
+--- a/iokit/Kernel/MiniFramebufferFlip.inc
++++ b/iokit/Kernel/MiniFramebufferFlip.inc
+@@ -25,6 +25,7 @@ extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" boolean_t pmap_valid_address(uint64_t pa);
+ 
+ static TUNABLE(uint32_t, gFlip, "fb_flip", 0);
++static TUNABLE(uint32_t, gNoClk, "fb_noclk", 1);  /* mars: the loader leaves the display running and its clocks on; the clock code below is SM8750's */
+ 
+ #define FLIP_MDSS_PHYS          0x0ae00000UL
+ #define FLIP_MDSS_SIZE          0x94000UL
+@@ -49,17 +50,20 @@ static TUNABLE(uint32_t, gFlip, "fb_flip", 0);
+ #define FLIP_SSPP_SRC_FORMAT    0x30
+ #define FLIP_SSPP_OP_MODE       0x38
+ #define FLIP_SPLASH_PHYS        0xEA600000UL    /* star cont_splash_region (single, no A/B) */
+-#define FLIP_SPLASH_SIZE        0x02000000UL    /* 32 MiB: only bounds-checks fb_flip=2 */
+-#define FLIP_PIPES              10u
++#define FLIP_SPLASH_SIZE        0x02400000UL    /* 35 MiB of splash + the 1 MiB dfps_data_region after it: two 1440x3200 buffers need 36.86 MB */
++#define FLIP_DFPS_PHYS          0xEC900000UL
++#define FLIP_PIPES              8u              /* SM8350 DPU 7.0: VIG0-3 and DMA0-3 only */
+ 
+ static const struct {
+ 	const char *    name;
+ 	uint32_t        base;   /* from FLIP_MDP */
+ 	uint32_t        flush;  /* its bit in CTL_FLUSH */
++	uint32_t        fetch;  /* its bit in CTL_FETCH_PIPE_ACTIVE (fetch_tbl, dpu_hw_ctl.c) */
+ } flipPipe[FLIP_PIPES] = {
+-	{ "vig0", 0x4000, 1u << 0 }, { "vig1", 0x6000, 1u << 1 }, { "vig2", 0x8000, 1u << 2 }, { "vig3", 0xa000, 1u << 18 },
+-	{ "dma0", 0x24000, 1u << 11 }, { "dma1", 0x26000, 1u << 12 }, { "dma2", 0x28000, 1u << 24 },
+-	{ "dma3", 0x2a000, 1u << 25 }, { "dma4", 0x2c000, 1u << 13 }, { "dma5", 0x2e000, 1u << 14 },
++	{ "vig0", 0x4000, 1u << 0, 16 }, { "vig1", 0x6000, 1u << 1, 17 },
++	{ "vig2", 0x8000, 1u << 2, 18 }, { "vig3", 0xa000, 1u << 18, 19 },
++	{ "dma0", 0x24000, 1u << 11, 0 }, { "dma1", 0x26000, 1u << 12, 1 },
++	{ "dma2", 0x28000, 1u << 24, 2 }, { "dma3", 0x2a000, 1u << 25, 3 },
+ };
+ 
+ static struct {
+@@ -78,6 +82,8 @@ static struct {
+ 	uint64_t        taken;                    /* mach_absolute_time when CTL_FLUSH was observed clear */
+ 	uint32_t        taken_frame;              /* INTF_FRAME_COUNT at that same observation */
+ 	bool            taken_valid;
++	uint8_t *       dfpsSave;               /* the dfps data B's last rows lie over, put back when done */
++	uint32_t        dfpsOff, dfpsLen;
+ } flip;
+ 
+ static inline uint32_t
+@@ -154,13 +160,14 @@ flip_clocks(void)
+ static void
+ flip_look(uint64_t fb)
+ {
+-	uint32_t frames[3], reads[3];
++	uint32_t frames[3], reads[3], fetch = 0;
+ 
+ 	IOLog("MiniIOMobileFramebuffer: flip: MDSS %08x, DPU %08x; the boot framebuffer at %#llx\n", flip_rd(0),
+ 	    flip_rd(FLIP_MDP), fb);
+ 	for (unsigned n = 0; n < 6; n++) {
+ 		uint32_t c = FLIP_CTL(n);
+ 
++		fetch |= flip_rd(c + FLIP_CTL_FETCH_ACTIVE);
+ 		if (flip_rd(c + FLIP_CTL_INTF_ACTIVE) == 0 && flip_rd(c + FLIP_CTL_FETCH_ACTIVE) == 0 &&
+ 		    flip_rd(c + FLIP_CTL_LAYER(0)) == 0) {
+ 			continue;
+@@ -173,6 +180,9 @@ flip_look(uint64_t fb)
+ 	for (unsigned p = 0; p < FLIP_PIPES; p++) {
+ 		uint32_t b = FLIP_MDP + flipPipe[p].base;
+ 
++		if (!(fetch & (1u << flipPipe[p].fetch))) {
++			continue;               /* not fetching: do not read the pipe's registers (a read can hang the bus) */
++		}
+ 		if (flip_rd(b + FLIP_SSPP_SRC0_ADDR) == 0 && flip_rd(b + FLIP_SSPP_SRC_SIZE) == 0) {
+ 			continue;
+ 		}
+@@ -192,12 +202,10 @@ flip_look(uint64_t fb)
+ 	 * INTF_FRAME_COUNT counts the timing engine's frames (video mode), INTF_TEAR_INT_COUNT_VAL the read
+ 	 * pointer's (command mode). Only INTF1 and INTF2, the DSI ones, as the Xiaomi 15's look did.
+ 	 */
+-	for (unsigned n = 1; n <= 2; n++) {
+-		frames[n] = flip_rd(FLIP_INTF(n) + 0xac);
+-		reads[n] = flip_rd(FLIP_INTF(n) + 0x298);
+-	}
++	frames[1] = flip_rd(FLIP_INTF(1) + 0xac);
++	reads[1] = flip_rd(FLIP_INTF(1) + 0x298);
+ 	IOSleep(200);
+-	for (unsigned n = 1; n <= 2; n++) {
++	for (unsigned n = 1; n <= 1; n++) {
+ 		uint32_t i = FLIP_INTF(n), r = flip_rd(i + 0x298);
+ 
+ 		IOLog("MiniIOMobileFramebuffer: flip: intf%u: status %08x engine %08x config %08x tear check %08x autorefresh "
+@@ -281,7 +289,7 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
+ 	if (gFlip == 0 && gDim == 0 && gDcs == 0) {
+ 		return;
+ 	}
+-	if ((gFlip != 0 || gDim != 0) && !flip_clocks()) {
++	if ((gFlip != 0 || gDim != 0) && !gNoClk && !flip_clocks()) {
+ 		return;
+ 	}
+ 	if ((flip.mdss = ml_io_map(FLIP_MDSS_PHYS, FLIP_MDSS_SIZE)) == 0) {
+@@ -295,15 +303,24 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
+ 		return;
+ 	}
+ 	flip_look(fb);
+-	b = (fb + bytes + 0xfffff) & ~0xfffffULL;
++	b = (fb + bytes + 0xfff) & ~0xfffULL;
+ 	if (gFlip < 2 || fb < FLIP_SPLASH_PHYS || b + bytes > FLIP_SPLASH_PHYS + FLIP_SPLASH_SIZE) {
+ 		return;
+ 	}
+ 	/* the pipes that read A, or B where a kernel before this one left them */
++	uint32_t fetch = 0;
++	for (unsigned n = 0; n < 6; n++) {
++		fetch |= flip_rd(FLIP_CTL(n) + FLIP_CTL_FETCH_ACTIVE);
++	}
+ 	for (unsigned p = 0; p < FLIP_PIPES; p++) {
+-		uint32_t at = flip_rd(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR);
++		uint32_t base = FLIP_MDP + flipPipe[p].base;
++		uint32_t at;
+ 
+-		if (flip_rd(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC_SIZE) != 0 && at != 0 &&
++		if (!(fetch & (1u << flipPipe[p].fetch))) {
++			continue;
++		}
++		at = flip_rd(base + FLIP_SSPP_SRC0_ADDR);
++		if (flip_rd(base + FLIP_SSPP_SRC_SIZE) != 0 && at != 0 &&
+ 		    ((at >= fb && at < fb + bytes) || (at >= b && at < b + bytes))) {
+ 			flip.pipes |= 1u << p;
+ 			flip.flush |= flipPipe[p].flush;
+@@ -334,6 +351,18 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
+ 	if (flip.va[1] == NULL) {
+ 		return;
+ 	}
++	if (b + bytes > FLIP_DFPS_PHYS) {
++		uint64_t from = b > FLIP_DFPS_PHYS ? b : FLIP_DFPS_PHYS;
++
++		flip.dfpsOff = (uint32_t) (from - b);
++		flip.dfpsLen = (uint32_t) (b + bytes - from);
++		flip.dfpsSave = (uint8_t *) IOMalloc(flip.dfpsLen);
++		if (flip.dfpsSave != NULL) {
++			memcpy(flip.dfpsSave, flip.va[1] + flip.dfpsOff, flip.dfpsLen);
++			IOLog("MiniIOMobileFramebuffer: flip: %u bytes of the dfps data at %#llx under B saved\n",
++			    flip.dfpsLen, (unsigned long long) from);
++		}
++	}
+ 	/* A on screen, as the loader had it; does a flush alone get taken, or does each refresh need a start? */
+ 	flip_point(0);
+ 	if (!flip_taken(50000, true)) {
+@@ -363,6 +392,9 @@ flip_target(uint8_t * base)
+ 	}
+ 	if (flip.pending && !flip_taken(40000, true)) {
+ 		flip.late++;
++		if (flip.late <= 8 || flip.late % 256 == 0) {
++			IOLog("MiniIOMobileFramebuffer: flip: flush not taken within 40 ms (%llu)\n", flip.late);
++		}
+ 	}
+ 	flip.pending = false;
+ 	return flip.va[flip.shown ^ 1];
+@@ -406,12 +438,21 @@ flip_present(uint32_t swap)
+ 	flip.band0 = INT32_MAX;
+ 	flip.band1 = INT32_MIN;
+ 	flip.drew = false;
+-	if (++flip.flips % 4096 == 1) {
++	if (++flip.flips % 256 == 1) {
+ 		IOLog("MiniIOMobileFramebuffer: flip: %llu frames flipped, %llu flips not taken within 40 ms\n", flip.flips,
+ 		    flip.late);
+ 	}
+ }
+ 
++static void
++flip_dfps_restore(void)
++{
++	if (flip.dfpsSave != NULL && flip.va[1] != NULL) {
++		memcpy(flip.va[1] + flip.dfpsOff, flip.dfpsSave, flip.dfpsLen);
++		__builtin_arm_dsb(0xf);
++	}
++}
++
+ /*
+  * Before the kernel gives the machine back to the loader (loader_return): the picture on screen into
+  * the boot framebuffer and the pipes onto it, and the mixers' blending as the loader had it (fb_dim),
+@@ -429,6 +470,7 @@ MiniIOMobileFramebufferQuiesce(void)
+ 	memcpy(flip.va[0], flip.va[1], flip.bytes);
+ 	flip_point(0);
+ 	flip_taken(40000, false);
++	flip_dfps_restore();
+ 	flip.ready = false;
+ }
+ 
+@@ -442,6 +484,7 @@ MiniIOMobileFramebufferPowerOff(void)
+ 		bzero(flip.va[1], flip.bytes);
+ 		flip_point(0);
+ 		flip_taken(40000, false);
++		flip_dfps_restore();
+ 		flip.ready = false;
+ 	} else {
+ 		if (flip.va[0] != NULL && flip.bytes != 0) {
+diff --git a/iokit/Kernel/MiniFramebufferPacing.inc b/iokit/Kernel/MiniFramebufferPacing.inc
+index ad36b43..b995e3e 100644
+--- a/iokit/Kernel/MiniFramebufferPacing.inc
++++ b/iokit/Kernel/MiniFramebufferPacing.inc
+@@ -72,7 +72,12 @@ panel_thread_start(thread_continue_t continuation, void * parameter, thread_t *
+  * being drawn into by CoreAnimation again, for the length of that one drawing.
+  */
+ #define SETTLE_MS       40
+-#define FAST_FRAMES     2
++/*
++ * mars: 0, so every arriving frame is drawn nearest neighbour and only the settle is filtered. With 2,
++ * the first two frames after a pause (the start of a gesture, or every frame when the renderer is
++ * slower than SETTLE_MS) were drawn bilinear, which on mars takes 16-30 ms against 8 ms nearest.
++ */
++#define FAST_FRAMES     0
+ 
+ static unsigned fFastFrames = 0;
+ static bool fFilterFrame = false;

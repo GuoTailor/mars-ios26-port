@@ -2055,3 +2055,85 @@ bootloader 已留下 `seq_start=0x21`、`enable=0x80000001`。`gpu_pdc=0` 跳过
     亮度 25→99→119 nits，`dcs: write ...` 读回 same（`check 5..8`）；唤醒后截图主屏正常。
   - `fb_dcs=4` 后 `IOMFBBrightnessLevel` 由面板 DCS 0x51 直接执行，mixer 保持全亮
     （日志 `not darkened`）；休眠时 iOS 请求 0 nits，驱动跳过写 0，屏幕由空白 swap 清零为黑。
+
+
+## 52. 2026-12-16 撕裂与卡顿：SM8350 DPU 双缓冲（ci-flip）
+
+参考 `hackios-redmi-k90-annibale`（SM8750，DPU 12.0，120 Hz）的结论：撕裂用
+`fb_flip=2` 双缓冲（splash 区第二块缓冲轮流显示），卡顿用 `fb_beat=0`（GPU
+完成立即显示）、GPU 满频、`fb_threads` 与 120 Hz 节拍。移植到 mars（SM8350，
+DPU 7.0，面板由 loader 以 60 Hz 驱动）：
+
+- **DPU 7.0 偏移核对**（mainline `dpu_7_0_sm8350.h`）：ctl_0 0x15000、VIG0-3
+  0x4000..0xa000、DMA0-3 0x24000..0x2a000（只有 8 条 pipe，没有 dma4/5）、
+  LM 0x44000、INTF_1 0x35000（DSI0）、SSPP 寄存器偏移与 flush 位都与 star 代码一致。
+  `fb_flip=1 fb_noclk=1` 只读探查（`cl80u`）得到 loader 的配置：
+  - ctl0：`intf 0x2`（INTF_1=DSI0）、`fetch 0x30000`（VIG0+VIG1 在取数），
+    `layers 01000005 01000028`（VIG0 在 LM0、VIG1 在 LM1，各 720x3200 并排）；
+  - vig0：`src 0c8002d0 at 00000000 out 0c8002d0 at 00000000 addr ea600000
+    stride 00001680 format 000237ff op 80000000`；
+  - vig1：同尺寸，`src_xy x=0x2d0`（右半屏），`addr ea600000`；
+  - intf1：`frames 41369 -> 41381` / 200 ms（60 Hz），TE 驱动 command mode。
+  以前 `fb_flip=1` 崩溃是因为遍历了 SM8750 的 10 条 pipe（读 dma4/dma5）；
+  现在 pipe 是否存在由 `CTL_FETCH_PIPE_ACTIVE` 位决定（fetch_tbl：VIG0-3 位 16-19，
+  DMA0-5 位 0-5），不再读未开时钟的 pipe。
+- **第二块缓冲 B 的位置**：splash 区 `0xEA600000` 只有 `0x2300000`（35 MiB =
+  36,700,160 B），两块 1440x3200x4（18,432,000 B）共需 36,864,000 B，差 163,840 B。
+  B 放在 `0xEB794000`（4 KiB 对齐，不再 1 MiB 取整），到 `0xEC928000`，末尾
+  163,840 B 落在紧随其后的 `dfps_data_region`（`0xEC900000`..`0xECA00000`）里。
+  `flip_start` 在首次写 B 前保存这段 dfps 数据（`dfpsSave`），quiesce/poweroff 时
+  写回。显示走 apps_smmu（DT `iommus = <&apps_smmu 0x820 0x402>`，fault 配置
+  `non-fatal`）；实测切到 B 后 DPU flush 正常清零、INTF 帧计数继续走（见下）。
+- **时钟**：`flip_clocks()` 的 dispcc/GCC 偏移是 SM8750 的，SM8350 不安全；loader
+  让显示常开、时钟已开，所以 `fb_noclk` 默认改为 1，mars 不再写 dispcc。
+- **节拍与缩放**：
+  - `fb_beat=0`：GPU 完成后立即显示，不再等驱动节拍（实测每帧省 ~8-9 ms）。
+  - `fb_filter=2` + `FAST_FRAMES=0`：任何到来的帧都用最近邻画（mars 实测 ~8-9 ms），
+    只有停帧 40 ms 后的 settle 才双线性重画（清晰静态）。原 `FAST_FRAMES=2`
+    让停顿后的前两帧（手势第一帧、或渲染慢于 40 ms 时的每一帧）都走双线性，
+    mars 上单帧 16-30 ms，是滑动卡顿的直接来源。
+  - `fb_pri=92`（presenter/helper 线程优先级）、`adreno_speed=10
+    adreno_speed_floor=10`（GPU 840 MHz，speed 10/10，稳定）。
+- **验证**（`cl81a`/`cl81d`/`cl81e`/`cl82a`，fast restart 复用 ramdisk）：
+  - `cl80v`（fb_flip=2 fb_noclk=1）起：`ctl0, pipes 0x3 (flush 0x20003); frames
+    flip between 0xea600000 and 0xeb794000`，`163840 bytes of the dfps data ...
+    saved`；连续翻页后 `flip: 257/513 frames flipped, 0 flips not taken within
+    40 ms`（CTL flush 全部在 40 ms 内被刷新取走，B 扫描未卡死管线）。
+  - 控制中心下拉 trace（`touch_lat=1`，`tl: s/v`）：
+    - `fb_filter=2`（FAST_FRAMES=2，`cl81a`）：绘制帧 `done-ready` 16-31 ms，
+      帧间 50-90 ms；
+    - `fb_filter=0`（`cl81d`）：`done-ready` 8-9 ms，连续段 `ready` 间隔 16.2 ms
+      （约 60 fps）；
+    - `fb_filter=2` + FAST_FRAMES=0（`cl82a`）：`done-ready` 8-9 ms，连续段
+      `ready` 间隔 17-22 ms（约 45-60 fps）。
+  - 仍存在的瓶颈：backboardd 用户态 Metal（Mesa/freedreno）每次 commit
+    `tl: mt ... encode ~32 ms/帧, refresh ~32 ms/帧`（`buffer_textures_refresh`
+    拷贝），是手势帧率的主要剩余限制；120 Hz 面板需 DSI 时序切换（见
+    `hackios-mars/devices/mars/panel.md`，DCS 0x60=0x08 序列 + DSI/DPU timing
+    寄存器），未做；Settings 冷启动 watchdog 仍在。
+- **产物**：`patches/ci-flip.patch`（MiniFramebufferFlip.inc + Pacing.inc）。
+  最终 payload `cl82b` = `local-flip5`（md5 `68e9daa953aeb818c84cf07c77a8928e`）
+  + root35/root47 + cmdline 追加
+  `fb_flip=2 fb_noclk=1 fb_beat=0 fb_filter=2 fb_pri=92 adreno_speed=10
+  adreno_speed_floor=10`（另保留 `fb_threads=4 fb_dcs=4`）。
+
+
+## 53. 2026-12-16 物理按键：PMIC 按键驱动（ci-buttons）
+
+- 现象：按电源键无反应。此前也没有任何驱动读 PMIC 按键。
+- 实现（`patches/ci-buttons.patch`）：`bsd/dev/star/annibale_buttons.c`，
+  内核线程每 16 ms 经 SPMI PMIC arbiter（core `0x0c440000`、cnfg `0x0c40a000`、
+  observer `0x0e600000`，ARB_SYSTEM=0，每通道 0x80）只读两个状态寄存器：
+  - PMK8350 PON（slave 0，peripheral 0x13，mars channel 83，type 0x01 subtype 0x09，
+    reg 0x10 RT_STATUS：KPDPWR bit7 电源键、RESIN bit6 音量减）；
+  - PM7325 GPIO6（slave 1，peripheral 0x8d，mars channel 117，type 0x10 subtype 0x11，
+    reg 0x10 LEVEL bit0=1 松开/0 按下，音量加）。
+  两帧一致去抖、上电时按住的键要先看到松开；边沿通过
+  `annibale_touch_post(ANNIBALE_BUTTON_DOWN/UP, ANNIBALE_BUTTON_LOCK/VOLUME_UP/
+  VOLUME_DOWN, 0, 0)` 发给 libannibale-touch，由 backboardd 转成 HID 事件。
+  `buttons=0` 可关；`annibale_input_init()` 里调用 `annibale_buttons_init()`。
+- 验证：`buttons: PMIC arbiter version 50020000, 512 channels`、两路 identify 与
+  初始状态日志；按键日志 `buttons: power PRESSED` / `released after N ms`。
+- 同时发现并修复：`loader_return_after=1200` 会让内核 20 分钟后把控制权交回
+  loader（xnuloader），之后按电源键看起来无反应；交互启动 cmdline 改为
+  `loader_return_after=0`。

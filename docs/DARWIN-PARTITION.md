@@ -2225,9 +2225,10 @@ DPU 7.0，面板由 loader 以 60 Hz 驱动）：
 
 ## 55. 2026-12-16 Wi-Fi（QCA6490）与 Safari 网页
 
-- 内核 Wi-Fi 栈：`patches/ci-wifi.patch`（33 个文件，源码按职责拆成 `hakios.wifi_pcie.c` + 8 个
+- 内核 Wi-Fi 栈：`patches/ci-wifi.patch`（34 个文件，源码按职责拆成 `hakios.wifi_pcie.c` + 8 个
   `hakios.wifi_pcie_*.inc` 与其余 `hakios.*` 模块）、`patches/ci-sandbox.patch`（MobileSafari / WebKit
   扩展需要的 sandbox extension）、`tools/mk-ath11k.sh` + `tools/hakios-ath11k-profile.py` +
+   `bsd/kern/kern_event.c`（`kev_post_msg_internal()` 对 `total_size > MLEN && <= MCLBYTES` 改用 `m_getcl` 簇 mbuf）+
   `wifi/lx/`（Linux 7.0.14 ath11k 的 QCA6490 profile 与 LinuxKPI/mac80211/WPA2 层）。`makedefs/MakeInc.def`
   用 `HAKIOS_OBJECTS` 链入 `ath11k-build/out/ath11k.o`，CI 的 `build-xnu.yml` 同步增加 patch 与 ath11k 构建步骤。
 - 实机结果：Settings 的 Wi-Fi 页可扫描并加入 WPA2 网络；日志出现
@@ -2247,3 +2248,9 @@ DPU 7.0，面板由 loader 以 60 Hz 驱动）：
   改为静态 `LCK_MTX_DECLARE(pcie_lock, ...)` + `lck_mtx_sleep_deadline`；`loader-mars.patch` 增加
   fastboot download/upload 20 秒超时与 `USB->abort_xfer` 防端点卡死，重打包 `out/mars37.hkub.gz`
   （loader.efi 97,792 B，HKUB 102,400 B，gzip 46,658 B）。
+- 新网络加入卡确认（cl100）：iOS 26 的 `EVENT_ASSOC_DONE` 总长 500 B、`EVENT_LQM_CHANGED` 总长 512 B，
+  `kev_post_msg_internal()` 原先只允许单 mbuf（`total_size > MLEN`）返回 `EMSGSIZE`（日志
+  `apple80211: kev_post_msg(code 9, 460 bytes) error 40`），wifid 收不到加入完成事件，Settings 输入密码后
+  停在 `Joining...`、确认按钮灰。`ci-wifi.patch` 现包含 `bsd/kern/kern_event.c`，cl100 实机在 Settings
+  Wi-Fi 页输入密码并点确认成功加入 `TP-LINK_5G_F25A`（无 `kev_post_msg` 错误，对勾与状态栏 Wi-Fi 图标
+  显示），Safari 打开 `https://example.com/` 正常；截图 `docs/shots/ios26-wifi-connected-settings-1440x3200.png`。

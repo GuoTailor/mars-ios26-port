@@ -106,5 +106,6 @@ QCA6490（PCIe；`17cb:1103`，SM8350 PCIe root complex 0）。2026-12-16 已在
 ## 设备身份（identity）
 
 - 从使用者自己持有的 iOS 26 IPSW 设备树提取（参考 UniXNU-zeta `scripts/make-zeta-adt.py`、IOS-LISA `make-lisa-adt.py`）。
+- 当前基线为 iPhone 16 Pro Max（`iPhone17,2` / `D94AP`，`identity-d94ap.h`，屏幕 1320×2868@3），对应 1440×3200 面板比例最接近的大屏机型；`CAEnableMedina=false` 偏好绕过 SIL。更换 identity 后须删除持久 `/private/var` 中的 `com.apple.MobileGestalt.plist` 缓存并冷启动一次，让 MobileGestalt 按新设备树重建。
 - identity 影响 UI 形态（如 `thin-bezel`、`oled-display`、`artwork-device-idiom`；缺省会被识别为带 Home 键的旧机型，手势行为错误）。
 - 仓库不包含 IPSW 或提取产物。

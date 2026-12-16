@@ -33,12 +33,15 @@ Ubuntu 22.04 的 clang-14 在链接前会报 `error: fixup value out of range`�
 
 ```sh
 LOADER_CC=clang-15 LOADER_LINK=lld-link-15 \
-LOADER_IDENTITY=$PWD/arch/arm64/boot/identity-v59ap.h \
+LOADER_IDENTITY=$PWD/arch/arm64/boot/identity-d94ap.h \
 bash arch/arm64/boot/build.sh
 ```
 
-当前基线使用 `identity-v59ap.h`（iPhone 16e / V59AP，避免 QuartzCore exclaves 指示灯失败）；
-`loader.efi` 97,792 B，打包为 102,400 B 的 HKUB 容器，gzip 后为 `out/mars37.hkub.gz`（46,658 B）。
+当前基线使用 `identity-d94ap.h`（iPhone 16 Pro Max / `iPhone17,2` / `D94AP`，屏幕 1320×2868@3，
+`island-notch-location=144`；配合 `CAEnableMedina=false` 偏好绕过 SIL，不再改 QuartzCore 缓存）；
+`loader.efi` 98,304 B（md5 `c8e48a9e766bfbcfb01b3a4209ca3bb3`），打包为 102,400 B 的 HKUB 容器，
+gzip 后为 `out/mars38.hkub.gz`（46,802 B，md5 `4de57ac7990899edc04fd1fcb966c73a`）；
+旧 `identity-v59ap.h` / `out/mars37.hkub.gz` 保留回退。
 
 ## 3. 修补内容
 

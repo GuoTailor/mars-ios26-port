@@ -2254,3 +2254,69 @@ DPU 7.0，面板由 loader 以 60 Hz 驱动）：
   停在 `Joining...`、确认按钮灰。`ci-wifi.patch` 现包含 `bsd/kern/kern_event.c`，cl100 实机在 Settings
   Wi-Fi 页输入密码并点确认成功加入 `TP-LINK_5G_F25A`（无 `kev_post_msg` 错误，对勾与状态栏 Wi-Fi 图标
   显示），Safari 打开 `https://example.com/` 正常；截图 `docs/shots/ios26-wifi-connected-settings-1440x3200.png`。
+
+## 56. 2026-12-17 还原 QuartzCore 缓存、CAEnableMedina 绕过 SIL、iPhone 16 Pro Max 身份与 1320×2868 画布
+
+- 目标：撤销此前在 `dyld_shared_cache_arm64e.01` 把 QuartzCore `SILManager` 失败路径改成返回 NULL
+  的缓存补丁；按 `hackios-redmi-k90-annibale` 的 `CAEnableMedina=false` 偏好绕过 SIL；把机型身份
+  换成与小米 11 Pro 1440×3200 面板比例最接近的 iPhone 16 Pro Max（`iPhone17,2` / `D94AP`），并
+  评估显示效果。
+- QuartzCore 缓存还原：
+  - 原补丁位于 QuartzCore `__TEXT` `0x1840f1710`：原版 `bl 0x186bd7040`（指令字 `0x94ab964c`，
+    走到 abort），旧 cache5 改成 `b 0x1840f11fc`（`0x17fffebb`，返回 NULL），并重签了 FIPS HMAC。
+  - 从未打过补丁的 `zword-eval/dsc84/dyld_shared_cache_arm64e.01`（md5
+    `36e878188e039b028bb645e0c3ba0cb6`）复制回原版 4 字节指令（文件偏移 `0x405d710`）和 32 字节
+    HMAC（`0x6b9cc82`）；tree-build 内缓存的 `.01` 整文件 md5 现与原版一致，QuartzCore 指令与签名
+    均为原版，不再依赖缓存改写。
+- SIL 绕过偏好：
+  - 在 tree-build 的 `/private/var/mobile/Library/Preferences/com.apple.coreanimation.plist` 与
+    持久 ANNFS `/private/var/mobile/Library/Preferences/com.apple.coreanimation.plist` 各写入同一份
+    62 B 二进制 plist `{"CAEnableMedina": false}`（mode `644`，uid/gid `501:501`），与 K90
+    `userland/build.sh` 的写法一致；guest 侧 base64/十六进制检查与宿主 `plistlib` 解析均确认。
+- iPhone 16 Pro Max / D94AP 身份与画布：
+  - 身份源为 iPhone17,2 26.5.2 23F84 IPSW 的 `DeviceTree.d94ap.im4p`（65,111 B），经
+    `mkidentity.py` 生成 `identity-d94ap.h`：platform `t8140`、target-type `D94`、目标子类型
+    `D94AP`、model `iPhone17,2`、屏幕 1320×2868@3、`artwork-device-subtype=2868`、
+    `island-notch-location=144`、`display-corner-radius` `3e00000001000000`、`has-exclaves=1`、
+    `product-name`/`description` `iPhone 16 Pro Max`。
+  - 用 `LOADER_IDENTITY=$PWD/arch/arm64/boot/identity-d94ap.h` 重建 `loader.efi`（98,304 B，md5
+    `c8e48a9e766bfbcfb01b3a4209ca3bb3`），打包 HKUB 102,400 B 后 gzip 为
+    `out/mars38.hkub.gz`（46,802 B，md5 `4de57ac7990899edc04fd1fcb966c73a`）。
+  - tree-build 新增 `System/Library/EventTimingProfiles/D94.Default.plist`、
+    `D94.Touch.plist`（由 V54 同名文件复制），避免新身份缺 Event Timing Profile 弹
+    `Misconfigured Device`。
+  - 重建 `root53.apfs`（8,096,309,248 B，md5 `3bdb463d6ce34ee6a3e544c3a524c8bb`；139,818 文件、
+    120,526 目录、1,949 符号链接），拆为 `root53-1.bin`（4,026,531,840 B，md5
+    `1c470102a74951a4b62aaa9d6dc0d8b4`）与 `root53-2.bin`（4,069,777,408 B），沿用
+    `write_root53.sh` 的 Android 侧 `dd` 保护写入 `sda35`（start 444422144、size 50331648）并回读
+    核验 `OK: darwin holds the current root image`；darwin 12 GiB 起的 ANNFS 数据保持不变。
+  - 新画布 `payload-ios26cl101.bin`（12,957,824 B，md5 `1e5b3800bc3fbfa0454c7e0f149dc7d9`）：
+    `kernel-cl100.bin`（md5 `a5d1076c220e6bc0b20b75d17e744055`）不变，cmdline 在 cl92 基础上追加
+    `fbwidth=1320 fbheight=2868 fbpitch=460`（`cmdline-cl101.txt` 661 B）。
+- 换身份后 MobileGestalt 缓存根因：
+  - 首次以 D94AP 启动无 SIL abort，但 SpringBoard 显示 2 列巨大图标；确认持久 ANNFS 里仍是 V59
+    时期生成的旧 `com.apple.MobileGestalt.plist`（10,219 B），UIScreen 读到旧屏幕参数（缩放率异常）。
+  - 删除 guest 的 `/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist`
+    和 `/private/var/mobile/Library/Caches/com.apple.MobileGestalt.plist` 后冷重启，MobileGestalt
+    按新 DeviceTree 重建缓存（10,209 B，`CacheVersion 23F84`），UIScreen 恢复 440×956@3、4 列布局。
+    K90 在 `userland/src/boot/init_mount.inc` 每次启动都 unlink 该缓存以让 loader 设备树属性生效；
+    mars 目前没有对应 init 钩子，更换 identity/画布时需先清一次该缓存再冷启动。第三轮启动确认新缓存
+    与 root53/CA 偏好均可跨重启保留。
+- 实机验证（2026-12-17，mars38 + root53 + cl101，三轮启动；当前留机在 iOS 主屏）：
+  - 日志 `GenericARMPE: platform "D94AP"`、`libignition: 1: hardware target : d94ap`、
+    `MiniIOMobileFramebuffer: display 1320x2868 on a panel of 1440x3200 (5760 bytes per row)`、
+    `milestone: first_frame at 460.867 s (swap 1)`；guest `hw.model=D94AP`、`hw.machine=iPhone17,2`；
+    `ioreg` `/chosen` 的 `display-scale=3`、`display-size=1320x2868`，`/product` 的
+    `artwork-scale-factor=3`、`artwork-device-subtype=2868`、`product-name=iPhone 16 Pro Max`。
+  - 全日志检索 `Failed to create SILManager` / `Invalid indicator name` /
+    `CASecureIndicatorLayerInvalidName` / `Misconfigured Device` 均为 0 次；CA 偏好与 MG 缓存校验通过。
+  - 主屏为 440×956 点的 iPhone 16 Pro Max 布局（4 列图标、搜索胶囊、dock），充电电池图标位于右上；
+    新截图 `docs/shots/ios26-iphone16pm-home-1440x3200.png`（1440×3200，md5
+    `2977d7057542cc6be2e3af0e52c7c91b`）。
+  - 面板比例：mars 1440×3200 为 20:9（H/W 2.2222）；D94 1320×2868 为 2.1727，差 2.23%。
+    内核把 1320×2868 缩放到 1440×3200（横向 ×1.0909、纵向 ×1.1158，约 2.3% 各向异性），像素数
+    3,785,760 比旧 V59 1125×2436 的 2,740,500 多 38%，物理尺寸 6.9 英寸也最接近 6.81 英寸面板；
+    严格最接近比例的 1206×2622 机型仅近 0.07 个百分点但分辨率低 16%、对角线 6.3 英寸，因此
+    16 Pro Max 是实际最佳折中，但 20:9 面板上仍非逐像素原生。
+  - 既有问题：主屏左上状态栏时钟仍未绘制（旧 V59 截图 `ios26-battery-home-1440x3200.png` 同样缺），
+    与本次身份/画布切换无关，本次未处理。

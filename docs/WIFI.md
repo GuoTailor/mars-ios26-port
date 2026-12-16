@@ -54,6 +54,8 @@ Safari 网页渲染依赖三个 WebKit ExtensionKit 扩展（`com.apple.WebKit.W
    本移植早期 tree-build 丢掉了整个 `ExtensionKit`，从 `tree-os2` 恢复后重建根镜像 `root52.apfs`
    （8,096,309,248 B，`mkapfs_lowmem.py -z -o root52.apfs ROOT=tree-build`；按 `dd bs=4M count=960` /
    `skip=960` 拆成 `root52-1.bin`/`root52-2.bin`，在 Android 下用 `su -c dd` 写入 `sda35` 并做首尾 MD5 回读）。
+   当前基线 `root53` 在 `root52` 基础上只还原原版 dyld 共享缓存并加入 D94 EventTimingProfiles，
+   上述 `ExtensionKit` 与 Cryptex 内容不变（见 `DARWIN-PARTITION.md` §56）。
 
 2. **SystemCryptex / AppCryptex 内容**：`094-54345-109.dmg`（SystemCryptex）与
    `094-54871-112.dmg`（AppCryptex）是两个 sealed APFS 卷（`bt_flags=0x1c2`：HASHED+NOHEADER，
@@ -102,6 +104,7 @@ Safari 网页渲染依赖三个 WebKit ExtensionKit 扩展（`com.apple.WebKit.W
   `USB->abort_xfer(endpoint)` 并退出传输，防止主机脚本被终止（例如 `oem log`/`get_staged` 超时）后端点永久占用；
 - 运行态（有 kernel）的 3 s 超时同样 `abort_xfer`；
 - `out/mars37.hkub.gz` 用更新后的 `loader.efi`（97,792 B，identity V59AP）重打包为 102,400 B HKUB / 46,658 B gzip；2026-12-16 cl99+root52 启动经该 loader 验证。
+- `out/mars38.hkub.gz`（46,802 B，identity D94AP / iPhone 16 Pro Max，`loader.efi` 98,304 B）与 `cl101` + `root53` 于 2026-12-17 启动正常，日志仍有 `THE NETWORK IS JOINED` 与 link 事件。
 
 ## 6. 实机验证记录（2026-12-16）
 

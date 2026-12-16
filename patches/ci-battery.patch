@@ -1,0 +1,3899 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 3e4ce0b..ae7dca5 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -111,6 +111,9 @@ bsd/dev/monotonic.c         optional config_cpu_counters
+ bsd/dev/star/annibale_adreno.c		standard
+ bsd/dev/star/annibale_input.c	standard
+ bsd/dev/star/annibale_buttons.c	standard
++bsd/dev/star/annibale_sleep.c		standard
++bsd/dev/star/annibale_battery.c	standard
++bsd/dev/star/annibale_adsp.c		standard
+ bsd/dev/star/annibale_goodix.c	standard
+ bsd/dev/star/annibale_image.c		standard
+ bsd/dev/star/annibale_ufs.c		standard
+diff --git a/bsd/dev/star/annibale_adreno.c b/bsd/dev/star/annibale_adreno.c
+index 0be3db1..d21e03e 100644
+--- a/bsd/dev/star/annibale_adreno.c
++++ b/bsd/dev/star/annibale_adreno.c
+@@ -4044,6 +4044,7 @@ star_gpu_speed_tick(void)
+  */
+ void annibale_gpu_report(const char *why);
+ bool annibale_gpu_recover(void);
++extern void annibale_cpufreq_boost_gpu(void);
+ 
+ uint32_t
+ annibale_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
+@@ -4078,6 +4079,7 @@ annibale_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t c
+ 	}
+ 	gpu_times();
+ 	star_gpu_speed_tick();
++	annibale_cpufreq_boost_gpu();
+ 	if (++gpu_fence == 0) {
+ 		gpu_fence = 1;
+ 	}
+diff --git a/bsd/dev/star/annibale_adsp.c b/bsd/dev/star/annibale_adsp.c
+new file mode 100644
+index 0000000..ea646e9
+--- /dev/null
++++ b/bsd/dev/star/annibale_adsp.c
+@@ -0,0 +1,1055 @@
++/*
++ * The audio DSP of the Xiaomi 11 Pro (mars), started for its battery manager.
++ *
++ * On SM8350 the audio DSP (LPASS ADSP) also runs the battery's and the charger's management:
++ * the fuel gauge and the charging. The operating system only asks it how things are through
++ * PMIC_RTR_ADSP_APPS (owner 32778): Android's qti_battery_charger.c and Linux's qcom_battmgr.c
++ * over pmic_glink.c speak that protocol. This driver brings the DSP up the way the rest of the
++ * bring-up was first written for redwood/mars (hackios-mars drivers/audio/hakios.adsp.c), opens
++ * GLINK and its PMIC_RTR_ADSP_APPS channel, asks the battery manager for the battery and USB
++ * properties, and hands them to bsd/dev/star/annibale_battery.c and iokit/Kernel/AnnibaleBattery.cpp.
++ *
++ * Steps (boot-arg adsp=1 runs all of them on a thread of its own; adsp_step=N stops after N):
++ *   1  reads   the shared memory: our partition with the DSP, its items, its last words
++ *   2  reads   the firmware in the image (fw/adsp.mdt, fw/adsp.bNN), checks it against its header
++ *   3  writes  the always-on processor's mailbox open, unless it is
++ *   4  asks    TrustZone to take the image's header (image 1) and where the image will be; a
++ *              DSP that a kernel before this one left running is asked to stop and shut down first
++ *   5  writes  the image into the DSP's memory, and reads it back
++ *   6  writes  our SMP2P item (429) into the shared memory, and our two marks of GLINK to zero
++ *   7  asks    RPMh for the DSP's rails (lcx.lvl and lmx.lvl), writes "adsp: on" to the
++ *              always-on processor, asks TrustZone to authenticate and start the DSP, and watches
++ *              for its first words (answering in our item what SMP2P has us answer)
++ *   8  reads   GLINK's queues
++ *   9  writes  our side of GLINK: the versions, the channels opened both ways, our intents; from
++ *              here a thread of ours listens, and the battery manager is asked every battmgr_ms
++ *
++ * More boot-args: adsp_trace=1 (every line of the steps), adsp_pause=MS, adsp_new=K,
++ * adsp_wait=S, adsp_keep=1, adsp_again=1, adsp_memory=HEX, adsp_step=N.
++ * Battery manager: battmgr=0 (off), battmgr=2/3 (every property once for the log), battmgr_ms=MS
++ * (full round, default 1000), battmgr_plug=MS (USB/status look between rounds, default 250),
++ * batt_sdp_ma=MA (the input/charge current limit given to the charger's mtbf-current property on
++ * a computer's SDP port, default 900; 0 leaves the firmware's 500 mA), batt_sdp_icl=UA (standard
++ * input current limit asked for, default 0), batt_usb_type=N (adapter type asked of the DSP for
++ * an SDP port: 0 off, 2 DCP, 3 CDP), batt_fcc=UA (constant charge current asked of the DSP; 0
++ * leaves it), batt_chg_div=N (charge counter divisor: 1 or 100).
++ *
++ * Addresses are from the phone's device tree (qcom,lpass@3700000, qcom,smp2p-adsp,
++ * qcom,glink/adsp, qcom,ipcc@408000, power-controller@c300000, reserved-memory
++ * pil_adsp_region@86100000), layouts from Linux (hakios.adsp.c / hakios.wifi.c).
++ */
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <os/atomic_private.h>
++#include <mach/mach_types.h>
++#include <mach/vm_param.h>
++#include <vm/memory_types.h>
++#include <vm/vm_kern.h>
++#include <pexpert/pexpert.h>
++#include <sys/errno.h>
++#include <sys/systm.h>
++#include <sys/annibale_battery.h>
++
++extern void annibale_sleep_ms(uint32_t ms);
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
++extern uint64_t kvtophys(vm_offset_t va);
++extern kern_return_t thread_terminate(thread_t thread);
++extern void loader_log_putc(char c);
++extern const uint8_t *annibale_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
++
++static LCK_GRP_DECLARE(adsp_lock_group, "annibale-adsp");
++static LCK_MTX_DECLARE(aop_mailbox_lock, &adsp_lock_group);
++static LCK_MTX_DECLARE(smem_alloc_lock, &adsp_lock_group);
++static LCK_MTX_DECLARE(rsc_lock, &adsp_lock_group);
++
++#define STEPS                   9
++#define LAST_STEP               9
++#define ADSP_MEMORY_DEFAULT     0x86100000u     /* dt: reserved-memory pil_adsp_region@86100000 */
++#define ADSP_MEMORY_SIZE        0x04000000u     /* the 64 MiB mapped while the image is written */
++#define PAS_ADSP                1               /* dt: qcom,pas-id */
++
++static uint32_t last_step, pause_ms = 2200;
++static uint32_t step;
++static uint32_t new_from;
++static char last_write[96] = "nothing written";
++static bool leaving;
++static uint32_t adsp_memory = ADSP_MEMORY_DEFAULT;
++static bool keep;
++
++/* Every line goes to the loader's log as well (as annibale_adreno.c and annibale_goodix.c do). */
++static LCK_MTX_DECLARE(say_lock, &adsp_lock_group);
++static bool quiet;
++
++static void
++say_line(const char *line, bool aloud)
++{
++	if (leaving) {
++		for (const char *c = line; *c != 0; c++) {
++			loader_log_putc(*c);
++		}
++		return;
++	}
++	lck_mtx_lock(&say_lock);
++	if (!quiet || aloud) {
++		for (const char *c = line; *c != 0; c++) {
++			loader_log_putc(*c);
++		}
++	}
++	printf("%s", line);
++	lck_mtx_unlock(&say_lock);
++}
++
++static int say(const char *format, ...) __printflike(1, 2);
++static int tell(const char *format, ...) __printflike(1, 2);
++
++static int
++say(const char *format, ...)
++{
++	char line[400];
++	va_list list;
++	int length;
++
++	va_start(list, format);
++	length = vsnprintf(line, sizeof(line), format, list);
++	va_end(list);
++	say_line(line, false);
++	return length;
++}
++
++static int
++tell(const char *format, ...)
++{
++	char line[400];
++	va_list list;
++	int length;
++
++	va_start(list, format);
++	length = vsnprintf(line, sizeof(line), format, list);
++	va_end(list);
++	say_line(line, true);
++	return length;
++}
++#define printf say
++
++static void
++sleep_us(uint32_t us)
++{
++	delay_for_interval(us, NSEC_PER_USEC);
++}
++
++static void
++sleep_ms(uint32_t ms)
++{
++	annibale_sleep_ms(ms);
++}
++
++static uint64_t
++now_us(void)
++{
++	uint64_t nanoseconds;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &nanoseconds);
++	return nanoseconds / 1000;
++}
++
++static void
++settle(void)
++{
++	__asm__ volatile ("dsb sy");
++}
++
++static bool
++option(const char *name)
++{
++	uint32_t value = 0;
++
++	return PE_parse_boot_argn(name, &value, sizeof(value)) && value != 0;
++}
++
++/* ---- register access ------------------------------------------------------------------------------- */
++
++static uint32_t __attribute__((noinline))
++rd(vm_offset_t address)
++{
++	uint32_t value;
++
++	__asm__ volatile ("ldr %w0, [%1]" : "=r" (value) : "r" (address) : "memory");
++	return value;
++}
++
++static void __attribute__((noinline))
++wr(vm_offset_t address, uint32_t value)
++{
++	__asm__ volatile ("str %w0, [%1]" : : "r" (value), "r" (address) : "memory");
++}
++
++struct block {
++	const char *name;
++	uint32_t phys, size;
++	vm_offset_t base;
++};
++
++static void
++need(struct block *b)
++{
++	if (b->base == 0) {
++		b->base = ml_io_map(b->phys, b->size);
++	}
++}
++
++static void
++hold(void)
++{
++	if (step >= new_from && pause_ms && !leaving) {
++		sleep_ms(pause_ms);
++	}
++}
++
++static void
++announce(const char *what)
++{
++	printf("adsp: step %u: %s\n", step, what);
++	hold();
++}
++
++static uint32_t
++get(struct block *b, const char *name, uint32_t offset)
++{
++	uint32_t value;
++
++	need(b);
++	value = rd(b->base + offset);
++	printf("adsp: %u: %s %s (%#x) = %#x\n", step, b->name, name, b->phys + offset, value);
++	return value;
++}
++
++static void
++put(struct block *b, const char *name, uint32_t offset, uint32_t value)
++{
++	need(b);
++	printf("adsp: %u: about to write %s %s at %#x: %#x\n", step, b->name, name, b->phys + offset, value);
++	snprintf(last_write, sizeof(last_write), "step %u wrote %#x to %s %s at %#x", step, value, b->name, name, b->phys + offset);
++	wr(b->base + offset, value);
++}
++
++#include "annibale_adsp_platform.inc"
++
++/* ---- step 1: the shared memory --------------------------------------------------------------------- */
++
++static bool
++step_survey(void)
++{
++	struct smp2p words;
++	uint32_t size = 0;
++
++	announce("read our partition with the audio DSP in the shared memory (0x80900000), and its items");
++	show_partition();
++	if (dsp_words(&words)) {
++		show_words("the DSP's item (443) is there: it has run since the phone was started", &words);
++	} else {
++		printf("adsp: %u: the DSP's SMP2P item (443) is not there: it has not run since the phone was started\n", step);
++	}
++	printf("adsp: %u: our SMP2P item (429): %s; GLINK's descriptor (478): %s, our queue (479): %s, the DSP's (480): %s\n", step,
++	    smem_item(ITEM_SMP2P_OURS, &size) ? "there" : "not there", smem_item(478, &size) ? "there" : "NOT THERE",
++	    smem_item(479, &size) ? "there" : "NOT THERE", smem_item(480, &size) ? "there" : "not there (the DSP makes it)");
++	show_crash_reason();
++	need(&ipcc);
++	printf("adsp: %u: the doorbells say %#x\n", step, rd(ipcc.base + IPCC_RECEIVED));
++	return smem_partition(SMEM_US, SMEM_ADSP, &size, &size) != 0;
++}
++
++/* ---- step 2: the firmware -------------------------------------------------------------------------- */
++
++#define MDT_HASH(flags)         (((flags) >> 24 & 7) == 2)
++#define MAX_SEGMENTS            48
++
++struct elf_segment {
++	uint32_t type, offset, vaddr, paddr, file_size, memory_size, flags, align;
++};
++
++static struct {
++	const uint8_t *header;
++	uint64_t header_size;
++	struct {
++		uint32_t at;
++		uint32_t file_size, memory_size;
++		const uint8_t *file;
++	} segment[MAX_SEGMENTS];
++	unsigned segments;
++	uint32_t size;
++} image;
++
++static const uint8_t *
++image_file(const char *name, uint64_t *size)
++{
++	const uint8_t *data = annibale_image_file("fw", name, size, NULL);
++
++	if (data == NULL) {
++		printf("adsp: %u: no fw/%s in the image: put the phone's /vendor/firmware_mnt/image/%s into the image\n", step, name, name);
++	}
++	return data;
++}
++
++static bool
++step_firmware(void)
++{
++	struct elf_segment segment;
++	const uint8_t *header;
++	uint64_t size = 0, files = 0;
++	uint32_t count, hashes = 0, lowest = ~0u, highest = 0;
++	uint8_t first[4] = { 0 };
++
++	announce("find the audio DSP's image (fw/adsp.mdt and its segments), and check it against its own header");
++	image.segments = 0;
++	header = image_file("adsp.mdt", &size);
++	if (header == NULL) {
++		return false;
++	}
++	image.header = header;
++	image.header_size = size;
++	count = size >= 52 + 2 * 32 ? header[44] | header[45] << 8 : 0;
++	memcpy(first, header, size < sizeof(first) ? size : sizeof(first));
++	if (size < 5 || memcmp(header, "\177ELF\1", 5) != 0 || count < 3 || count > MAX_SEGMENTS || 52 + 32 * count > size ||
++	    size > PAGE_SIZE) {
++		printf("adsp: %u: fw/adsp.mdt is not such a header (%02x %02x %02x %02x, %u segments, %llu bytes)\n", step, first[0],
++		    first[1], first[2], first[3], count, size);
++		return false;
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		memcpy(&segment, header + 52 + 32 * i, sizeof(segment));
++		if (MDT_HASH(segment.flags)) {
++			hashes = segment.file_size;
++		}
++		if (segment.type != 1 || MDT_HASH(segment.flags) || segment.memory_size == 0) {
++			continue;
++		}
++		if (segment.file_size > segment.memory_size) {
++			printf("adsp: %u: segment %u (%#x, %#x bytes, %#x of file) is longer than the room the header gives it\n", step, i,
++			    segment.paddr, segment.memory_size, segment.file_size);
++			return false;
++		}
++		lowest = segment.paddr < lowest ? segment.paddr : lowest;
++		highest = segment.paddr + segment.memory_size > highest ? segment.paddr + segment.memory_size : highest;
++	}
++	if (lowest == ~0u || (uint64_t)highest - lowest > ADSP_MEMORY_SIZE) {
++		printf("adsp: %u: the image's segments span %#llx bytes, the DSP's memory is %#x\n", step,
++		    (unsigned long long)(lowest == ~0u ? 0u : (uint64_t)highest - lowest), ADSP_MEMORY_SIZE);
++		return false;
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		char name[16];
++
++		memcpy(&segment, header + 52 + 32 * i, sizeof(segment));
++		if (segment.type != 1 || MDT_HASH(segment.flags) || segment.memory_size == 0) {
++			continue;
++		}
++		image.segment[image.segments].at = segment.paddr - lowest;
++		image.segment[image.segments].file_size = segment.file_size;
++		image.segment[image.segments].memory_size = segment.memory_size;
++		image.segment[image.segments].file = NULL;
++		if (segment.file_size != 0) {
++			uint64_t file_size = 0;
++
++			snprintf(name, sizeof(name), "adsp.b%02u", i);
++			image.segment[image.segments].file = image_file(name, &file_size);
++			if (image.segment[image.segments].file == NULL) {
++				return false;
++			}
++			if (file_size != segment.file_size) {
++				printf("adsp: %u: fw/%s has %llu bytes, the header says %u\n", step, name, file_size, segment.file_size);
++				return false;
++			}
++			files += file_size;
++		}
++		image.segments++;
++	}
++	if (image.segments == 0 || 52 + 32 * count + (uint64_t)hashes != size) {
++		printf("adsp: %u: not what TrustZone takes: %u segments to load, the lowest at %#x; the header file has %llu bytes, "
++		    "the header %u and the hashes %u\n", step, image.segments, lowest, size, 52 + 32 * count, hashes);
++		return false;
++	}
++	image.size = ((highest + 0xfff) & ~0xfffu) - lowest;
++	printf("adsp: %u: the image is whole: a header of %llu bytes (%u of hashes), %u segments, %llu bytes of files, %#x "
++	    "bytes of the DSP's %#x from %#x\n", step, size, hashes, image.segments, files, image.size, ADSP_MEMORY_SIZE, adsp_memory);
++	return true;
++}
++
++/* ---- step 3: the mailbox --------------------------------------------------------------------------- */
++
++static bool
++step_mailbox(void)
++{
++	bool open;
++
++	announce("open the mailbox to the always-on processor, unless it is open: words of its message memory, and its doorbell");
++	lck_mtx_lock(&aop_mailbox_lock);
++	open = mailbox_open();
++	lck_mtx_unlock(&aop_mailbox_lock);
++	return open;
++}
++
++/* ---- TrustZone, and stopping the DSP --------------------------------------------------------------- */
++
++#define SCM_64                  (1ull << 30)
++#define SCM_SIP                 (2ull << 24)
++#define SCM_CALL(service, command) ((uint64_t)(service) << 8 | (command))
++#define SCM_PAS_INIT_IMAGE      SCM_CALL(2, 1)
++#define SCM_PAS_MEM_SETUP       SCM_CALL(2, 2)
++#define SCM_PAS_AUTH_AND_RESET  SCM_CALL(2, 5)
++#define SCM_PAS_SHUTDOWN        SCM_CALL(2, 6)
++#define SCM_ONE_VALUE           1
++#define SCM_THREE_VALUES        3
++#define SCM_VALUE_AND_BUFFER    (2 | 2 << 6)
++#define SCM_INTERRUPTED         1
++
++static LCK_MTX_DECLARE(dsp_lock, &adsp_lock_group);
++static bool rails_asked;
++static bool dsp_started;
++static bool stopped_by_its_word;
++static uint32_t our_item;
++static bool smp2p_agreed, smp2p_restart_acks, smp2p_restart_acked;
++
++static void link_stop(void);
++static void battmgr_stop(void);
++
++static int32_t
++scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third, uint64_t *answer)
++{
++	uint64_t session = 0;
++
++	function |= SCM_64 | SCM_SIP;
++	printf("adsp: %u: about to ask TrustZone %s: smc %#llx, arguments %#llx, %#llx, %#llx\n", step, what, function, first,
++	    second, third);
++	snprintf(last_write, sizeof(last_write), "step %u asked TrustZone %#llx(%#llx, %#llx)", step, function, first, second);
++	for (int i = 0; i < 100; i++) {
++		register uint64_t x0 __asm__("x0") = i == 0 ? function : SCM_INTERRUPTED;
++		register uint64_t x1 __asm__("x1") = arguments;
++		register uint64_t x2 __asm__("x2") = first;
++		register uint64_t x3 __asm__("x3") = second;
++		register uint64_t x4 __asm__("x4") = third;
++		register uint64_t x5 __asm__("x5") = 0;
++		register uint64_t x6 __asm__("x6") = session;
++		register uint64_t x7 __asm__("x7") = 0;
++
++		__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4), "+r" (x5), "+r" (x6),
++		    "+r" (x7) : : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++		session = x6;
++		if (x0 != SCM_INTERRUPTED) {
++			printf("adsp: %u: TrustZone returns %d, answer %#llx\n", step, (int32_t)x0, x1);
++			*answer = x1;
++			return (int32_t)x0;
++		}
++	}
++	printf("adsp: %u: TrustZone keeps saying the call was interrupted\n", step);
++	return -1;
++}
++
++static uint32_t
++our_item_find(void)
++{
++	uint32_t size = 0, at = smem_item(ITEM_SMP2P_OURS, &size);
++
++	return at != 0 && size >= sizeof(struct smp2p) && (uint64_t)at + sizeof(struct smp2p) <= SMEM_SIZE ? at : 0;
++}
++
++static void
++dsp_listen(const struct smp2p *theirs)
++{
++	struct smp2p ours;
++
++	if (our_item == 0 || !smem_peek(our_item, &ours, sizeof(ours)) || ours.magic != SMP2P_MAGIC) {
++		return;
++	}
++	if (!smp2p_agreed) {
++		uint32_t features = (ours.version >> 8) & (theirs->version >> 8);
++
++		if ((theirs->version & 0xff) != (ours.version & 0xff)) {
++			return;
++		}
++		if (features != ours.version >> 8) {
++			smem_poke(our_item + SMP2P_AT_VERSION, features << 8 | (ours.version & 0xff));
++		}
++		smp2p_restart_acks = features & SMP2P_RESTART_ACKS;
++		smp2p_agreed = true;
++		printf("adsp: %u: the DSP and we agree on SMP2P: version %u, features %#x\n", step, ours.version & 0xff, features);
++	}
++	if (smp2p_restart_acks && ((theirs->flags & SMP2P_RESTART_DONE) != 0) != smp2p_restart_acked) {
++		smp2p_restart_acked = !smp2p_restart_acked;
++		printf("adsp: %u: the DSP's flags say it has restarted (%#x): answered in our flags (bit 1 = %u), and its SMP2P doorbell\n",
++		    step, theirs->flags, smp2p_restart_acked);
++		smem_poke(our_item + SMP2P_AT_FLAGS, (ours.flags & ~SMP2P_RESTART_ACK) | (smp2p_restart_acked ? SMP2P_RESTART_ACK : 0));
++		settle();
++		wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_SMP2P);
++	}
++}
++
++static bool
++dsp_ask_to_stop(uint32_t bound_ms)
++{
++	struct smp2p ours, theirs;
++	uint32_t at = our_item_find(), state, value_at;
++	uint64_t asked, now;
++	int entry = -1;
++
++	if (at == 0 || !smem_peek(at, &ours, sizeof(ours)) || ours.magic != SMP2P_MAGIC || (ours.version & 0xff) != SMP2P_VERSION ||
++	    (entry = smp2p_entry(&ours, OUR_ENTRY_STOP)) < 0) {
++		printf("adsp: %u: the DSP is not asked to stop first: there is no SMP2P item of ours to ask it with\n", step);
++		return false;
++	}
++	if (!dsp_words(&theirs) || smp2p_entry(&theirs, "slave-kernel") < 0) {
++		printf("adsp: %u: the DSP is not asked to stop first: its item has no entry to answer in\n", step);
++		return false;
++	}
++	state = dsp_state(&theirs);
++	if (state & DSP_STOP_ACK) {
++		printf("adsp: %u: the DSP is not asked to stop: its entry says %#x, that it has stopped when asked before\n", step, state);
++		return true;
++	}
++	if (!(state & DSP_READY) || (state & DSP_FATAL)) {
++		printf("adsp: %u: the DSP is not asked to stop first: its entry says %#x, not \"up\"\n", step, state);
++		return false;
++	}
++	need(&ipcc);
++	value_at = at + SMP2P_AT_VALUE((uint32_t)entry);
++	printf("adsp: %u: about to ask the DSP to stop: bit 0 of our entry \"%s\" at %#lx, and its SMP2P doorbell\n", step,
++	    OUR_ENTRY_STOP, SMEM_PHYS + value_at);
++	snprintf(last_write, sizeof(last_write), "step %u asked the audio DSP to stop", step);
++	smem_poke(value_at, ours.entry[entry].value | DSP_STOP);
++	settle();
++	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_SMP2P);
++	asked = now = now_us();
++	while (now - asked < bound_ms * 1000ull) {
++		if (dsp_words(&theirs) && (dsp_state(&theirs) & (DSP_STOP_ACK | DSP_FATAL))) {
++			break;
++		}
++		sleep_us(200);
++		now = now_us();
++	}
++	state = dsp_words(&theirs) ? dsp_state(&theirs) : 0;
++	printf("adsp: %u: %s after %llu.%03llu ms; its entry says %#x\n", step, state & DSP_STOP_ACK ?
++	    "THE AUDIO DSP ACKNOWLEDGES THE STOP" : "THE AUDIO DSP DOES NOT ACKNOWLEDGE THE STOP", (now - asked) / 1000,
++	    (now - asked) % 1000, state);
++	smem_poke(value_at, ours.entry[entry].value & ~DSP_STOP);
++	settle();
++	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_SMP2P);
++	return (state & DSP_STOP_ACK) != 0;
++}
++
++static bool
++dsp_shutdown(const char *why)
++{
++	uint64_t answer = ~0ull;
++	int32_t result;
++
++	printf("adsp: %u: %s: the audio DSP is asked to stop, then TrustZone to shut it down\n", step, why);
++	if (!leaving) {
++		link_stop();
++		battmgr_stop();
++	}
++	stopped_by_its_word = dsp_ask_to_stop(leaving ? 2000 : 5000);
++	result = scm("to shut the audio DSP down", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, PAS_ADSP, 0, 0, &answer);
++	if (result != 0 || answer != 0) {
++		printf("adsp: %u: TRUSTZONE DOES NOT SHUT THE AUDIO DSP DOWN: the call returns %d, its answer is %#llx\n", step, result,
++		    answer);
++		return false;
++	}
++	printf("adsp: %u: THE AUDIO DSP IS SHUT DOWN\n", step);
++	need(&ipcc);
++	wr(ipcc.base + IPCC_DISABLE, IPCC_LPASS << 16 | IPCC_SMP2P);
++	doorbells();
++	dsp_started = false;
++	mailbox_send("{class: image, res: load_state, name: adsp, val: off}");
++	if (rails_asked) {
++		rails(0);
++		rails_asked = false;
++	}
++	return true;
++}
++
++/* ---- step 4: TrustZone takes the header ------------------------------------------------------------ */
++
++static bool
++step_header(void)
++{
++	struct smp2p words;
++	vm_offset_t page = 0;
++	uint64_t answer = ~0ull;
++	int32_t result;
++
++	if (image.segments == 0) {
++		return false;
++	}
++	if (dsp_words(&words)) {
++		show_words("the DSP has left words in the shared memory", &words);
++		announce("ask TrustZone to shut down an audio DSP that a kernel before this one may have left running");
++		if (!dsp_shutdown("it may be running")) {
++			return false;
++		}
++		if (!stopped_by_its_word && !option("adsp_again")) {
++			printf("adsp: %u: THE AUDIO DSP IS NOT STARTED AGAIN: it was shut down without having acknowledged a stop "
++			    "(adsp_again=1 to try all the same)\n", step);
++			return false;
++		}
++	} else {
++		printf("adsp: %u: the DSP has left nothing in the shared memory: it has not run since the phone was started\n", step);
++	}
++
++	announce("hand the image's header to TrustZone to check its signature (image 1), in a page of ours");
++	if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("adsp: %u: no memory\n", step);
++		return false;
++	}
++	memcpy((void *)page, image.header, image.header_size);
++	for (vm_offset_t line = page; line < page + PAGE_SIZE; line += 64) {
++		__asm__ volatile ("dc civac, %0" : : "r" (line));
++	}
++	settle();
++	result = scm("to take the audio DSP's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, PAS_ADSP, kvtophys(page), 0, &answer);
++	if (result != 0 || answer != 0) {
++		printf("adsp: %u: TRUSTZONE DOES NOT TAKE THE HEADER: the call returns %d, its answer is %#llx\n", step, result, answer);
++		return false;
++	}
++	printf("adsp: %u: TRUSTZONE ACCEPTS THE AUDIO DSP'S SIGNATURE FROM THIS KERNEL\n", step);
++
++	announce("tell TrustZone where the image will be");
++	result = scm("where the image will be", SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, PAS_ADSP, adsp_memory, image.size, &answer);
++	if (result != 0 || answer != 0) {
++		printf("adsp: %u: TRUSTZONE DOES NOT TAKE THE PLACE: the call returns %d, its answer is %#llx\n", step, result, answer);
++		return false;
++	}
++	printf("adsp: %u: TrustZone takes the place: %#x bytes at %#x\n", step, image.size, adsp_memory);
++	return true;
++}
++
++/* ---- step 5: the image, in the DSP's memory --------------------------------------------------------- */
++
++static bool image_written;
++
++static uint64_t
++segment_word(unsigned s, uint32_t at)
++{
++	uint64_t word = 0;
++
++	for (unsigned b = 0; b < 8 && at + b < image.segment[s].file_size; b++) {
++		word |= (uint64_t)image.segment[s].file[at + b] << (8 * b);
++	}
++	return word;
++}
++
++static bool
++step_image(void)
++{
++	volatile uint64_t *dsp_memory;
++	uint64_t written = 0, cleared = 0, wrong = 0;
++
++	if (image.segments == 0) {
++		return false;
++	}
++	announce("put the image's segments into the audio DSP's memory, with zeroes where a segment is longer than its file, "
++	    "and read them back");
++	dsp_memory = (volatile uint64_t *)ml_io_map_unmappable(adsp_memory, ADSP_MEMORY_SIZE, VM_WIMG_WCOMB);
++	snprintf(last_write, sizeof(last_write), "step %u wrote the image at %#x", step, adsp_memory);
++	for (unsigned s = 0; s < image.segments; s++) {
++		volatile uint64_t *to = dsp_memory + image.segment[s].at / 8;
++
++		if ((image.segment[s].at | image.segment[s].memory_size) & 7) {
++			printf("adsp: %u: a segment that does not begin and end at a multiple of eight bytes: not written\n", step);
++			ml_io_unmap((vm_offset_t)dsp_memory, ADSP_MEMORY_SIZE);
++			return false;
++		}
++		for (uint32_t i = 0; i < image.segment[s].memory_size; i += 8) {
++			to[i / 8] = segment_word(s, i);
++		}
++		written += image.segment[s].file_size;
++		cleared += image.segment[s].memory_size - image.segment[s].file_size;
++	}
++	settle();
++	for (unsigned s = 0; s < image.segments; s++) {
++		volatile uint64_t *from = dsp_memory + image.segment[s].at / 8;
++
++		for (uint32_t i = 0; i < image.segment[s].memory_size; i += 8) {
++			wrong += from[i / 8] != segment_word(s, i);
++		}
++	}
++	printf("adsp: %u: %u segments, %llu bytes written and %llu cleared; read back, %llu words of eight bytes differ\n", step,
++	    image.segments, written, cleared, wrong);
++	settle();
++	ml_io_unmap((vm_offset_t)dsp_memory, ADSP_MEMORY_SIZE);
++	image_written = wrong == 0;
++	return image_written;
++}
++
++/* ---- step 6: our SMP2P item ------------------------------------------------------------------------ */
++
++static struct block smem_lock = { "shared memory's lock", 0x01f43000, 0x1000 };
++#define LOCK_OWNER              0x000
++#define LOCK_US                 1u
++
++static bool
++our_item_make(uint32_t partition)
++{
++	struct smem_partition header;
++	struct smem_entry entry;
++	const uint32_t item_size = (sizeof(struct smp2p) + 7) & ~7u, need_bytes = sizeof(entry) + item_size;
++	uint32_t owner = ~0u, at;
++	bool made = false;
++
++	lck_mtx_lock(&smem_alloc_lock);
++	need(&smem_lock);
++	printf("adsp: %u: about to take the lock (%#x), write an entry for item %u with %u bytes behind it at the partition's mark, "
++	    "move the mark by %u, and release the lock\n", step, smem_lock.phys + LOCK_OWNER, ITEM_SMP2P_OURS, item_size, need_bytes);
++	snprintf(last_write, sizeof(last_write), "step %u took the shared memory's lock", step);
++	for (uint32_t ms = 0; ms <= 1000; ms++) {
++		wr(smem_lock.base + LOCK_OWNER, LOCK_US);
++		owner = rd(smem_lock.base + LOCK_OWNER);
++		if (owner == LOCK_US) {
++			break;
++		}
++		sleep_ms(1);
++	}
++	if (owner != LOCK_US) {
++		printf("adsp: %u: THE LOCK IS HELD BY PROCESSOR %u AND STAYS SO FOR A SECOND: nothing is written\n", step, owner);
++		lck_mtx_unlock(&smem_alloc_lock);
++		return false;
++	}
++	if (!smem_peek(partition, &header, sizeof(header)) || header.free_uncached > header.free_cached ||
++	    header.free_cached > header.size) {
++		printf("adsp: %u: the partition's marks make no sense: nothing is written\n", step);
++		goto out;
++	}
++	for (at = sizeof(header); at < header.free_uncached;) {
++		if (!smem_peek(partition + at, &entry, sizeof(entry)) || entry.canary != SMEM_CANARY || entry.item == ITEM_SMP2P_OURS ||
++		    entry.size > header.size) {
++			break;
++		}
++		at += sizeof(entry) + entry.padding_header + entry.size;
++	}
++	if (at != header.free_uncached) {
++		printf("adsp: %u: the partition's entries do not end at its mark (+%#x, the mark is +%#x), or the item has appeared: "
++		    "nothing is written\n", step, at, header.free_uncached);
++		goto out;
++	}
++	if (at + need_bytes > header.free_cached) {
++		printf("adsp: %u: no room: %u bytes wanted, %u free: nothing is written\n", step, need_bytes, header.free_cached - at);
++		goto out;
++	}
++	smem_poke(partition + at, SMEM_CANARY | ITEM_SMP2P_OURS << 16);
++	smem_poke(partition + at + 4, item_size);
++	smem_poke(partition + at + 8, item_size - (uint32_t)sizeof(struct smp2p));
++	smem_poke(partition + at + 12, 0);
++	settle();
++	smem_poke(partition + __builtin_offsetof(struct smem_partition, free_uncached), at + need_bytes);
++	settle();
++	made = true;
++out:
++	wr(smem_lock.base + LOCK_OWNER, 0);
++	printf("adsp: %u: the lock is released (it reads %u)\n", step, rd(smem_lock.base + LOCK_OWNER));
++	lck_mtx_unlock(&smem_alloc_lock);
++	return made;
++}
++
++static void glink_reset(void);
++
++static bool
++step_our_item(void)
++{
++	struct smem_partition header;
++	struct smp2p ours;
++	uint32_t cacheline = 0, size = 0, partition, name[4] = { 0 };
++
++	announce("look for an SMP2P item of ours (429) in our partition with the audio DSP, make it if there is none, and fill it in");
++	partition = smem_partition(SMEM_US, SMEM_ADSP, &cacheline, &size);
++	if (partition == 0 || !smem_peek(partition, &header, sizeof(header))) {
++		printf("adsp: %u: there is no such partition\n", step);
++		return false;
++	}
++	our_item = our_item_find();
++	if (our_item != 0) {
++		printf("adsp: %u: item %u is there, at %#lx: a kernel before this one made it, and it is used again\n", step,
++		    ITEM_SMP2P_OURS, SMEM_PHYS + our_item);
++	} else {
++		if (!our_item_make(partition)) {
++			return false;
++		}
++		our_item = our_item_find();
++		if (our_item == 0) {
++			printf("adsp: %u: THE ITEM IS NOT FOUND where it was just made\n", step);
++			return false;
++		}
++		printf("adsp: %u: item %u made, at %#lx\n", step, ITEM_SMP2P_OURS, SMEM_PHYS + our_item);
++	}
++	snprintf(last_write, sizeof(last_write), "step %u filled in our SMP2P item", step);
++	for (uint32_t at = 0; at < sizeof(ours); at += 4) {
++		smem_poke(our_item + at, 0);
++	}
++	settle();
++	smem_poke(our_item, SMP2P_MAGIC);
++	smem_poke(our_item + SMP2P_AT_PROCESSORS, SMEM_US | SMEM_ADSP << 16);
++	strlcpy((char *)name, OUR_ENTRY_STOP, sizeof(name));
++	for (uint32_t word = 0; word < 4; word++) {
++		smem_poke(our_item + SMP2P_AT_NAME(0) + 4 * word, name[word]);
++	}
++	smem_poke(our_item + SMP2P_AT_COUNTS, 16 | 1u << 16);
++	smem_poke(our_item + SMP2P_AT_VERSION, SMP2P_RESTART_ACKS << 8);
++	settle();
++	smem_poke(our_item + SMP2P_AT_VERSION, SMP2P_RESTART_ACKS << 8 | SMP2P_VERSION);
++	settle();
++	smp2p_agreed = smp2p_restart_acks = smp2p_restart_acked = false;
++	need(&ipcc);
++	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_SMP2P);
++	if (!smem_peek(our_item, &ours, sizeof(ours)) || ours.magic != SMP2P_MAGIC || smp2p_entry(&ours, OUR_ENTRY_STOP) < 0) {
++		printf("adsp: %u: OUR ITEM DOES NOT READ BACK AS WRITTEN\n", step);
++		return false;
++	}
++	show_words("our item reads back", &ours);
++	glink_reset();
++	return true;
++}
++
++/* ---- step 7: the DSP, started ---------------------------------------------------------------------- */
++
++static bool
++step_start(void)
++{
++	struct smp2p words, last;
++	uint64_t answer = ~0ull, started, now, ready_at = 0, limit;
++	uint32_t state = 0, rang, changes = 0, wait_seconds = 10;
++	int32_t result;
++	bool have, spoke = false, handed_over = false;
++
++	if (!image_written) {
++		printf("adsp: %u: the image is not in place\n", step);
++		return false;
++	}
++	PE_parse_boot_argn("adsp_wait", &wait_seconds, sizeof(wait_seconds));
++	bzero(&last, sizeof(last));
++	have = dsp_words(&last);
++	announce("listen for the audio DSP's doorbells, ask RPMh for its rails, tell the always-on processor that its image is "
++	    "loaded, and ask TrustZone to authenticate the image and let the DSP out of reset");
++	need(&ipcc);
++	for (unsigned i = 0; i < 8 && (rang = rd(ipcc.base + IPCC_RECEIVED)) != IPCC_NOBODY && rang >> 16 == IPCC_LPASS; i++) {
++		put(&ipcc, "heard", IPCC_CLEAR, rang);
++	}
++	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_LPASS << 16 | IPCC_SMP2P);
++	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_LPASS << 16 | IPCC_GLINK);
++	bzero(&doorbell, sizeof(doorbell));
++	lck_mtx_lock(&dsp_lock);
++	if (!rails(384)) {
++		lck_mtx_unlock(&dsp_lock);
++		return false;
++	}
++	rails_asked = true;
++	if (!mailbox_send("{class: image, res: load_state, name: adsp, val: on}")) {
++		rails(0);
++		rails_asked = false;
++		lck_mtx_unlock(&dsp_lock);
++		return false;
++	}
++	result = scm("to authenticate the audio DSP's image and start it", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, PAS_ADSP, 0, 0,
++	    &answer);
++	doorbell.since = started = now_us();
++	image_written = false;
++	if (result != 0 || answer != 0) {
++		printf("adsp: %u: TRUSTZONE DOES NOT START THE AUDIO DSP: the call returns %d, its answer is %#llx\n", step, result,
++		    answer);
++		mailbox_send("{class: image, res: load_state, name: adsp, val: off}");
++		rails(0);
++		rails_asked = false;
++		lck_mtx_unlock(&dsp_lock);
++		return false;
++	}
++	dsp_started = true;
++	lck_mtx_unlock(&dsp_lock);
++	printf("adsp: %u: TRUSTZONE HAS AUTHENTICATED THE IMAGE AND LET THE AUDIO DSP OUT OF RESET; watching for %u s\n", step,
++	    wait_seconds);
++	limit = started + wait_seconds * 1000000ull;
++	for (;;) {
++		now = now_us();
++		if (now >= limit || !dsp_started) {
++			break;
++		}
++		doorbells();
++		spoke = spoke || doorbell.glink + doorbell.smp2p != 0;
++		if (dsp_words(&words) && (!have || memcmp(&words, &last, sizeof(words)) != 0)) {
++			char when[64];
++
++			snprintf(when, sizeof(when), "+%llu.%03llu ms: the DSP's item %s", (now - started) / 1000, (now - started) % 1000,
++			    have ? "changes" : "APPEARS");
++			if (changes++ < 40) {
++				show_words(when, &words);
++			}
++			last = words;
++			have = spoke = true;
++			dsp_listen(&words);
++			state = dsp_state(&words);
++			if ((state & DSP_READY) && ready_at == 0) {
++				ready_at = now;
++				limit = now + 3000000ull;
++				printf("adsp: %u: THE AUDIO DSP SAYS IT IS UP: \"slave-kernel\" says %#x, %llu.%03llu ms after TrustZone started "
++				    "it\n", step, state, (now - started) / 1000, (now - started) % 1000);
++			}
++			if ((state & DSP_HANDOVER) && !handed_over) {
++				handed_over = true;
++				printf("adsp: %u: the DSP says it has asked for its own power (bit 2), %llu.%03llu ms after the start: ours is "
++				    "given back\n", step, (now - started) / 1000, (now - started) % 1000);
++				lck_mtx_lock(&dsp_lock);
++				if (rails_asked) {
++					rails(0);
++					rails_asked = false;
++				}
++				lck_mtx_unlock(&dsp_lock);
++			}
++			if (state & DSP_FATAL) {
++				printf("adsp: %u: THE AUDIO DSP SAYS IT HAS GIVEN UP\n", step);
++				show_crash_reason();
++				break;
++			}
++		}
++		sleep_us(200);
++	}
++	printf("adsp: %u: the watch is over after %llu ms; its doorbells heard: GLINK %u, SMP2P %u\n", step,
++	    (now_us() - started) / 1000, doorbell.glink, doorbell.smp2p);
++	show_partition();
++	if (our_item != 0 && smem_peek(our_item, &words, sizeof(words))) {
++		show_words("our item (429) now", &words);
++	}
++	if (state & DSP_FATAL) {
++		return false;
++	}
++	if (ready_at == 0) {
++		printf("adsp: %u: %s\n", step, spoke ? "THE AUDIO DSP RUNS BUT HAS NOT SAID \"UP\"" : "NOT A WORD FROM THE AUDIO DSP");
++		show_crash_reason();
++	}
++	return ready_at != 0;
++}
++
++/* ---- GLINK and the battery manager ----------------------------------------------------------------- */
++
++#include "annibale_adsp_link.inc"
++/* ---- the steps, and their end ----------------------------------------------------------------------- */
++
++static bool (*const steps[STEPS])(void) = {
++	step_survey, step_firmware, step_mailbox, step_header, step_image, step_our_item, step_start, step_queues, step_link,
++};
++
++static void
++steps_over(uint32_t done)
++{
++	lck_mtx_lock(&dsp_lock);
++	if (dsp_started && done == last_step && keep) {
++		tell("adsp: THE AUDIO DSP STAYS ON while the system runs%s\n", link_runs ? ", and the link with it" : "");
++	} else if (dsp_started) {
++		dsp_shutdown("the steps are over");
++	}
++	lck_mtx_unlock(&dsp_lock);
++}
++
++void
++annibale_adsp_stop(void)
++{
++	battmgr_stop();
++	lck_mtx_lock(&dsp_lock);
++	if (dsp_started) {
++		bool down = dsp_shutdown("the run is about to end");
++
++		tell("adsp: the audio DSP is off: it %s, and TrustZone %s\n", stopped_by_its_word ? "stopped when asked" :
++		    "DID NOT SAY IT HAD STOPPED", down ? "has shut it down" : "DID NOT SHUT IT DOWN");
++	}
++	lck_mtx_unlock(&dsp_lock);
++}
++
++/* The same on a panic's way back to the loader: one processor, interrupts off, no lock, no sleep. */
++void
++annibale_adsp_quiesce(void)
++{
++	if (!dsp_started) {
++		return;
++	}
++	leaving = true;
++	new_from = ~0u;
++	dsp_shutdown("the kernel is on its way back to the loader");
++}
++
++static void
++run_steps(void)
++{
++	uint32_t done = 0;
++
++	for (step = 1; step <= last_step; step++) {
++		if (!steps[step - 1]()) {
++			printf("adsp: step %u: FAILED; the steps after it are not attempted\n", step);
++			break;
++		}
++		printf("adsp: step %u: done\n", step);
++		done = step;
++	}
++	step = done;
++	new_from = STEPS + 1;
++	steps_over(done);
++	printf("adsp: over after step %u; %s\n", done, last_write);
++}
++
++static void
++whole_thread(__unused void *parameter, __unused wait_result_t result)
++{
++	uint64_t began = now_us();
++
++	run_steps();
++	if (step == STEPS && dsp_started && link_runs) {
++		tell("adsp: THE AUDIO DSP IS UP AND LINKED, %llu ms after the kernel began on it; it stays on\n", (now_us() - began) / 1000);
++		battmgr_start();
++	} else {
++		tell("adsp: THE AUDIO DSP DID NOT COME UP: step %u failed (%s); see the kernel's own log for the steps\n", step + 1,
++		    last_write);
++	}
++	thread_terminate(current_thread());
++}
++
++/* Called while the system starts (annibale_input.c), after the touch screen and GPU are set going. */
++void
++annibale_adsp_init(void)
++{
++	uint32_t on = 0;
++	thread_t thread;
++	uint64_t memory = 0;
++
++	if (PE_parse_boot_argn("adsp_memory", &memory, sizeof(memory)) && memory != 0) {
++		adsp_memory = (uint32_t)memory;
++	}
++	PE_parse_boot_argn("adsp_step", &last_step, sizeof(last_step));
++	if (last_step == 0 && (!PE_parse_boot_argn("adsp", &on, sizeof(on)) || on != 1)) {
++		return;
++	}
++	if (last_step == 0) {
++		last_step = LAST_STEP;
++		keep = true;
++		quiet = !option("adsp_trace");
++		pause_ms = 0;
++		new_from = STEPS + 1;
++		if (kernel_thread_start(whole_thread, NULL, &thread) != KERN_SUCCESS) {
++			printf("adsp: no thread: the audio DSP is not brought up\n");
++			return;
++		}
++		thread_deallocate(thread);
++		tell("adsp: the audio DSP is being brought up beside the system's start (adsp=1)\n");
++		return;
++	}
++	if (last_step > STEPS) {
++		last_step = STEPS;
++	}
++	keep = option("adsp_keep");
++	new_from = last_step;
++	PE_parse_boot_argn("adsp_new", &new_from, sizeof(new_from));
++	PE_parse_boot_argn("adsp_pause", &pause_ms, sizeof(pause_ms));
++	printf("adsp: steps up to %u; those from %u on are new and wait %u ms after each announcement\n", last_step, new_from,
++	    pause_ms);
++	run_steps();
++	printf("adsp: the system goes on starting\n");
++}
+diff --git a/bsd/dev/star/annibale_adsp_link.inc b/bsd/dev/star/annibale_adsp_link.inc
+new file mode 100644
+index 0000000..5934fb5
+--- /dev/null
++++ b/bsd/dev/star/annibale_adsp_link.inc
+@@ -0,0 +1,1100 @@
++/*
++ * GLINK with the audio DSP, and the battery manager on the channel PMIC_RTR_ADSP_APPS.
++ * Included by annibale_adsp.c (shared static state: step, smem, glink, etc.).
++ */
++
++#define ITEM_GLINK_DESCRIPTOR   478
++#define ITEM_GLINK_OUR_QUEUE    479
++#define ITEM_GLINK_THEIR_QUEUE  480
++#define GLINK_OUR_TAIL          0
++#define GLINK_OUR_HEAD          4
++#define GLINK_THEIR_TAIL        8
++#define GLINK_THEIR_HEAD        12
++#define GLINK_RESERVE           16
++
++enum {
++	GLINK_VERSION = 0, GLINK_VERSION_ACK = 1, GLINK_OPEN = 2, GLINK_CLOSE = 3, GLINK_OPEN_ACK = 4, GLINK_INTENT = 5,
++	GLINK_DONE = 6, GLINK_INTENT_REQUEST = 7, GLINK_INTENT_REQUEST_ACK = 8, GLINK_DATA = 9, GLINK_CLOSE_ACK = 11,
++	GLINK_DATA_MORE = 12, GLINK_READ_NOTIFY = 13, GLINK_DONE_REUSE = 14, GLINK_SIGNALS = 15,
++};
++#define GLINK_VERSION_1         1
++#define GLINK_INTENT_REUSE      1u
++
++struct glink_message {
++	uint16_t command, param1;
++	uint32_t param2;
++};
++struct glink_packet {
++	struct glink_packet *next;
++	uint32_t length;
++	uint8_t data[];
++};
++
++enum { CHANNEL_QRTR, CHANNEL_APR, CHANNEL_PMIC, CHANNELS };
++
++struct glink_channel {
++	const char *name;
++	uint32_t ours;
++	struct {
++		uint32_t size, count;
++	} intents[3];
++	uint32_t theirs;
++	bool asked, acknowledged, open;
++	bool request_answered, request_granted;
++	struct {
++		uint32_t id, size;
++		bool there, in_use;
++	} their_intents[64];
++	struct {
++		uint32_t size, fill;
++		uint8_t *data;
++	} our_intents[24];
++	uint32_t our_intent_count;
++	struct glink_packet *first, *last;
++};
++
++static LCK_MTX_DECLARE(glink_lock, &adsp_lock_group);
++static struct {
++	uint32_t descriptor, ours, ours_size, theirs, theirs_size;
++	bool up, broken;
++	uint32_t features;
++	bool agreed;
++	struct glink_channel channel[CHANNELS];
++	uint32_t said, heard, trace;
++	char others[4][33];
++} glink = {
++	.channel = {
++		[CHANNEL_QRTR] = { .name = "IPCRTR", .ours = 1, .intents = { { 0x800, 5 }, { 0x2000, 3 }, { 0x4400, 2 } } },
++		[CHANNEL_APR] = { .name = "apr_audio_svc", .ours = 2, .intents = { { 0x200, 8 }, { 0x1000, 4 }, { 0x2000, 2 } } },
++		/* the battery manager's (battmgr below): answers of a few dozen bytes, a name of 128 */
++		[CHANNEL_PMIC] = { .name = "PMIC_RTR_ADSP_APPS", .ours = 3, .intents = { { 0x200, 6 }, { 0x1000, 2 }, { 0, 0 } } },
++	},
++};
++
++static struct glink_channel *
++glink_theirs(uint32_t theirs)
++{
++	for (unsigned c = 0; c < CHANNELS; c++) {
++		if (glink.channel[c].theirs != 0 && glink.channel[c].theirs == theirs) {
++			return &glink.channel[c];
++		}
++	}
++	return NULL;
++}
++
++static bool
++glink_find(void)
++{
++	uint32_t size = 0;
++
++	glink.descriptor = smem_item(ITEM_GLINK_DESCRIPTOR, &size);
++	if (glink.descriptor == 0 || size != 32 || (uint64_t)glink.descriptor + size > SMEM_SIZE) {
++		return false;
++	}
++	glink.ours = smem_item(ITEM_GLINK_OUR_QUEUE, &glink.ours_size);
++	glink.theirs = smem_item(ITEM_GLINK_THEIR_QUEUE, &glink.theirs_size);
++	return glink.ours != 0 && glink.theirs != 0 && glink.ours_size >= 1024 && glink.theirs_size >= 1024 &&
++	       !(glink.ours_size & 7) && !(glink.theirs_size & 7) &&
++	       (uint64_t)glink.ours + glink.ours_size <= SMEM_SIZE && (uint64_t)glink.theirs + glink.theirs_size <= SMEM_SIZE;
++}
++
++static void
++glink_reset(void)
++{
++	uint32_t size = 0, descriptor = smem_item(ITEM_GLINK_DESCRIPTOR, &size);
++
++	if (descriptor == 0 || size != 32 || (uint64_t)descriptor + size > SMEM_SIZE) {
++		printf("adsp: %u: GLINK's descriptor (item %u) is not there: nothing to reset\n", step, ITEM_GLINK_DESCRIPTOR);
++		return;
++	}
++	printf("adsp: %u: GLINK's descriptor at %#lx: our queue read to %#x and written to %#x, the DSP's read to %#x and written "
++	    "to %#x\n", step, SMEM_PHYS + descriptor, smem_word(descriptor + GLINK_OUR_TAIL), smem_word(descriptor + GLINK_OUR_HEAD),
++	    smem_word(descriptor + GLINK_THEIR_TAIL), smem_word(descriptor + GLINK_THEIR_HEAD));
++	if (smem_word(descriptor + GLINK_OUR_HEAD) != 0 || smem_word(descriptor + GLINK_THEIR_TAIL) != 0) {
++		printf("adsp: %u: about to write our two marks there (+4, +8): 0\n", step);
++		smem_poke(descriptor + GLINK_OUR_HEAD, 0);
++		smem_poke(descriptor + GLINK_THEIR_TAIL, 0);
++		settle();
++	}
++}
++
++static uint32_t
++glink_waiting(void)
++{
++	uint32_t head = smem_word(glink.descriptor + GLINK_THEIR_HEAD), tail = smem_word(glink.descriptor + GLINK_THEIR_TAIL);
++
++	if (head >= glink.theirs_size || tail >= glink.theirs_size) {
++		return 0;
++	}
++	return head >= tail ? head - tail : glink.theirs_size - tail + head;
++}
++
++static void
++glink_peek(void *to, uint32_t offset, uint32_t count)
++{
++	uint32_t at = (smem_word(glink.descriptor + GLINK_THEIR_TAIL) + offset) % glink.theirs_size;
++
++	for (uint32_t i = 0; i < count; i++) {
++		((uint8_t *)to)[i] = smem[glink.theirs + (at + i) % glink.theirs_size];
++	}
++}
++
++static void
++glink_advance(uint32_t count)
++{
++	smem_poke(glink.descriptor + GLINK_THEIR_TAIL, (smem_word(glink.descriptor + GLINK_THEIR_TAIL) + count) % glink.theirs_size);
++}
++
++static uint32_t
++glink_room(void)
++{
++	uint32_t head = smem_word(glink.descriptor + GLINK_OUR_HEAD), tail = smem_word(glink.descriptor + GLINK_OUR_TAIL), room;
++
++	if (head >= glink.ours_size || tail >= glink.ours_size) {
++		return 0;
++	}
++	room = tail <= head ? glink.ours_size - head + tail : tail - head;
++	return room < GLINK_RESERVE ? 0 : room - GLINK_RESERVE;
++}
++
++static bool
++glink_put(const void *first, uint32_t first_length, const void *second, uint32_t second_length)
++{
++	volatile uint8_t *queue = (volatile uint8_t *)(uintptr_t)smem + glink.ours;
++	uint32_t head = smem_word(glink.descriptor + GLINK_OUR_HEAD), length = first_length + second_length;
++	uint32_t padded = (length + 7) & ~7u;
++
++	if (!glink.up || glink_room() < padded) {
++		return false;
++	}
++	for (uint32_t i = 0; i < padded; i++) {
++		queue[(head + i) % glink.ours_size] = i < first_length ? ((const uint8_t *)first)[i] :
++		    i < length ? ((const uint8_t *)second)[i - first_length] : 0;
++	}
++	settle();
++	smem_poke(glink.descriptor + GLINK_OUR_HEAD, (head + padded) % glink.ours_size);
++	settle();
++	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_GLINK);
++	glink.said++;
++	return true;
++}
++
++static const char *
++glink_name(unsigned command)
++{
++	static const char *const names[] = {
++		"version", "version-ack", "open", "close", "open-ack", "intent", "done", "intent-request", "intent-request-ack",
++		"data", "10", "close-ack", "data-more", "read-notify", "done-reuse", "signals"
++	};
++
++	return command < sizeof(names) / sizeof(names[0]) ? names[command] : "?";
++}
++
++static void
++glink_say(unsigned command, uint32_t param1, uint32_t param2, const void *more, uint32_t more_length)
++{
++	struct glink_message message = { .command = (uint16_t)command, .param1 = (uint16_t)param1, .param2 = param2 };
++	bool sent = glink_put(&message, sizeof(message), more, more_length);
++
++	if (glink.trace > 0 || !sent) {
++		glink.trace -= glink.trace > 0;
++		printf("adsp: glink: > %s %u %#x%s\n", glink_name(command), param1, param2, sent ? "" : ": NO ROOM IN OUR QUEUE, not sent");
++	}
++}
++
++static bool
++glink_offer(struct glink_channel *channel, uint32_t size)
++{
++	uint32_t words[2] = { size, channel->our_intent_count + 1 }, i = channel->our_intent_count;
++
++	if (i >= sizeof(channel->our_intents) / sizeof(channel->our_intents[0]) || size == 0 || size > 0x10000) {
++		return false;
++	}
++	if (channel->our_intents[i].data == NULL || channel->our_intents[i].size != size) {
++		if (channel->our_intents[i].data != NULL) {
++			kfree_data(channel->our_intents[i].data, channel->our_intents[i].size);
++			channel->our_intents[i].data = NULL;
++		}
++		channel->our_intents[i].data = kalloc_data(size, Z_WAITOK | Z_ZERO);
++	}
++	if (channel->our_intents[i].data == NULL) {
++		return false;
++	}
++	channel->our_intents[i].size = size;
++	channel->our_intents[i].fill = 0;
++	channel->our_intent_count++;
++	glink_say(GLINK_INTENT, channel->ours, 1, words, sizeof(words));
++	return true;
++}
++
++static void
++glink_pump(void)
++{
++	struct glink_message message;
++	struct glink_channel *channel;
++	uint32_t words[4];
++	char name[33];
++
++	while (glink.up && !glink.broken) {
++		uint32_t waiting = glink_waiting();
++		uint64_t wide = sizeof(message);
++
++		if (waiting < sizeof(message)) {
++			return;
++		}
++		glink_peek(&message, 0, sizeof(message));
++		if (message.command == GLINK_OPEN) {
++			wide += message.param2;
++		} else if (message.command == GLINK_INTENT) {
++			wide += 8ull * message.param2;
++		} else if (message.command == GLINK_DATA || message.command == GLINK_DATA_MORE) {
++			if (waiting < 16) {
++				return;
++			}
++			glink_peek(words, 8, 8);
++			wide = 16ull + words[0];
++		}
++		wide = (wide + 7) & ~7ull;
++		if (wide > glink.theirs_size - 8) {
++			printf("adsp: glink: A MESSAGE OF %llu BYTES (%s %u %#x): not believed, and nothing more is read\n", wide,
++			    glink_name(message.command), message.param1, message.param2);
++			glink.broken = true;
++			return;
++		}
++		{
++			uint32_t length = (uint32_t)wide;
++
++			if (waiting < length) {
++				return;
++			}
++			glink.heard++;
++			if (glink.trace > 0 && message.command != GLINK_DATA && message.command != GLINK_DATA_MORE &&
++			    message.command != GLINK_INTENT && message.command != GLINK_DONE_REUSE) {
++				glink.trace--;
++				printf("adsp: glink: < %s %u %#x\n", glink_name(message.command), message.param1, message.param2);
++			}
++			switch (message.command) {
++			case GLINK_VERSION:
++				if (message.param1 == GLINK_VERSION_1) {
++					glink.features &= message.param2;
++				}
++				glink_advance(length);
++				glink_say(GLINK_VERSION_ACK, GLINK_VERSION_1, glink.features, NULL, 0);
++				break;
++			case GLINK_VERSION_ACK:
++				glink_advance(length);
++				if (message.param1 == GLINK_VERSION_1 && message.param2 == glink.features) {
++					glink.agreed = true;
++				} else if (message.param1 != 0) {
++					glink.features &= message.param2;
++					glink_say(GLINK_VERSION, GLINK_VERSION_1, glink.features, NULL, 0);
++				}
++				break;
++			case GLINK_OPEN:
++				bzero(name, sizeof(name));
++				glink_peek(name, sizeof(message), message.param2 < sizeof(name) - 1 ? message.param2 : sizeof(name) - 1);
++				glink_advance(length);
++				channel = NULL;
++				for (unsigned c = 0; c < CHANNELS; c++) {
++					if (strcmp(name, glink.channel[c].name) == 0) {
++						channel = &glink.channel[c];
++					}
++				}
++				if (channel == NULL) {
++					printf("adsp: glink: the DSP opens \"%s\" as its channel %u: left unanswered, nobody here speaks it\n", name,
++					    message.param1);
++					for (unsigned i = 0; i < 4; i++) {
++						if (glink.others[i][0] == 0) {
++							strlcpy(glink.others[i], name, sizeof(glink.others[i]));
++							break;
++						}
++					}
++					break;
++				}
++				printf("adsp: glink: the DSP opens \"%s\" as its channel %u: acknowledged, and opened from our side as channel %u\n",
++				    name, message.param1, channel->ours);
++				channel->theirs = message.param1;
++				glink_say(GLINK_OPEN_ACK, channel->theirs, 0, NULL, 0);
++				if (!channel->asked) {
++					uint32_t size = (uint32_t)strlen(channel->name) + 1;
++
++					bzero(name, sizeof(name));
++					strlcpy(name, channel->name, sizeof(name));
++					glink_say(GLINK_OPEN, channel->ours, size, name, (size + 7) & ~7u);
++					channel->asked = true;
++				}
++				break;
++			case GLINK_OPEN_ACK:
++				glink_advance(length);
++				for (unsigned c = 0; c < CHANNELS; c++) {
++					if (message.param1 == glink.channel[c].ours) {
++						glink.channel[c].acknowledged = true;
++					}
++				}
++				break;
++			case GLINK_INTENT:
++				channel = glink_theirs(message.param1);
++				for (uint32_t i = 0; channel != NULL && i < message.param2; i++) {
++					glink_peek(words, 8 + 8 * i, 8);
++					for (unsigned n = 0; n < sizeof(channel->their_intents) / sizeof(channel->their_intents[0]); n++) {
++						if (!channel->their_intents[n].there || channel->their_intents[n].id == words[1]) {
++							channel->their_intents[n].there = true;
++							channel->their_intents[n].in_use = false;
++							channel->their_intents[n].size = words[0];
++							channel->their_intents[n].id = words[1];
++							break;
++						}
++					}
++				}
++				glink_advance(length);
++				break;
++			case GLINK_DONE:
++			case GLINK_DONE_REUSE:
++				channel = glink_theirs(message.param1);
++				for (unsigned n = 0; channel != NULL && n < sizeof(channel->their_intents) / sizeof(channel->their_intents[0]); n++) {
++					if (channel->their_intents[n].there && channel->their_intents[n].id == message.param2) {
++						channel->their_intents[n].in_use = false;
++						channel->their_intents[n].there = message.command == GLINK_DONE_REUSE;
++					}
++				}
++				glink_advance(length);
++				break;
++			case GLINK_INTENT_REQUEST:
++				glink_advance(length);
++				if ((channel = glink_theirs(message.param1)) != NULL) {
++					bool granted = glink_offer(channel, message.param2);
++
++					glink_say(GLINK_INTENT_REQUEST_ACK, channel->ours, granted, NULL, 0);
++				}
++				break;
++			case GLINK_INTENT_REQUEST_ACK:
++				glink_advance(length);
++				for (unsigned c = 0; c < CHANNELS; c++) {
++					if (message.param1 == glink.channel[c].theirs || message.param1 == glink.channel[c].ours) {
++						glink.channel[c].request_answered = true;
++						glink.channel[c].request_granted = message.param2 != 0;
++					}
++				}
++				break;
++			case GLINK_DATA:
++			case GLINK_DATA_MORE: {
++				uint32_t intent = message.param2 - 1;
++
++				channel = glink_theirs(message.param1);
++				if (channel == NULL || intent >= channel->our_intent_count ||
++				    words[0] > channel->our_intents[intent].size - channel->our_intents[intent].fill) {
++					printf("adsp: glink: < data of %u bytes on channel %u for intent %u: NOT OURS OR TOO MUCH, dropped\n", words[0],
++					    message.param1, message.param2);
++					glink_advance(length);
++					break;
++				}
++				glink_peek(channel->our_intents[intent].data + channel->our_intents[intent].fill, 16, words[0]);
++				channel->our_intents[intent].fill += words[0];
++				glink_advance(length);
++				if (words[1] == 0) {
++					struct glink_packet *packet = kalloc_data(sizeof(*packet) + channel->our_intents[intent].fill, Z_WAITOK);
++
++					if (packet != NULL) {
++						packet->next = NULL;
++						packet->length = channel->our_intents[intent].fill;
++						memcpy(packet->data, channel->our_intents[intent].data, packet->length);
++						if (channel->last != NULL) {
++							channel->last->next = packet;
++						} else {
++							channel->first = packet;
++						}
++						channel->last = packet;
++					}
++					channel->our_intents[intent].fill = 0;
++					glink_say(GLINK_DONE_REUSE, channel->ours, message.param2, NULL, 0);
++				}
++				break;
++			}
++			case GLINK_READ_NOTIFY:
++				glink_advance(length);
++				wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_GLINK);
++				break;
++			case GLINK_CLOSE:
++				glink_advance(length);
++				glink_say(GLINK_CLOSE_ACK, message.param1, 0, NULL, 0);
++				if ((channel = glink_theirs(message.param1)) != NULL) {
++					printf("adsp: glink: THE DSP CLOSES \"%s\"\n", channel->name);
++					channel->open = false;
++					channel->theirs = 0;
++				}
++				break;
++			case GLINK_CLOSE_ACK:
++			case GLINK_SIGNALS:
++				glink_advance(length);
++				break;
++			default:
++				printf("adsp: glink: A MESSAGE THIS DOES NOT KNOW (%u, %u, %#x): nothing more is read\n", message.command,
++				    message.param1, message.param2);
++				glink.broken = true;
++				return;
++			}
++		}
++		for (unsigned c = 0; c < CHANNELS; c++) {
++			channel = &glink.channel[c];
++			if (channel->theirs != 0 && channel->acknowledged && !channel->open) {
++				channel->open = true;
++				printf("adsp: glink: THE CHANNEL \"%s\" IS OPEN both ways (ours %u, the DSP's %u); telling the DSP our intents\n",
++				    channel->name, channel->ours, channel->theirs);
++				for (unsigned i = 0; i < 3; i++) {
++					for (unsigned n = 0; n < channel->intents[i].count; n++) {
++						glink_offer(channel, channel->intents[i].size);
++					}
++				}
++			}
++		}
++	}
++}
++
++static int
++glink_send(struct glink_channel *channel, const void *data, uint32_t length)
++{
++	struct {
++		struct glink_message message;
++		uint32_t size, left;
++	} header = { { GLINK_DATA, (uint16_t)channel->ours, 0 }, length, 0 };
++	bool asked = false, fits;
++	int found = -1;
++
++	lck_mtx_lock(&glink_lock);
++	if (glink.up && length + sizeof(header) + 8 > glink.ours_size - GLINK_RESERVE) {
++		lck_mtx_unlock(&glink_lock);
++		return EMSGSIZE;
++	}
++	for (unsigned waited = 0;; waited++) {
++		glink_pump();
++		if (!glink.up || !channel->open || glink.broken) {
++			lck_mtx_unlock(&glink_lock);
++			return ENOTCONN;
++		}
++		found = -1;
++		fits = false;
++		for (unsigned n = 0; n < sizeof(channel->their_intents) / sizeof(channel->their_intents[0]); n++) {
++			if (!channel->their_intents[n].there || channel->their_intents[n].size < length) {
++				continue;
++			}
++			fits = true;
++			if (!channel->their_intents[n].in_use &&
++			    (found < 0 || channel->their_intents[n].size < channel->their_intents[found].size)) {
++				found = (int)n;
++			}
++		}
++		if (found >= 0 && glink_room() >= ((length + sizeof(header) + 7) & ~7u)) {
++			break;
++		}
++		if (!fits && !asked) {
++			channel->request_answered = false;
++			glink_say(GLINK_INTENT_REQUEST, channel->ours, length, NULL, 0);
++			asked = true;
++		}
++		if (waited >= 5000 || (!fits && asked && channel->request_answered && !channel->request_granted)) {
++			lck_mtx_unlock(&glink_lock);
++			return found < 0 ? ENOBUFS : EAGAIN;
++		}
++		lck_mtx_unlock(&glink_lock);
++		sleep_ms(1);
++		lck_mtx_lock(&glink_lock);
++	}
++	channel->their_intents[found].in_use = true;
++	header.message.param2 = channel->their_intents[found].id;
++	glink_put(&header, sizeof(header), data, length);
++	lck_mtx_unlock(&glink_lock);
++	return 0;
++}
++
++/* ---- the battery manager, on the channel PMIC_RTR_ADSP_APPS ------------------------------------------ */
++
++/*
++ * Owner 32778, request/response type 1; opcode 0x30 battery get, 0x31 battery set, 0x32 USB get,
++ * 0x33 USB set (Android's qti_battery_charger.c). A property request is battery 0, property, value
++ * (0 for a get); the answer is property, value, result (0 good). Units: capacity in hundredths of
++ * a percent, voltage in uV, current in uA (the battery's is negative while it takes charge, as
++ * Android's /sys/class/power_supply/battery/current_now shows), temperature in hundredths of a
++ * degree, charges in uAh. The property numbers are this phone's firmware's: they match the
++ * downstream qti_battery_charger.h enums (one more than Linux's before the temperature, so the
++ * temperature is 13, charge counter 15, cycles 16, design 17, learnt full 18).
++ */
++#define BATTMGR_OWNER           32778
++#define BATTMGR_REQUEST         1
++#define BATTMGR_NOTICE          2
++#define BATTMGR_BATTERY_GET     0x30
++#define BATTMGR_BATTERY_SET     0x31
++#define BATTMGR_USB_GET         0x32
++#define BATTMGR_USB_SET         0x33
++#define BATTMGR_XM_GET          0x50
++#define BATTMGR_XM_SET          0x51
++#define XM_PROP_INPUT_SUSPEND   44
++#define XM_PROP_MTBF_CURRENT    69              /* mA; also sets FCC; 0 restores the defaults */
++#define BATT_STATUS             0               /* 1 charging, 2 discharging, 3 not charging, 4 full */
++#define BATT_HEALTH             1
++#define BATT_PRESENT            2
++#define BATT_CAPACITY           4
++#define BATT_VOLT_NOW           7
++#define BATT_CURR_NOW           9
++#define BATT_CONSTANT_CURRENT   12              /* constant charge current (FCC), uA */
++#define BATT_TEMP               13              /* hundredths of a degree */
++#define BATT_CHG_COUNTER        15
++#define BATT_CYCLE_COUNT        16
++#define BATT_CHG_FULL_DESIGN    17
++#define BATT_CHG_FULL           18
++#define USB_ONLINE              0
++#define USB_VOLT_NOW            1               /* uV */
++#define USB_CURR_NOW            3               /* uA */
++#define USB_INPUT_CURR_LIMIT    5               /* uA */
++#define USB_TYPE                6
++#define USB_ADAP_TYPE           7               /* Linux POWER_SUPPLY_USB_TYPE_*: 1 SDP, 2 DCP, 3 CDP, 6 PD */
++#define USB_REAL_TYPE           11
++
++struct battmgr_message {
++	uint32_t owner, type, opcode;
++	uint32_t words[3];
++};
++
++static struct {
++	volatile uint32_t answers, notices;
++	uint32_t opcode, property, value, result, length;
++	bool wanted;
++	volatile bool runs;
++} battmgr;
++
++static uint32_t battmgr_period_ms = 1000, battmgr_plug_ms = 250;
++static uint32_t battmgr_sdp_icl, battmgr_usb_type, battmgr_fcc, battmgr_sdp_ma = 900;
++static uint32_t battmgr_usb_prop = 0xffffffffu, battmgr_usb_val;
++static uint32_t battmgr_bat_prop = 0xffffffffu, battmgr_bat_val;
++static uint32_t battmgr_xm_prop = 0xffffffffu, battmgr_xm_val, battmgr_toggle_suspend;
++
++static void
++battmgr_input(const uint8_t *data, uint32_t length)
++{
++	struct battmgr_message m;
++
++	bzero(&m, sizeof(m));
++	memcpy(&m, data, length < sizeof(m) ? length : sizeof(m));
++	if (m.owner != BATTMGR_OWNER || length < 12) {
++		if (battmgr.notices < 8) {
++			printf("adsp: battmgr: < %u bytes of owner %u, type %u, opcode %#x: not the battery manager's\n", length, m.owner,
++			    m.type, m.opcode);
++		}
++		return;
++	}
++	if (m.type == BATTMGR_NOTICE) {
++		if (battmgr.notices++ < 8) {
++			printf("adsp: battmgr: < a notice, opcode %#x, %u bytes (%#x %#x %#x)\n", m.opcode, length, m.words[0], m.words[1],
++			    m.words[2]);
++		}
++		return;
++	}
++	battmgr.opcode = m.opcode;
++	battmgr.property = m.words[0];
++	battmgr.value = m.words[1];
++	battmgr.result = m.words[2];
++	battmgr.length = length;
++	os_atomic_inc(&battmgr.answers, release);
++}
++
++/* One property request and its answer waited for (a second at most); one thread asks at a time. */
++static bool
++battmgr_request(uint32_t opcode, uint32_t property, uint32_t value, uint32_t *out, uint32_t *result_out)
++{
++	struct battmgr_message q = { BATTMGR_OWNER, BATTMGR_REQUEST, opcode, { 0, property, value } };
++	uint32_t before = os_atomic_load(&battmgr.answers, acquire);
++
++	if (glink_send(&glink.channel[CHANNEL_PMIC], &q, sizeof(q)) != 0) {
++		return false;
++	}
++	for (unsigned ms = 0; ms < 1000; ms++) {
++		if (os_atomic_load(&battmgr.answers, acquire) != before) {
++			if (battmgr.opcode != opcode || battmgr.property != property || battmgr.length < sizeof(struct battmgr_message)) {
++				before = battmgr.answers;
++				continue;
++			}
++			if (result_out != NULL) {
++				*result_out = battmgr.result;
++			}
++			if (battmgr.result != 0) {
++				return false;
++			}
++			if (out != NULL) {
++				*out = battmgr.value;
++			}
++			return true;
++		}
++		sleep_ms(1);
++	}
++	return false;
++}
++
++static bool
++battmgr_get(uint32_t opcode, uint32_t property, uint32_t *value)
++{
++	return battmgr_request(opcode, property, 0, value, NULL);
++}
++
++static bool
++battmgr_set(uint32_t opcode, uint32_t property, uint32_t value, uint32_t *result_out)
++{
++	return battmgr_request(opcode, property, value, NULL, result_out);
++}
++
++/* What the charger is told for a computer's port (SDP): the firmware caps SDP's input current at
++ * 500 mA, less than iOS draws. The DSP's Xiaomi property XM_PROP_MTBF_CURRENT (69, milliamps,
++ * accepted 0..2000) raises both the USB input current limit and the battery constant current to
++ * the value given (900 mA on a USB 3 SDP port); 0 puts both back to the firmware's defaults.
++ * batt_usb_type and batt_sdp_icl are older diagnostics for the standard USB properties. */
++static struct {
++	bool was_online, extra_done;
++	unsigned spoof_tries, icl_tries, fcc_tries;
++	bool spoof_dead, icl_dead, fcc_dead;
++	uint32_t icl_type, seen_type, seen_icl, seen_fcc;
++	uint32_t mtbf_sent;             /* the SDP limit last given to the DSP */
++	unsigned mtbf_tries;
++	bool mtbf_dead;
++} control;
++
++static void
++battmgr_control(uint32_t usb, uint32_t type, uint32_t icl, uint32_t fcc)
++{
++	uint32_t result = 0;
++	bool ok;
++
++	if (!usb) {
++		if (control.mtbf_sent != 0 && control.mtbf_sent != ~0u) {
++			ok = battmgr_set(BATTMGR_XM_SET, XM_PROP_MTBF_CURRENT, 0, &result);
++			tell("adsp: battmgr: SDP input current limit cleared: %s, result %u\n", ok ? "accepted" : "REFUSED", result);
++			control.mtbf_sent = 0;
++		}
++		control.was_online = false;
++		control.extra_done = false;
++		control.spoof_tries = control.icl_tries = control.fcc_tries = control.mtbf_tries = 0;
++		control.spoof_dead = control.icl_dead = control.fcc_dead = control.mtbf_dead = false;
++		control.icl_type = control.seen_type = control.seen_icl = control.seen_fcc = ~0u;
++		return;
++	}
++	control.was_online = true;
++	{
++		uint32_t want = type == 1 ? battmgr_sdp_ma : 0;
++
++		if (!control.mtbf_dead && control.mtbf_sent != want) {
++			ok = battmgr_set(BATTMGR_XM_SET, XM_PROP_MTBF_CURRENT, want, &result);
++			tell("adsp: battmgr: SDP input current limit %u mA (type %u): %s, result %u\n", want, type,
++			    ok ? "accepted" : "REFUSED", result);
++			if (ok) {
++				control.mtbf_sent = want;
++				control.mtbf_tries = 0;
++			} else if (++control.mtbf_tries >= 3) {
++				control.mtbf_dead = true;
++			}
++		}
++	}
++	if (type != control.icl_type) {
++		control.icl_type = type;
++		control.icl_tries = 0;
++		control.icl_dead = false;
++	}
++	if (battmgr_usb_type != 0 && type != battmgr_usb_type && !control.spoof_dead && control.spoof_tries < 3) {
++		control.spoof_tries++;
++		ok = battmgr_set(BATTMGR_USB_SET, USB_ADAP_TYPE, battmgr_usb_type, &result);
++		tell("adsp: battmgr: asked the DSP for adapter type %u (was %u): %s, result %u\n", battmgr_usb_type, type,
++		    ok ? "accepted" : "REFUSED", result);
++		if (!ok) {
++			control.spoof_dead = true;
++		}
++	}
++	if (battmgr_sdp_icl != 0 && (type == 1 || (battmgr_usb_type != 0 && type == battmgr_usb_type)) &&
++	    icl != 0 && icl < battmgr_sdp_icl && !control.icl_dead && control.icl_tries < 3) {
++		control.icl_tries++;
++		ok = battmgr_set(BATTMGR_USB_SET, USB_INPUT_CURR_LIMIT, battmgr_sdp_icl, &result);
++		tell("adsp: battmgr: asked the DSP for input current limit %u uA (was %u, type %u): %s, result %u\n", battmgr_sdp_icl, icl,
++		    type, ok ? "accepted" : "REFUSED", result);
++		if (!ok && control.icl_tries >= 3) {
++			control.icl_dead = true;
++		}
++	}
++	if (battmgr_fcc != 0 && fcc != 0 && fcc < battmgr_fcc && !control.fcc_dead && control.fcc_tries < 3) {
++		control.fcc_tries++;
++		ok = battmgr_set(BATTMGR_BATTERY_SET, BATT_CONSTANT_CURRENT, battmgr_fcc, &result);
++		tell("adsp: battmgr: asked the DSP for charge current limit %u uA (was %u): %s, result %u\n", battmgr_fcc, fcc,
++		    ok ? "accepted" : "REFUSED", result);
++		if (!ok) {
++			control.fcc_dead = true;
++		}
++	}
++	if (!control.extra_done) {
++		control.extra_done = true;
++		if (battmgr_toggle_suspend) {
++			ok = battmgr_set(BATTMGR_XM_SET, XM_PROP_INPUT_SUSPEND, 1, &result);
++			tell("adsp: battmgr: XM input suspend = 1: %s, result %u\n", ok ? "accepted" : "REFUSED", result);
++			sleep_ms(100);
++			ok = battmgr_set(BATTMGR_XM_SET, XM_PROP_INPUT_SUSPEND, 0, &result);
++			tell("adsp: battmgr: XM input suspend = 0: %s, result %u\n", ok ? "accepted" : "REFUSED", result);
++		}
++		if (battmgr_usb_prop != 0xffffffffu) {
++			ok = battmgr_set(BATTMGR_USB_SET, battmgr_usb_prop, battmgr_usb_val, &result);
++			tell("adsp: battmgr: asked the DSP to set USB property %u = %u: %s, result %u\n", battmgr_usb_prop,
++			    battmgr_usb_val, ok ? "accepted" : "REFUSED", result);
++		}
++		if (battmgr_bat_prop != 0xffffffffu) {
++			ok = battmgr_set(BATTMGR_BATTERY_SET, battmgr_bat_prop, battmgr_bat_val, &result);
++			tell("adsp: battmgr: asked the DSP to set battery property %u = %u: %s, result %u\n", battmgr_bat_prop,
++			    battmgr_bat_val, ok ? "accepted" : "REFUSED", result);
++		}
++		if (battmgr_xm_prop != 0xffffffffu) {
++			ok = battmgr_set(BATTMGR_XM_SET, battmgr_xm_prop, battmgr_xm_val, &result);
++			tell("adsp: battmgr: asked the DSP to set XM property %u = %u: %s, result %u\n", battmgr_xm_prop,
++			    battmgr_xm_val, ok ? "accepted" : "REFUSED", result);
++		}
++	}
++}
++
++static void
++battmgr_dump(uint32_t mode)
++{
++	uint32_t v = 0;
++
++	for (uint32_t p = 0; p < 32; p++) {
++		bool ok = battmgr_get(BATTMGR_BATTERY_GET, p, &v);
++
++		tell("adsp: battmgr: battery property %u: %s %u (%d)\n", p, ok ? "" : "NO ANSWER", v, (int)v);
++	}
++	for (uint32_t p = 0; p < 16; p++) {
++		bool ok = battmgr_get(BATTMGR_USB_GET, p, &v);
++
++		tell("adsp: battmgr: USB property %u: %s %u (%d)\n", p, ok ? "" : "NO ANSWER", v, (int)v);
++	}
++	if (mode == 3) {
++		for (uint32_t p = 0; p < 90; p++) {
++			bool ok = battmgr_get(BATTMGR_XM_GET, p, &v);
++
++			if (ok) {
++				tell("adsp: battmgr: XM property %u: %u (%d)\n", p, v, (int)v);
++			}
++		}
++	}
++}
++
++static void
++battmgr_thread(__unused void *parameter, __unused wait_result_t result)
++{
++	battmgr.runs = true;
++	for (unsigned ms = 0; ms < 15000 && battmgr.wanted && !glink.channel[CHANNEL_PMIC].open; ms += 10) {
++		sleep_ms(10);
++	}
++	if (!glink.channel[CHANNEL_PMIC].open) {
++		tell("adsp: battmgr: the DSP has not opened PMIC_RTR_ADSP_APPS: nothing is asked\n");
++		battmgr.runs = false;
++		thread_terminate(current_thread());
++	}
++	{
++		uint32_t mode = 1;
++
++		PE_parse_boot_argn("battmgr", &mode, sizeof(mode));
++		if (mode == 2 || mode == 3) {
++			battmgr_dump(mode);
++		}
++	}
++	for (unsigned round = 0; battmgr.wanted && glink.up && glink.channel[CHANNEL_PMIC].open; round++) {
++		struct annibale_battery_state b = { .size = sizeof(b) };
++		uint32_t capacity = 0, status = 0, present = 0, volt = 0, curr = 0, temp = 0, usb = 0;
++		uint32_t adap_type = 0, type6 = 0, usb_volt = 0, usb_curr = 0, usb_icl = 0, usb_real = 0, fcc = 0;
++		uint32_t charge = 0;
++		static uint32_t full, design, cycles;
++		bool good = battmgr_get(BATTMGR_BATTERY_GET, BATT_CAPACITY, &capacity) &&
++		    battmgr_get(BATTMGR_BATTERY_GET, BATT_STATUS, &status) &&
++		    battmgr_get(BATTMGR_BATTERY_GET, BATT_PRESENT, &present) &&
++		    battmgr_get(BATTMGR_BATTERY_GET, BATT_VOLT_NOW, &volt) &&
++		    battmgr_get(BATTMGR_BATTERY_GET, BATT_CURR_NOW, &curr) &&
++		    battmgr_get(BATTMGR_BATTERY_GET, BATT_TEMP, &temp) &&
++		    battmgr_get(BATTMGR_USB_GET, USB_ONLINE, &usb);
++
++		if (good) {
++			if (usb) {
++				(void)battmgr_get(BATTMGR_USB_GET, USB_ADAP_TYPE, &adap_type);
++				(void)battmgr_get(BATTMGR_USB_GET, USB_TYPE, &type6);
++				(void)battmgr_get(BATTMGR_USB_GET, USB_VOLT_NOW, &usb_volt);
++				(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_NOW, &usb_curr);
++				(void)battmgr_get(BATTMGR_USB_GET, USB_INPUT_CURR_LIMIT, &usb_icl);
++				(void)battmgr_get(BATTMGR_USB_GET, USB_REAL_TYPE, &usb_real);
++				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CONSTANT_CURRENT, &fcc);
++				battmgr_control(usb, adap_type, usb_icl, fcc);
++			} else {
++				battmgr_control(0, 0, 0, 0);
++			}
++			(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_COUNTER, &charge);
++			if (round % 30 == 0 || full == 0) {
++				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL, &full);
++				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL_DESIGN, &design);
++				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CYCLE_COUNT, &cycles);
++			}
++			b.percent_hundredths = (int32_t)capacity;
++			b.voltage_uv = (int32_t)volt;
++			b.current_ua = (int32_t)curr;
++			b.temperature_hundredths = (int32_t)temp;
++			b.present = present != 0;
++			b.external = usb != 0;
++			b.status = (int32_t)status;
++			b.charge_uah = (int32_t)charge;
++			b.full_uah = (int32_t)full;
++			b.design_uah = (int32_t)design;
++			b.cycles = (int32_t)cycles;
++			b.usb_type = (int32_t)(adap_type != 0 ? adap_type : type6);
++			b.usb_voltage_uv = (int32_t)usb_volt;
++			b.usb_current_ua = (int32_t)usb_curr;
++			annibale_battery_report(&b);
++		}
++		if (round < 3 || round % 6 == 0 || !good) {
++			tell("adsp: battmgr: %s capacity %u, status %u, present %u, %d uV, %d uA, temp %d, charge %u, USB online %u "
++			    "(type %u/%u real %#x, %u uV, %u uA, ICL %u, FCC %u)\n", good ? "the DSP says:" : "NO ANSWER to all of",
++			    capacity, status, present, (int)volt, (int)curr, (int)temp, charge, usb, adap_type, type6, usb_real, usb_volt,
++			    usb_curr, usb_icl, fcc);
++			if (round % 30 == 0 && good) {
++				tell("adsp: battmgr: full charge %u uAh, as designed %u uAh, %u cycles\n", full, design, cycles);
++			}
++		}
++		{
++			uint32_t next_plug = battmgr_plug_ms;
++
++			for (unsigned ms = 0; ms < battmgr_period_ms && battmgr.wanted && glink.up; ms += 50) {
++				sleep_ms(50);
++				if (battmgr_plug_ms != 0 && ms + 50 >= next_plug) {
++					uint32_t online = 0, st = 0;
++					bool o = battmgr_get(BATTMGR_USB_GET, USB_ONLINE, &online);
++					bool s = battmgr_get(BATTMGR_BATTERY_GET, BATT_STATUS, &st);
++
++					next_plug += battmgr_plug_ms;
++					if (o && s && good && (online != (usb != 0) || st != status)) {
++						tell("adsp: battmgr: the USB port or the charging state changed between rounds: asked again at once\n");
++						break;
++					}
++				}
++			}
++		}
++	}
++	battmgr.runs = false;
++	thread_terminate(current_thread());
++}
++
++static void
++battmgr_start(void)
++{
++	thread_t thread;
++	uint32_t wanted = 1;
++
++	PE_parse_boot_argn("battmgr", &wanted, sizeof(wanted));
++	if (wanted == 0 || battmgr.runs) {
++		return;
++	}
++	PE_parse_boot_argn("battmgr_ms", &battmgr_period_ms, sizeof(battmgr_period_ms));
++	PE_parse_boot_argn("battmgr_plug", &battmgr_plug_ms, sizeof(battmgr_plug_ms));
++	PE_parse_boot_argn("batt_sdp_icl", &battmgr_sdp_icl, sizeof(battmgr_sdp_icl));
++	PE_parse_boot_argn("batt_usb_type", &battmgr_usb_type, sizeof(battmgr_usb_type));
++	PE_parse_boot_argn("batt_fcc", &battmgr_fcc, sizeof(battmgr_fcc));
++	PE_parse_boot_argn("batt_usb_prop", &battmgr_usb_prop, sizeof(battmgr_usb_prop));
++	PE_parse_boot_argn("batt_usb_val", &battmgr_usb_val, sizeof(battmgr_usb_val));
++	PE_parse_boot_argn("batt_bat_prop", &battmgr_bat_prop, sizeof(battmgr_bat_prop));
++	PE_parse_boot_argn("batt_bat_val", &battmgr_bat_val, sizeof(battmgr_bat_val));
++	PE_parse_boot_argn("batt_xm_prop", &battmgr_xm_prop, sizeof(battmgr_xm_prop));
++	PE_parse_boot_argn("batt_xm_val", &battmgr_xm_val, sizeof(battmgr_xm_val));
++	PE_parse_boot_argn("batt_toggle_suspend", &battmgr_toggle_suspend, sizeof(battmgr_toggle_suspend));
++	PE_parse_boot_argn("batt_sdp_ma", &battmgr_sdp_ma, sizeof(battmgr_sdp_ma));
++	if (battmgr_period_ms < 200) {
++		battmgr_period_ms = 200;
++	}
++	if (battmgr_plug_ms > battmgr_period_ms) {
++		battmgr_plug_ms = battmgr_period_ms;
++	}
++	battmgr.wanted = true;
++	if (kernel_thread_start(battmgr_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
++static void
++battmgr_stop(void)
++{
++	battmgr.wanted = false;
++	for (unsigned ms = 0; ms < 2000 && battmgr.runs; ms++) {
++		sleep_ms(1);
++	}
++}
++
++/* ---- the link's thread ----------------------------------------------------------------------------- */
++
++static volatile bool link_wanted, link_runs;
++
++static void
++link_thread(__unused void *parameter, __unused wait_result_t result)
++{
++	struct smp2p words, last;
++	struct glink_packet *packet;
++	bool gave_up = false;
++
++	bzero(&last, sizeof(last));
++	dsp_words(&last);
++	while (link_wanted) {
++		sleep_ms(20);
++		doorbells();
++		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
++			last = words;
++			dsp_listen(&words);
++			if ((dsp_state(&words) & DSP_FATAL) && !gave_up) {
++				gave_up = true;
++				printf("adsp: link: THE AUDIO DSP SAYS IT HAS GIVEN UP (\"slave-kernel\" = %#x)\n", dsp_state(&words));
++				show_crash_reason();
++			}
++		}
++		for (;;) {
++			unsigned from = CHANNELS;
++
++			lck_mtx_lock(&glink_lock);
++			glink_pump();
++			packet = NULL;
++			for (unsigned c = 0; c < CHANNELS && packet == NULL; c++) {
++				struct glink_channel *channel = &glink.channel[c];
++
++				if ((packet = channel->first) != NULL) {
++					channel->first = packet->next;
++					channel->last = channel->first == NULL ? NULL : channel->last;
++					from = c;
++				}
++			}
++			lck_mtx_unlock(&glink_lock);
++			if (packet == NULL) {
++				break;
++			}
++			if (from == CHANNEL_PMIC) {
++				battmgr_input(packet->data, packet->length);
++			}
++			kfree_data(packet, sizeof(*packet) + packet->length);
++		}
++	}
++	link_runs = false;
++	thread_terminate(current_thread());
++}
++
++static void
++link_stop(void)
++{
++	struct glink_packet *packet;
++
++	if (link_runs) {
++		link_wanted = false;
++		for (unsigned ms = 0; ms < 2000 && link_runs; ms++) {
++			sleep_ms(1);
++		}
++		printf("adsp: link: %s; GLINK said %u and heard %u messages; its doorbells heard: GLINK %u, SMP2P %u\n",
++		    link_runs ? "THE THREAD DOES NOT END" : "down", glink.said, glink.heard, doorbell.glink, doorbell.smp2p);
++	}
++	lck_mtx_lock(&glink_lock);
++	glink.up = false;
++	for (unsigned c = 0; c < CHANNELS; c++) {
++		struct glink_channel *channel = &glink.channel[c];
++
++		channel->open = false;
++		while ((packet = channel->first) != NULL) {
++			channel->first = packet->next;
++			kfree_data(packet, sizeof(*packet) + packet->length);
++		}
++		channel->last = NULL;
++		for (unsigned i = 0; i < sizeof(channel->our_intents) / sizeof(channel->our_intents[0]); i++) {
++			if (channel->our_intents[i].data != NULL) {
++				kfree_data(channel->our_intents[i].data, channel->our_intents[i].size);
++				channel->our_intents[i].data = NULL;
++			}
++			channel->our_intents[i].size = channel->our_intents[i].fill = 0;
++		}
++		channel->our_intent_count = 0;
++	}
++	lck_mtx_unlock(&glink_lock);
++}
++
++/* ---- step 8: GLINK's queues, looked at -------------------------------------------------------------- */
++
++static bool
++step_queues(void)
++{
++	struct glink_message message;
++	uint32_t head, tail;
++
++	announce("find GLINK's descriptor and the two queues, and read what the audio DSP has put into its own");
++	if (!glink_find()) {
++		printf("adsp: %u: GLINK's items are not all there, or not of a shape this knows (descriptor %#x, ours %#x of %u bytes, "
++		    "the DSP's %#x of %u)\n", step, glink.descriptor, glink.ours, glink.ours_size, glink.theirs, glink.theirs_size);
++		return false;
++	}
++	head = smem_word(glink.descriptor + GLINK_THEIR_HEAD);
++	tail = smem_word(glink.descriptor + GLINK_THEIR_TAIL);
++	printf("adsp: %u: our queue: %u bytes at %#lx, written to %#x, read by the DSP to %#x; the DSP's: %u bytes at %#lx, written "
++	    "to %#x, read by us to %#x\n", step, glink.ours_size, SMEM_PHYS + glink.ours, smem_word(glink.descriptor + GLINK_OUR_HEAD),
++	    smem_word(glink.descriptor + GLINK_OUR_TAIL), glink.theirs_size, SMEM_PHYS + glink.theirs, head, tail);
++	for (uint32_t at = 0, shown = 0; at + sizeof(message) <= head && head < glink.theirs_size && tail == 0 && shown < 8; shown++) {
++		char name[33] = "";
++		uint32_t length = sizeof(message);
++
++		glink_peek(&message, at, sizeof(message));
++		if (message.command == GLINK_OPEN) {
++			glink_peek(name, at + 8, message.param2 < 32 ? message.param2 : 32);
++			length += message.param2;
++		}
++		printf("adsp: %u:   in the DSP's queue at %#x: %s %u %#x %s\n", step, at, glink_name(message.command), message.param1,
++		    message.param2, name);
++		if (message.command != GLINK_VERSION && message.command != GLINK_OPEN) {
++			break;
++		}
++		at += (length + 7) & ~7u;
++	}
++	return true;
++}
++
++/* ---- step 9: GLINK, spoken -------------------------------------------------------------------------- */
++
++static bool
++step_link(void)
++{
++	thread_t thread;
++	uint64_t began;
++
++	if (!dsp_started || glink.descriptor == 0) {
++		return false;
++	}
++	announce("take up GLINK with the audio DSP: our version, then whatever its messages call for; a thread of ours listens "
++	    "from here on, every millisecond");
++	snprintf(last_write, sizeof(last_write), "step %u took up GLINK", step);
++	lck_mtx_lock(&glink_lock);
++	glink.features = GLINK_INTENT_REUSE;
++	glink.agreed = glink.broken = false;
++	glink.said = glink.heard = 0;
++	for (unsigned c = 0; c < CHANNELS; c++) {
++		struct glink_channel *channel = &glink.channel[c];
++
++		channel->asked = channel->acknowledged = channel->open = false;
++		channel->theirs = channel->our_intent_count = 0;
++		bzero(channel->their_intents, sizeof(channel->their_intents));
++	}
++	bzero(glink.others, sizeof(glink.others));
++	glink.trace = 60;
++	glink.up = true;
++	doorbell.since = began = now_us();
++	glink_say(GLINK_VERSION, GLINK_VERSION_1, glink.features, NULL, 0);
++	lck_mtx_unlock(&glink_lock);
++	link_wanted = link_runs = true;
++	if (kernel_thread_start(link_thread, NULL, &thread) != KERN_SUCCESS) {
++		link_wanted = link_runs = false;
++		printf("adsp: %u: no thread\n", step);
++		return false;
++	}
++	thread_deallocate(thread);
++	for (unsigned ms = 0; ms < 5000 && !glink.channel[CHANNEL_PMIC].open && !glink.broken; ms++) {
++		sleep_ms(1);
++	}
++	sleep_ms(50);
++	printf("adsp: %u: %llu ms after our version: versions %s (features %#x); \"PMIC_RTR_ADSP_APPS\" is %s, \"IPCRTR\" %s, "
++	    "\"apr_audio_svc\" %s; the DSP also opened \"%s\" \"%s\" \"%s\" \"%s\"\n", step, (now_us() - began) / 1000, glink.agreed ?
++	    "agreed" : "NOT AGREED", glink.features, glink.channel[CHANNEL_PMIC].open ? "OPEN" : "NOT OPEN",
++	    glink.channel[CHANNEL_QRTR].open ? "OPEN" : "NOT OPEN", glink.channel[CHANNEL_APR].open ? "OPEN" : "NOT OPEN",
++	    glink.others[0], glink.others[1], glink.others[2], glink.others[3]);
++	return glink.channel[CHANNEL_PMIC].open;
++}
+diff --git a/bsd/dev/star/annibale_adsp_platform.inc b/bsd/dev/star/annibale_adsp_platform.inc
+new file mode 100644
+index 0000000..96f5298
+--- /dev/null
++++ b/bsd/dev/star/annibale_adsp_platform.inc
+@@ -0,0 +1,643 @@
++/*
++ * Platform access for the audio DSP driver: the shared memory (SMEM) partitions and items,
++ * SMP2P words, the IPCC doorbells and AOP mailbox, and the RPMh rails the DSP boots on.
++ * Included by annibale_adsp.c after its register and logging helpers.
++ */
++
++/* ---- the shared memory ----------------------------------------------------------------------------- */
++
++#define SMEM_PHYS               0x80900000UL
++#define SMEM_SIZE               0x00200000u
++#define SMEM_US                 0
++#define SMEM_ADSP               2               /* dt: qcom,remote-pid of qcom,smp2p-adsp and qcom,glink/adsp */
++#define SMEM_GLOBAL             0xfffe
++#define SMEM_CANARY             0xa5a5
++
++struct smem_table_entry {
++	uint32_t offset, size, flags;
++	uint16_t host0, host1;
++	uint32_t cacheline, reserved[7];
++};
++struct smem_table {
++	uint8_t magic[4];
++	uint32_t version, count, reserved[5];
++};
++struct smem_partition {
++	uint8_t magic[4];
++	uint16_t host0, host1;
++	uint32_t size, free_uncached, free_cached, reserved[3];
++};
++struct smem_entry {
++	uint16_t canary, item;
++	uint32_t size;
++	uint16_t padding_data, padding_header;
++	uint32_t reserved;
++};
++struct smem_item {
++	uint32_t item, offset, size;
++};
++
++#define ITEM_SMP2P_OURS         429
++#define ITEM_SMP2P_THEIRS       443
++#define ITEM_CRASH_REASON       423
++
++static const volatile uint8_t *smem;
++
++static bool
++smem_peek(uint64_t offset, void *to, uint32_t size)
++{
++	if (smem == NULL) {
++		smem = (const volatile uint8_t *)ml_io_map_unmappable(SMEM_PHYS, SMEM_SIZE, VM_WIMG_WCOMB);
++	}
++	if (offset + size > SMEM_SIZE) {
++		return false;
++	}
++	for (uint32_t i = 0; i < size; i++) {
++		((uint8_t *)to)[i] = smem[offset + i];
++	}
++	return true;
++}
++
++static void
++smem_poke(uint32_t offset, uint32_t value)
++{
++	wr((vm_offset_t)smem + offset, value);
++}
++
++static uint32_t
++smem_word(uint32_t offset)
++{
++	return rd((vm_offset_t)smem + offset);
++}
++
++static uint32_t
++smem_partition(uint16_t one, uint16_t other, uint32_t *cacheline, uint32_t *size)
++{
++	struct smem_table table;
++	struct smem_table_entry entry;
++	struct smem_partition header;
++
++	if (!smem_peek(SMEM_SIZE - 0x1000, &table, sizeof(table)) || memcmp(table.magic, "$TOC", 4) != 0 || table.version != 1 ||
++	    table.count > 64) {
++		return 0;
++	}
++	for (uint32_t i = 0; i < table.count; i++) {
++		if (!smem_peek(SMEM_SIZE - 0x1000 + sizeof(table) + i * sizeof(entry), &entry, sizeof(entry)) || entry.offset == 0 ||
++		    entry.size == 0) {
++			continue;
++		}
++		if (!((entry.host0 == one && entry.host1 == other) || (entry.host0 == other && entry.host1 == one))) {
++			continue;
++		}
++		if ((uint64_t)entry.offset + entry.size > SMEM_SIZE - 0x1000 || !smem_peek(entry.offset, &header, sizeof(header)) ||
++		    memcmp(header.magic, "$PRT", 4) != 0 || header.size != entry.size) {
++			return 0;
++		}
++		*cacheline = entry.cacheline;
++		*size = entry.size;
++		return entry.offset;
++	}
++	return 0;
++}
++
++static unsigned
++smem_items(uint32_t partition, uint32_t cacheline, struct smem_item *found, unsigned max)
++{
++	struct smem_partition header;
++	struct smem_entry entry;
++	uint32_t at, step_back;
++	unsigned count = 0;
++
++	if (partition == 0 || !smem_peek(partition, &header, sizeof(header)) || header.free_uncached > header.size ||
++	    header.free_cached > header.size) {
++		return 0;
++	}
++	for (at = sizeof(header); at + sizeof(entry) <= header.free_uncached;) {
++		if (!smem_peek(partition + at, &entry, sizeof(entry)) || entry.canary != SMEM_CANARY || entry.size > header.size) {
++			break;
++		}
++		if (entry.padding_data > entry.size ||
++		    (uint64_t)at + sizeof(entry) + entry.padding_header + entry.size > header.size) {
++			break;
++		}
++		if (count < max) {
++			found[count].item = entry.item;
++			found[count].offset = partition + at + sizeof(entry) + entry.padding_header;
++			found[count].size = entry.size - entry.padding_data;
++		}
++		count++;
++		at += sizeof(entry) + entry.padding_header + entry.size;
++	}
++	if (cacheline == 0 || (cacheline & (cacheline - 1))) {
++		return count;
++	}
++	step_back = ((uint32_t)sizeof(entry) + cacheline - 1) & ~(cacheline - 1);
++	for (at = header.size - step_back; at > header.free_cached && at < header.size;) {
++		if (!smem_peek(partition + at, &entry, sizeof(entry)) || entry.canary != SMEM_CANARY || entry.size > at ||
++		    entry.padding_data > entry.size) {
++			break;
++		}
++		if (count < max) {
++			found[count].item = entry.item;
++			found[count].offset = partition + at - entry.size;
++			found[count].size = entry.size - entry.padding_data;
++		}
++		count++;
++		if (entry.size + step_back > at) {
++			break;
++		}
++		at -= entry.size + step_back;
++	}
++	return count;
++}
++
++static uint32_t
++smem_item(uint32_t item, uint32_t *size)
++{
++	static struct smem_item found[256];
++	static const uint16_t hosts[2][2] = { { SMEM_US, SMEM_ADSP }, { SMEM_GLOBAL, SMEM_GLOBAL } };
++
++	for (unsigned h = 0; h < 2; h++) {
++		uint32_t cacheline = 0, partition_size = 0;
++		uint32_t partition = smem_partition(hosts[h][0], hosts[h][1], &cacheline, &partition_size);
++		unsigned count = smem_items(partition, cacheline, found, 256);
++
++		for (unsigned i = 0; i < count && i < 256; i++) {
++			if (found[i].item == item) {
++				*size = found[i].size;
++				return found[i].offset;
++			}
++		}
++	}
++	return 0;
++}
++
++static void
++show_partition(void)
++{
++	static struct smem_item found[256];
++	struct smem_partition header;
++	uint32_t cacheline = 0, size = 0, partition = smem_partition(SMEM_US, SMEM_ADSP, &cacheline, &size);
++	unsigned count;
++	char line[320];
++
++	if (partition == 0 || !smem_peek(partition, &header, sizeof(header))) {
++		printf("adsp: %u: there is no partition for us and the audio DSP (0 and 2)\n", step);
++		return;
++	}
++	count = smem_items(partition, cacheline, found, 256);
++	printf("adsp: %u: the partition for us and the audio DSP (0 and 2): at %#lx, %#x bytes, of which %#x free; %u items\n", step,
++	    SMEM_PHYS + partition, size, header.free_cached - header.free_uncached, count);
++	for (unsigned i = 0; i < count && i < 256;) {
++		int at = 0;
++
++		for (unsigned n = 0; n < 12 && i < count && i < 256; n++, i++) {
++			at += snprintf(line + at, sizeof(line) - (size_t)at, " %u (%u)", found[i].item, found[i].size);
++		}
++		printf("adsp: %u:   items (bytes):%s\n", step, line);
++	}
++}
++
++/* ---- SMP2P ------------------------------------------------------------------------------------------ */
++
++struct smp2p {
++	uint32_t magic;
++	uint32_t version;
++	uint16_t local, remote, total, valid;
++	uint32_t flags;
++	struct {
++		char name[16];
++		uint32_t value;
++	} entry[16];
++};
++#define SMP2P_MAGIC             0x504d5324
++#define SMP2P_VERSION           1
++#define SMP2P_RESTART_ACKS      1u
++#define SMP2P_RESTART_DONE      (1u << 0)
++#define SMP2P_RESTART_ACK       (1u << 1)
++#define SMP2P_AT_VERSION        4
++#define SMP2P_AT_PROCESSORS     8
++#define SMP2P_AT_COUNTS         12
++#define SMP2P_AT_FLAGS          16
++#define SMP2P_AT_NAME(i)        (20 + 20 * (i))
++#define SMP2P_AT_VALUE(i)       (36 + 20 * (i))
++
++#define DSP_FATAL               (1u << 0)
++#define DSP_READY               (1u << 1)
++#define DSP_HANDOVER            (1u << 2)
++#define DSP_STOP_ACK            (1u << 3)
++#define DSP_SHUTDOWN_ACK        (1u << 7)
++#define OUR_ENTRY_STOP          "master-kernel"
++#define DSP_STOP                (1u << 0)
++
++static bool
++dsp_words(struct smp2p *words)
++{
++	static uint32_t at;
++	uint32_t size = 0;
++
++	if (at == 0) {
++		at = smem_item(ITEM_SMP2P_THEIRS, &size);
++		if (at == 0 || size < sizeof(*words)) {
++			at = 0;
++			return false;
++		}
++	}
++	return smem_peek(at, words, sizeof(*words)) && words->magic == SMP2P_MAGIC;
++}
++
++static int
++smp2p_entry(const struct smp2p *words, const char *name)
++{
++	for (unsigned i = 0; i < words->valid && i < 16; i++) {
++		if (strncmp(words->entry[i].name, name, sizeof(words->entry[i].name)) == 0) {
++			return (int)i;
++		}
++	}
++	return -1;
++}
++
++static uint32_t
++dsp_state(const struct smp2p *words)
++{
++	int entry = smp2p_entry(words, "slave-kernel");
++
++	return entry < 0 ? 0 : words->entry[entry].value;
++}
++
++static void
++show_words(const char *prefix, const struct smp2p *words)
++{
++	char line[320];
++	int at = 0;
++
++	line[0] = 0;
++	for (unsigned i = 0; i < words->valid && i < 16 && at < (int)sizeof(line) - 40; i++) {
++		at += snprintf(line + at, sizeof(line) - (size_t)at, " %.16s = %#x;", words->entry[i].name, words->entry[i].value);
++	}
++	printf("adsp: %u: %s: SMP2P version %u, features %#x, from processor %u to %u, flags %#x, %u of %u entries:%s\n", step, prefix,
++	    words->version & 0xff, words->version >> 8, words->local, words->remote, words->flags, words->valid, words->total, line);
++}
++
++static void
++show_crash_reason(void)
++{
++	char text[81];
++	uint32_t size = 0, at = smem_item(ITEM_CRASH_REASON, &size);
++
++	if (at == 0 || size == 0) {
++		printf("adsp: %u: item %u, the DSP's last words: not there\n", step, ITEM_CRASH_REASON);
++		return;
++	}
++	bzero(text, sizeof(text));
++	smem_peek(at, text, size < sizeof(text) - 1 ? size : sizeof(text) - 1);
++	if (text[0] == 0) {
++		printf("adsp: %u: item %u, the DSP's last words (%u bytes): none\n", step, ITEM_CRASH_REASON, size);
++	} else {
++		printf("adsp: %u: THE AUDIO DSP'S LAST WORDS (item %u, %u bytes): \"%s\"\n", step, ITEM_CRASH_REASON, size, text);
++	}
++}
++
++/* ---- the doorbells, and the mailbox to the always-on processor --------------------------------------- */
++
++#define QMP_MAGIC               0x00
++#define QMP_MAGIC_VALUE         0x4d41494c
++#define QMP_VERSION             0x04
++#define QMP_THEIR_LINK          0x0c
++#define QMP_THEIR_LINK_ACK      0x10
++#define QMP_THEIR_CHANNEL       0x14
++#define QMP_THEIR_CHANNEL_ACK   0x18
++#define QMP_OUR_LINK            0x24
++#define QMP_OUR_LINK_ACK        0x28
++#define QMP_OUR_CHANNEL         0x2c
++#define QMP_OUR_CHANNEL_ACK     0x30
++#define QMP_OUR_BOX_SIZE        0x34
++#define QMP_OUR_BOX             0x38
++#define QMP_UP                  0x0000ffffu
++#define QMP_DOWN                0xffff0000u
++#define QMP_MESSAGE             64
++
++static struct block aoss = { "mailbox", 0x0c300000, 0x400 };
++
++#define IPCC_SEND               0x0c
++#define IPCC_RECEIVED           0x10
++#define IPCC_ENABLE             0x14
++#define IPCC_DISABLE            0x18
++#define IPCC_CLEAR              0x1c
++#define IPCC_NOBODY             0xffffffffu
++#define IPCC_AOP                0u
++#define IPCC_LPASS              3u              /* dt: mboxes of qcom,smp2p-adsp and qcom,glink/adsp */
++#define IPCC_GLINK              0u
++#define IPCC_SMP2P              2u
++
++static struct block ipcc = { "ipcc", 0x00408000, 0x1000 };
++
++static struct {
++	uint32_t glink, smp2p, said;
++	uint64_t since;
++} doorbell;
++
++static void
++doorbells(void)
++{
++	for (unsigned i = 0; i < 8; i++) {
++		uint32_t who = rd(ipcc.base + IPCC_RECEIVED);
++
++		if (who == IPCC_NOBODY || who >> 16 != IPCC_LPASS) {
++			return;
++		}
++		wr(ipcc.base + IPCC_CLEAR, who);
++		doorbell.glink += (who & 0xffff) == IPCC_GLINK;
++		doorbell.smp2p += (who & 0xffff) == IPCC_SMP2P;
++		if (doorbell.said < 24) {
++			uint64_t now = now_us() - doorbell.since;
++
++			doorbell.said++;
++			printf("adsp: doorbell: +%llu.%03llu ms: signal %u of the audio DSP; heard and cleared\n", now / 1000, now % 1000,
++			    who & 0xffff);
++		}
++	}
++}
++
++static uint32_t our_box;
++
++static bool
++mailbox_wait(uint32_t offset, uint32_t value, uint32_t ms)
++{
++	for (uint32_t i = 0; i < ms * 10; i++) {
++		if (rd(aoss.base + offset) == value) {
++			return true;
++		}
++		sleep_us(100);
++	}
++	return rd(aoss.base + offset) == value;
++}
++
++static void
++ring_aop(void)
++{
++	wr(ipcc.base + IPCC_SEND, IPCC_AOP << 16 | 0);
++}
++
++static bool
++mailbox_open(void)
++{
++	uint32_t box, size;
++
++	need(&aoss);
++	need(&ipcc);
++	if (get(&aoss, "magic", QMP_MAGIC) != QMP_MAGIC_VALUE || get(&aoss, "version", QMP_VERSION) != 1) {
++		printf("adsp: %u: not a mailbox this knows\n", step);
++		return false;
++	}
++	box = get(&aoss, "our mailbox", QMP_OUR_BOX);
++	size = get(&aoss, "our mailbox's size", QMP_OUR_BOX_SIZE);
++	if (size < QMP_MESSAGE + 4 || box < 0x3c || box >= aoss.size || size > aoss.size - box || (box & 3)) {
++		printf("adsp: %u: our mailbox is not where a message fits\n", step);
++		return false;
++	}
++	if (rd(aoss.base + QMP_OUR_LINK) == QMP_UP && rd(aoss.base + QMP_OUR_LINK_ACK) == QMP_UP &&
++	    rd(aoss.base + QMP_OUR_CHANNEL) == QMP_UP && rd(aoss.base + QMP_THEIR_CHANNEL) == QMP_UP &&
++	    rd(aoss.base + QMP_OUR_CHANNEL_ACK) == QMP_UP) {
++		printf("adsp: %u: the mailbox is open already (a kernel before this one opened it)\n", step);
++		our_box = box;
++		return true;
++	}
++	put(&aoss, "their link, seen by us", QMP_THEIR_LINK_ACK, rd(aoss.base + QMP_THEIR_LINK));
++	put(&aoss, "our link", QMP_OUR_LINK, QMP_UP);
++	ring_aop();
++	if (!mailbox_wait(QMP_OUR_LINK_ACK, QMP_UP, 1000)) {
++		printf("adsp: %u: THE ALWAYS-ON PROCESSOR DOES NOT ACKNOWLEDGE OUR LINK within a second; taken down again\n", step);
++		put(&aoss, "our link", QMP_OUR_LINK, QMP_DOWN);
++		ring_aop();
++		return false;
++	}
++	put(&aoss, "our channel", QMP_OUR_CHANNEL, QMP_UP);
++	ring_aop();
++	if (!mailbox_wait(QMP_THEIR_CHANNEL, QMP_UP, 1000)) {
++		printf("adsp: %u: THE ALWAYS-ON PROCESSOR DOES NOT OPEN ITS CHANNEL within a second; ours is taken down again\n", step);
++		put(&aoss, "our channel", QMP_OUR_CHANNEL, QMP_DOWN);
++		put(&aoss, "our link", QMP_OUR_LINK, QMP_DOWN);
++		ring_aop();
++		return false;
++	}
++	put(&aoss, "their channel, seen by us", QMP_THEIR_CHANNEL_ACK, QMP_UP);
++	ring_aop();
++	if (!mailbox_wait(QMP_OUR_CHANNEL_ACK, QMP_UP, 1000)) {
++		printf("adsp: %u: THE ALWAYS-ON PROCESSOR DOES NOT ACKNOWLEDGE OUR CHANNEL within a second; taken down again\n", step);
++		put(&aoss, "our channel", QMP_OUR_CHANNEL, QMP_DOWN);
++		put(&aoss, "our link", QMP_OUR_LINK, QMP_DOWN);
++		ring_aop();
++		return false;
++	}
++	printf("adsp: %u: THE MAILBOX TO THE ALWAYS-ON PROCESSOR IS OPEN\n", step);
++	our_box = box;
++	return true;
++}
++
++static bool
++mailbox_send(const char *text)
++{
++	uint32_t words[QMP_MESSAGE / 4] = { 0 };
++	bool sent = false;
++
++	if (!leaving) {
++		lck_mtx_lock(&aop_mailbox_lock);
++	}
++	if (our_box == 0 && (leaving || !mailbox_open())) {
++		goto out;
++	}
++	strlcpy((char *)words, text, sizeof(words));
++	printf("adsp: %u: about to tell the always-on processor \"%s\"\n", step, text);
++	snprintf(last_write, sizeof(last_write), "step %u sent the always-on processor a message", step);
++	if (rd(aoss.base + our_box) != 0) {
++		printf("adsp: %u: our mailbox still holds a message of %u bytes: not sent\n", step, rd(aoss.base + our_box));
++		goto out;
++	}
++	for (unsigned i = 0; i < QMP_MESSAGE / 4; i++) {
++		wr(aoss.base + our_box + 4 + 4 * i, words[i]);
++	}
++	wr(aoss.base + our_box, QMP_MESSAGE);
++	(void)rd(aoss.base + our_box);
++	ring_aop();
++	if (!mailbox_wait(our_box, 0, 1000)) {
++		printf("adsp: %u: THE ALWAYS-ON PROCESSOR DOES NOT TAKE THE MESSAGE within a second; it is taken back\n", step);
++		wr(aoss.base + our_box, 0);
++		goto out;
++	}
++	printf("adsp: %u: the always-on processor has taken it\n", step);
++	sent = true;
++out:
++	if (!leaving) {
++		lck_mtx_unlock(&aop_mailbox_lock);
++	}
++	return sent;
++}
++
++/* ---- RPMh: the DSP's two rails, asked for while it boots ---------------------------------------------- */
++
++#define CMD_DB_PHYS             0x80860000UL
++#define CMD_DB_SIZE             0x20000UL
++
++struct cmd_db_slave {
++	uint16_t id, header_offset, data_offset, count, version, reserved[3];
++};
++struct cmd_db_header {
++	uint32_t version;
++	uint8_t magic[4];
++	struct cmd_db_slave slave[8];
++	uint32_t checksum, reserved;
++	uint8_t data[];
++};
++struct cmd_db_entry {
++	char id[8];
++	uint32_t priority[2];
++	uint32_t address;
++	uint16_t length, offset;
++};
++
++static const struct cmd_db_header *cmd_db;
++
++static struct block rsc = { "rsc", 0x18220000, 0x10000 };
++#define RSC_TCS_BASE            0xd00
++#define RSC_IRQ_STATUS          (RSC_TCS_BASE + 0x04)
++#define RSC_IRQ_CLEAR           (RSC_TCS_BASE + 0x08)
++#define RSC_TCS(n)              (RSC_TCS_BASE + 672 * (n))
++#define TCS_WAIT_FOR_DONE       0x10
++#define TCS_CONTROL             0x14
++#define TCS_STATUS              0x18
++#define TCS_ENABLED             0x1c
++#define TCS_COMMAND(c)          (0x30 + 20 * (c))
++#define TCS_ACTIVE_MODE         (1u << 16)
++#define TCS_TRIGGER             (1u << 24)
++#define MSGID_WRITE_WAITED      (8u | 1u << 8 | 1u << 16)
++#define RPMH_TCS                0
++
++static int
++rail_position(const char *name, uint32_t level, uint32_t *address)
++{
++	char id[8] = { 0 };
++
++	if (cmd_db == NULL) {
++		cmd_db = (const struct cmd_db_header *)ml_io_map_unmappable(CMD_DB_PHYS, CMD_DB_SIZE, VM_WIMG_WCOMB);
++	}
++	if (!(cmd_db->magic[0] == 0xdb && cmd_db->magic[1] == 0x30 && cmd_db->magic[2] == 0x03 && cmd_db->magic[3] == 0x0c)) {
++		printf("adsp: %u: the boot loader's command database is not there\n", step);
++		return -1;
++	}
++	strlcpy(id, name, sizeof(id));
++	for (unsigned s = 0; s < 8; s++) {
++		const struct cmd_db_slave *slave = &cmd_db->slave[s];
++		const struct cmd_db_entry *entry = (const struct cmd_db_entry *)(cmd_db->data + slave->header_offset);
++
++		if (slave->id == 0 || slave->count > 512) {
++			continue;
++		}
++		for (unsigned i = 0; i < slave->count; i++) {
++			const uint8_t *data;
++			char levels[160];
++			int at;
++
++			if (memcmp(entry[i].id, id, sizeof(id)) != 0) {
++				continue;
++			}
++			if ((unsigned)slave->data_offset + entry[i].offset + entry[i].length > CMD_DB_SIZE - 0x1000) {
++				return -1;
++			}
++			data = cmd_db->data + slave->data_offset + entry[i].offset;
++			at = snprintf(levels, sizeof(levels), "%s at %#x, levels:", name, entry[i].address);
++			for (unsigned l = 0; l < entry[i].length / 2u && l < 16; l++) {
++				unsigned value = data[2 * l] | data[2 * l + 1] << 8;
++
++				if (l > 0 && value == 0) {
++					break;
++				}
++				at += snprintf(levels + at, sizeof(levels) - (size_t)at, " %u", value);
++			}
++			printf("adsp: %u: RPMh has %s\n", step, levels);
++			for (unsigned l = 0; l < entry[i].length / 2u && l < 16; l++) {
++				if ((uint32_t)(data[2 * l] | data[2 * l + 1] << 8) >= level) {
++					*address = entry[i].address;
++					return (int)l;
++				}
++			}
++			return -1;
++		}
++	}
++	printf("adsp: %u: RPMh has no \"%s\"\n", step, name);
++	return -1;
++}
++
++static bool
++rails(uint32_t level)
++{
++	static const char *const names[2] = { "lcx.lvl", "lmx.lvl" };
++	uint32_t addresses[2] = { 0, 0 }, values[2] = { 0, 0 }, done = 0;
++	uint64_t began;
++
++	for (unsigned r = 0; r < 2; r++) {
++		int position = level == 0 ? 0 : rail_position(names[r], level, &addresses[r]);
++
++		if (level == 0) {
++			rail_position(names[r], 0, &addresses[r]);
++		}
++		if (position < 0 || addresses[r] == 0) {
++			printf("adsp: %u: no position for %s at level %u: the rails are not asked\n", step, names[r], level);
++			return false;
++		}
++		values[r] = (uint32_t)position;
++	}
++	need(&rsc);
++	if (!leaving) {
++		lck_mtx_lock(&rsc_lock);
++	}
++	/* Another driver (the touch supply, annibale_goodix.c) may have a request in the same TCS: wait for it. */
++	for (unsigned i = 0; i < 200 && rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_STATUS) == 0; i++) {
++		if (leaving) {
++			break;
++		}
++		sleep_us(100);
++	}
++	if (rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_STATUS) == 0) {
++		printf("adsp: %u: TCS %u of the sequencer is busy (status %#x, control %#x): the rails are not asked\n", step, RPMH_TCS,
++		    rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_STATUS), rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL));
++		if (!leaving) {
++			lck_mtx_unlock(&rsc_lock);
++		}
++		return false;
++	}
++	printf("adsp: %u: about to ask RPMh, through TCS %u, for lcx.lvl (%#x) = %u and lmx.lvl (%#x) = %u (level %u%s)\n", step,
++	    RPMH_TCS, addresses[0], values[0], addresses[1], values[1], level, level == 0 ? ": given back" : "");
++	snprintf(last_write, sizeof(last_write), "step %u asked RPMh for the audio DSP's rails at level %u", step, level);
++	hold();
++	wr(rsc.base + RSC_IRQ_CLEAR, 1u << RPMH_TCS);
++	for (unsigned r = 0; r < 2; r++) {
++		wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(r), MSGID_WRITE_WAITED);
++		wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(r) + 4, addresses[r]);
++		wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(r) + 8, values[r]);
++	}
++	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_WAIT_FOR_DONE, 3);
++	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_ENABLED, 3);
++	settle();
++	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL) & ~TCS_TRIGGER);
++	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL) | TCS_ACTIVE_MODE);
++	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL) | TCS_TRIGGER);
++	began = now_us();
++	while (now_us() - began < 100000) {
++		done = rd(rsc.base + RSC_IRQ_STATUS) & (1u << RPMH_TCS);
++		if (done) {
++			break;
++		}
++		sleep_us(50);
++	}
++	printf("adsp: %u: RPMh %s after %llu us; the commands' status %#x %#x, the TCS's %#x\n", step, done ? "HAS DONE IT" :
++	    "HAS NOT SAID DONE", now_us() - began, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(0) + 12),
++	    rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(1) + 12), rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_STATUS));
++	wr(rsc.base + RSC_IRQ_CLEAR, 1u << RPMH_TCS);
++	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL) & ~(TCS_TRIGGER | TCS_ACTIVE_MODE));
++	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_ENABLED, 0);
++	if (!leaving) {
++		lck_mtx_unlock(&rsc_lock);
++	}
++	return done != 0;
++}
+diff --git a/bsd/dev/star/annibale_battery.c b/bsd/dev/star/annibale_battery.c
+new file mode 100644
+index 0000000..eeb8516
+--- /dev/null
++++ b/bsd/dev/star/annibale_battery.c
+@@ -0,0 +1,260 @@
++/*
++ * The battery's numbers as the audio DSP's battery manager reports them
++ * (bsd/dev/star/annibale_adsp.c), kept for sysctl diagnostics and handed on to
++ * iokit/Kernel/AnnibaleBattery.cpp, which publishes them to Darwin as an IOPMPowerSource.
++ */
++#include <kern/clock.h>
++#include <libkern/libkern.h>
++#include <pexpert/pexpert.h>
++#include <mach/mach_types.h>
++#include <sys/annibale_battery.h>
++#include <sys/sysctl.h>
++#include <sys/systm.h>
++
++extern void IOLog(const char *format, ...) __printflike(1, 2);
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern bool AnnibaleBatteryStart(void);                 /* iokit/Kernel/AnnibaleBattery.cpp */
++extern void AnnibaleBatteryReport(const void *state, unsigned size);
++
++/* ---- SPMI PMIC arbiter (diagnostics and, later, the charger's input current limit) ------------------- */
++#define ARB_CORE_PHYS       0x0c440000UL
++#define ARB_CORE_SIZE       0x1100UL
++#define ARB_CHNLS_PHYS      0x0c600000UL
++#define ARB_OBSRV_PHYS      0x0e600000UL
++#define ARB_OBSRV_SIZE      0x100000UL
++#define ARB_CNFG_PHYS       0x0c40a000UL
++#define ARB_CNFG_SIZE       0x26000UL
++#define ARB_APID_MAP        0x900UL               /* core: 4 bytes per APID: [23:12] PPID */
++#define ARB_OWNER           0x700UL               /* cnfg: 4 bytes per APID: [2:0] owner EE */
++
++static inline uint32_t
++arb_rd(vm_offset_t at)
++{
++	return *(volatile uint32_t *) at;
++}
++
++static inline void
++arb_wr(vm_offset_t at, uint32_t value)
++{
++	*(volatile uint32_t *) at = value;
++}
++
++static vm_offset_t arb_core, arb_cnfg, arb_obsrv;
++
++static int
++spmi_apid_for(uint32_t ppid, uint32_t *owner_out)
++{
++	vm_offset_t core, cnfg;
++	uint32_t first = ~0u, first_owner = ~0u;
++
++	if (arb_core == 0) {
++		arb_core = ml_io_map(ARB_CORE_PHYS, ARB_CORE_SIZE);
++		arb_cnfg = ml_io_map(ARB_CNFG_PHYS, ARB_CNFG_SIZE);
++	}
++	core = arb_core;
++	cnfg = arb_cnfg;
++	for (uint32_t n = 0; n < 512; n++) {
++		uint32_t map = arb_rd(core + ARB_APID_MAP + 4 * n), owner;
++
++		if (map == 0 || ((map >> 8) & 0xfff) != ppid) {
++			continue;
++		}
++		owner = arb_rd(cnfg + ARB_OWNER + 4 * n) & 7;
++		if (owner == 0) {
++			if (owner_out != NULL) {
++				*owner_out = owner;
++			}
++			return (int)n;
++		}
++		if (first == ~0u) {
++			first = n;
++			first_owner = owner;
++		}
++	}
++	if (first != ~0u) {
++		if (owner_out != NULL) {
++			*owner_out = first_owner;
++		}
++		return (int)first;
++	}
++	return -1;
++}
++
++static const char *
++spmi_read_reg(uint32_t ppid, uint8_t reg, uint8_t *bytes, uint32_t count)
++{
++	uint32_t owner = ~0u;
++	int apid = spmi_apid_for(ppid, &owner);
++	vm_offset_t at;
++	uint64_t start, now, interval;
++	uint32_t status, data[2];
++
++	if (apid < 0) {
++		return "no APID";
++	}
++	if (arb_obsrv == 0) {
++		arb_obsrv = ml_io_map(ARB_OBSRV_PHYS, ARB_OBSRV_SIZE);
++	}
++	at = arb_obsrv + 0x80UL * (uint32_t) apid;
++	nanoseconds_to_absolutetime(2000ULL * NSEC_PER_USEC, &interval);
++	arb_wr(at + 0x00, (1u << 27) | ((uint32_t) reg << 4) | (count - 1));
++	start = mach_absolute_time();
++	do {
++		status = arb_rd(at + 0x08);
++		now = mach_absolute_time();
++	} while (!(status & 1u) && now - start < interval);
++	data[0] = arb_rd(at + 0x18);
++	data[1] = count > 4 ? arb_rd(at + 0x1c) : 0;
++	if (!(status & 1u)) {
++		return "no answer";
++	}
++	if (status & 2u) {
++		return "failed";
++	}
++	if (status & 4u) {
++		return "denied";
++	}
++	if (status & 8u) {
++		return "dropped";
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		bytes[i] = (uint8_t) (data[i / 4] >> (8 * (i % 4)));
++	}
++	return NULL;
++}
++
++static void
++annibale_pmic_probe(void)
++{
++	vm_offset_t core, cnfg;
++	uint8_t b[2];
++	const char *problem;
++
++	if (arb_core == 0) {
++		arb_core = ml_io_map(ARB_CORE_PHYS, ARB_CORE_SIZE);
++		arb_cnfg = ml_io_map(ARB_CNFG_PHYS, ARB_CNFG_SIZE);
++	}
++	core = arb_core;
++	cnfg = arb_cnfg;
++	IOLog("pmic: arbiter version %#x features %#x\n", arb_rd(core), arb_rd(core + 4));
++	for (uint32_t n = 0; n < 512; n++) {
++		uint32_t map = arb_rd(core + ARB_APID_MAP + 4 * n);
++		uint32_t ppid, owner;
++		int slave;
++
++		if (map == 0) {
++			continue;
++		}
++		ppid = (map >> 8) & 0xfff;
++		slave = (int)(ppid >> 8);
++		owner = arb_rd(cnfg + ARB_OWNER + 4 * n) & 7;
++		if (slave > 5) {
++			continue;
++		}
++		problem = spmi_read_reg(ppid, 0x04, b, 2);
++		if (problem != NULL) {
++			IOLog("pmic: APID %u PPID %#x slave %d periph %#x owner %u: type: %s\n", n, ppid, slave, ppid & 0xff, owner,
++			    problem);
++		} else {
++			IOLog("pmic: APID %u PPID %#x slave %d periph %#x owner %u: type %#x subtype %#x\n", n, ppid, slave, ppid & 0xff,
++			    owner, b[0], b[1]);
++		}
++	}
++}
++
++static int battery_soc_percent = -1, battery_voltage_mv = -1, battery_current_ma;
++static int battery_temperature_c = -273, battery_present, battery_charger_present;
++static int battery_charging, battery_status = -1, battery_usb_type = -1;
++static int battery_usb_voltage_mv = -1, battery_usb_current_ma = -1;
++static int battery_charge_uah = -1, battery_full_uah = -1, battery_design_uah = -1;
++static int battery_cycles = -1;
++static uint64_t battery_updates;
++static uint32_t battery_divisor = 1;                    /* parts of a uAh the DSP's charge counter is in */
++
++SYSCTL_DECL(_kern_annibale);
++SYSCTL_INT(_kern_annibale, OID_AUTO, battery_soc, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &battery_soc_percent, 0, "battery state of charge, 0..100 percent, or -1 if unknown");
++SYSCTL_INT(_kern_annibale, OID_AUTO, battery_voltage_mv, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &battery_voltage_mv, 0, "battery voltage in millivolts, or -1 if unknown");
++SYSCTL_INT(_kern_annibale, OID_AUTO, battery_current_ma, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &battery_current_ma, 0, "battery current in milliamps as the DSP reports it (negative while charging)");
++SYSCTL_INT(_kern_annibale, OID_AUTO, battery_temperature_c, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &battery_temperature_c, 0, "battery temperature in Celsius, or -273 if unknown");
++SYSCTL_INT(_kern_annibale, OID_AUTO, battery_present, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &battery_present, 0, "1 if the DSP reports a battery");
++SYSCTL_INT(_kern_annibale, OID_AUTO, battery_charger_present, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &battery_charger_present, 0, "1 if the DSP reports an attached charger");
++SYSCTL_INT(_kern_annibale, OID_AUTO, battery_charging, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &battery_charging, 0, "1 while the DSP reports the battery charging");
++SYSCTL_INT(_kern_annibale, OID_AUTO, battery_status, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &battery_status, 0, "the DSP's battery status: 1 charging, 2 discharging, 3 not charging, 4 full");
++SYSCTL_INT(_kern_annibale, OID_AUTO, battery_usb_type, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &battery_usb_type, 0, "the adapter type the DSP reports (Linux POWER_SUPPLY_USB_TYPE_*: 1 SDP, 2 DCP, 3 CDP, 6 PD)");
++SYSCTL_INT(_kern_annibale, OID_AUTO, battery_usb_voltage_mv, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &battery_usb_voltage_mv, 0, "USB input voltage in millivolts");
++SYSCTL_INT(_kern_annibale, OID_AUTO, battery_usb_current_ma, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &battery_usb_current_ma, 0, "USB input current in milliamps");
++SYSCTL_INT(_kern_annibale, OID_AUTO, battery_charge_uah, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &battery_charge_uah, 0, "charge in the battery in uAh, or -1 if unknown");
++SYSCTL_INT(_kern_annibale, OID_AUTO, battery_full_uah, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &battery_full_uah, 0, "full charge as the gauge has learnt it, in uAh, or -1 if unknown");
++SYSCTL_INT(_kern_annibale, OID_AUTO, battery_design_uah, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &battery_design_uah, 0, "design capacity in uAh, or -1 if unknown");
++SYSCTL_INT(_kern_annibale, OID_AUTO, battery_cycles, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &battery_cycles, 0, "battery charge cycles, or -1 if unknown");
++SYSCTL_UINT(_kern_annibale, OID_AUTO, battery_charge_divisor, CTLFLAG_RW | CTLFLAG_LOCKED,
++    &battery_divisor, 0, "parts of a uAh the DSP's charge counter is in (1 or 100)");
++SYSCTL_QUAD(_kern_annibale, OID_AUTO, battery_updates, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &battery_updates, "battery readings received from the DSP");
++
++uint32_t
++annibale_battery_charge_divisor(void)
++{
++	return battery_divisor;
++}
++
++/* At boot: the power source exists (with empty BatteryData/ChargerData) before daemons ask for it. */
++void
++annibale_battery_init(void)
++{
++	uint32_t probe = 0;
++
++	if (!AnnibaleBatteryStart()) {
++		IOLog("AnnibaleBattery: the power source could not be made at boot\n");
++	}
++	if (PE_parse_boot_argn("pmic_probe", &probe, sizeof(probe)) && probe) {
++		annibale_pmic_probe();
++	}
++}
++
++void
++annibale_battery_report(const struct annibale_battery_state *b)
++{
++	int percent = (int) (((int64_t) b->percent_hundredths + 50) / 100);
++	int32_t charge = b->charge_uah;
++	struct annibale_battery_state s;
++
++	percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
++	if (charge > 0 && battery_divisor > 1) {
++		charge = (int32_t) (((int64_t) charge + battery_divisor / 2) / battery_divisor);
++	}
++	battery_soc_percent = percent;
++	battery_voltage_mv = b->voltage_uv / 1000;
++	battery_current_ma = b->current_ua / 1000;
++	battery_temperature_c = (int) (((int64_t) b->temperature_hundredths + 50) / 100);
++	battery_present = b->present != 0;
++	battery_charger_present = b->external != 0;
++	battery_charging = b->status == 1;
++	battery_status = b->status;
++	battery_usb_type = b->usb_type;
++	battery_usb_voltage_mv = b->usb_voltage_uv / 1000;
++	battery_usb_current_ma = b->usb_current_ua / 1000;
++	battery_charge_uah = charge > 0 ? charge : -1;
++	battery_full_uah = b->full_uah > 0 ? b->full_uah : -1;
++	battery_design_uah = b->design_uah > 0 ? b->design_uah : -1;
++	battery_cycles = b->cycles > 0 ? b->cycles : -1;
++	battery_updates++;
++	s = *b;
++	s.charge_uah = charge;
++	AnnibaleBatteryReport(&s, sizeof(s));
++}
+diff --git a/bsd/dev/star/annibale_buttons.c b/bsd/dev/star/annibale_buttons.c
+index a3ca760..2c581f9 100644
+--- a/bsd/dev/star/annibale_buttons.c
++++ b/bsd/dev/star/annibale_buttons.c
+@@ -28,6 +28,7 @@ extern void IOLog(const char *format, ...) __printflike(1, 2);
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern kern_return_t thread_terminate(thread_t thread);
+ extern void annibale_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
++extern void annibale_sleep_ms(uint32_t ms);
+ 
+ #define ARB_CORE_PHYS       0x0c440000UL
+ #define ARB_CNFG_PHYS       0x0c40a000UL
+@@ -303,7 +304,7 @@ buttons_thread(void *parameter __unused, wait_result_t result __unused)
+ 	    volume_up.usable ? " volume-up" : "", volume_down.usable ? " volume-down" : "", POLL_MS);
+ 	for (;;) {
+ 		buttons_poll();
+-		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
++		annibale_sleep_ms(POLL_MS);
+ 	}
+ out:
+ 	thread_terminate(current_thread());
+diff --git a/bsd/dev/star/annibale_goodix.c b/bsd/dev/star/annibale_goodix.c
+index 616499f..b9f59e0 100644
+--- a/bsd/dev/star/annibale_goodix.c
++++ b/bsd/dev/star/annibale_goodix.c
+@@ -42,6 +42,8 @@ extern void loader_log_line(const char *line);
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+ extern kern_return_t thread_terminate(thread_t thread);
++extern void annibale_sleep_us(uint32_t us);
++extern void annibale_sleep_ms(uint32_t ms);
+ 
+ static vm_offset_t tlmm, gcc, se, rsc, cmd_db;
+ 
+@@ -91,7 +93,7 @@ sleep_us(uint32_t us)
+ static void
+ sleep_ms(uint32_t ms)
+ {
+-	delay_for_interval(ms, NSEC_PER_MSEC);
++	annibale_sleep_ms(ms);
+ }
+ 
+ /* ---- pins (TLMM) ------------------------------------------------------------------------------- */
+@@ -2381,7 +2383,7 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
+ 			    chip_name(), seen.reports, seen.polls, seen.bad, seen.touches, seen.last_x, seen.last_y,
+ 			    gpio_get(PIN_INT) ? "high" : "low", reads ? reading / reads : 0, poll_us, report_rate);
+ 		}
+-		sleep_us(poll_us);
++		annibale_sleep_us(poll_us);
+ 	}
+ }
+ 
+@@ -2394,7 +2396,7 @@ static void
+ annibale_goodix_delayed(void *parameter, wait_result_t result)
+ {
+ 	(void)parameter; (void)result;
+-	delay_for_interval(12, NSEC_PER_SEC);
++	annibale_sleep_ms(12000);
+ 	annibale_goodix_probe_now();
+ }
+ 
+diff --git a/bsd/dev/star/annibale_input.c b/bsd/dev/star/annibale_input.c
+index 6a5aeff..ce87c87 100755
+--- a/bsd/dev/star/annibale_input.c
++++ b/bsd/dev/star/annibale_input.c
+@@ -8,8 +8,11 @@
+  * records; code inside backboardd reads them and synthesizes HID events.
+  */
+ #include <kern/clock.h>
++#include <kern/thread.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/locks.h>
++#include <mach/mach_types.h>
++#include <mach/processor_info.h>
+ #include <libkern/libkern.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <sys/conf.h>
+@@ -32,6 +35,10 @@ static uint32_t touch_posts;                   /* samples ever posted */
+ extern void annibale_adreno_init(void);
+ extern void annibale_goodix_init(void);
+ extern void annibale_buttons_init(void);
++extern void annibale_battery_init(void);
++extern void annibale_adsp_init(void);
++extern void annibale_sleep_ms(uint32_t ms);
++extern uint32_t avenrun[3];
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern void IOLog(const char *format, ...) __printflike(1, 2);
+ 
+@@ -39,29 +46,165 @@ extern void IOLog(const char *format, ...) __printflike(1, 2);
+  * The cores' clock: EPSS on the SM8350 (lahaina.dtsi qcom,cpufreq-hw-epss), three domains of
+  * 0x1000 at 0x18591000/0x18592000/0x18593000. A table of 40 rows at 0x100 (each word: clock
+  * source in [31:30], 0 = the 300 MHz alternate, else 19.2 MHz * [7:0]), and the row wanted at
+- * 0x320. The boot loader leaves the groups at a modest row and expects the OS to ask for more;
+- * without this the cores ran at ~844 MHz (842 Mops/s dependent add chain). Every domain is
+- * asked for its top row by default; cpufreq=0 leaves the cores alone. qcom,skip-enable-check
+- * in the device tree: the enable bit is not required for the write to take.
++ * 0x320. Row 0 is the lowest speed (300 MHz); the last ascending row is the top. The boot loader
++ * leaves the groups at a modest row and expects the OS to ask for more; without this the cores
++ * ran at ~844 MHz (842 Mops/s dependent add chain).
++ *
++ * Left pinned at the top row the cores idle at full clock and burn the whole USB-A input budget.
++ * A thread here drops every domain to the low rows after cpufreq_boost_ms (120 ms) without
++ * activity and raises them again at once on a touch sample, three quick GPU submissions in a row
++ * (about 60 fps; the home screen's 10 fps clock icon submits once a tick and does not count) or a
++ * load average above cpufreq_load (2500/1000, two and a half runnable threads: the boot icon
++ * cache build and heavy work, not the home screen's ~1.5); once at the top they stay until the
++ * load falls below cpufreq_load_low (2000/1000). The first cpufreq_boot_ms (90 s) after boot stay
++ * at the top so userland starts quickly. cpufreq=0 leaves the cores alone; cpufreq_trace=1 logs
++ * each transition.
+  */
++#define CPUFREQ_DOMAINS 3
++static const uint32_t cpufreq_base[CPUFREQ_DOMAINS] = { 0x18591000u, 0x18592000u, 0x18593000u };
++static LCK_GRP_DECLARE(cpufreq_lck_grp, "annibale-cpufreq");
++static LCK_MTX_DECLARE(cpufreq_lock, &cpufreq_lck_grp);
++static vm_offset_t cpufreq_reg[CPUFREQ_DOMAINS];
++static uint32_t cpufreq_top[CPUFREQ_DOMAINS], cpufreq_low[CPUFREQ_DOMAINS];
++static uint32_t cpufreq_top_khz[CPUFREQ_DOMAINS], cpufreq_low_khz[CPUFREQ_DOMAINS];
++static uint32_t cpufreq_on, cpufreq_high, cpufreq_trace, cpufreq_logged = 2;
++static uint32_t cpufreq_boost_ms = 120, cpufreq_boot_ms = 90000, cpufreq_tick_ms = 10;
++static uint32_t cpufreq_load = 2500, cpufreq_load_low = 2000, cpufreq_idle_ms = 100, cpufreq_burst_ms = 45;
++static uint64_t cpufreq_until, cpufreq_last_gpu;
++static uint64_t cpufreq_burst_ticks;
++static uint32_t cpufreq_gpu_streak;
++
++static void
++cpufreq_apply_locked(bool high, const char *why)
++{
++	for (unsigned d = 0; d < CPUFREQ_DOMAINS; d++) {
++		*(volatile uint32_t *)(cpufreq_reg[d] + 0x320) = high ? cpufreq_top[d] : cpufreq_low[d];
++	}
++	__builtin_arm_dsb(0xf);
++	cpufreq_high = high;
++	if (cpufreq_trace) {
++		IOLog("cpufreq: cores at %s rows (%s), load %u/1000\n", high ? "top" : "low", why, avenrun[0]);
++	}
++}
++
++void
++annibale_cpufreq_boost(void)
++{
++	uint64_t deadline;
++
++	if (!cpufreq_on) {
++		return;
++	}
++	clock_interval_to_deadline(cpufreq_boost_ms, NSEC_PER_MSEC, &deadline);
++	lck_mtx_lock(&cpufreq_lock);
++	if (deadline > cpufreq_until) {
++		cpufreq_until = deadline;
++	}
++	if (!cpufreq_high) {
++		cpufreq_apply_locked(true, "activity");
++	}
++	lck_mtx_unlock(&cpufreq_lock);
++}
++
++void
++annibale_cpufreq_boost_gpu(void)
++{
++	uint64_t now, deadline;
++
++	if (!cpufreq_on) {
++		return;
++	}
++	clock_get_uptime(&now);
++	lck_mtx_lock(&cpufreq_lock);
++	if (cpufreq_last_gpu != 0 && now - cpufreq_last_gpu < cpufreq_burst_ticks) {
++		/* three quick submissions in a row: an animation (about 60 fps), not the
++		 * home screen's 10 fps clock icon, whose two submissions per tick would
++		 * otherwise hold the cores at the top rows all the time */
++		if (++cpufreq_gpu_streak >= 3) {
++			clock_interval_to_deadline(cpufreq_boost_ms, NSEC_PER_MSEC, &deadline);
++			if (deadline > cpufreq_until) {
++				cpufreq_until = deadline;
++			}
++			if (!cpufreq_high) {
++				cpufreq_apply_locked(true, "frames");
++			}
++		}
++	} else {
++		cpufreq_gpu_streak = 1;
++	}
++	cpufreq_last_gpu = now;
++	lck_mtx_unlock(&cpufreq_lock);
++}
++
++static void
++cpufreq_thread(__unused void *parameter, __unused wait_result_t result)
++{
++	for (;;) {
++		uint64_t now, deadline;
++
++		clock_get_uptime(&now);
++		lck_mtx_lock(&cpufreq_lock);
++		if (cpufreq_load != 0) {
++			uint32_t threshold = cpufreq_high ? cpufreq_load_low : cpufreq_load;
++
++			if (avenrun[0] >= threshold) {
++				clock_interval_to_deadline(cpufreq_boost_ms, NSEC_PER_MSEC, &deadline);
++				if (deadline > cpufreq_until) {
++					cpufreq_until = deadline;
++				}
++			}
++		}
++		if (now >= cpufreq_until && cpufreq_high) {
++			cpufreq_apply_locked(false, "idle");
++		} else if (now < cpufreq_until && !cpufreq_high) {
++			cpufreq_apply_locked(true, "boost");
++		}
++		if (cpufreq_trace && cpufreq_high != cpufreq_logged) {
++			uint32_t r0 = *(volatile uint32_t *)(cpufreq_reg[0] + 0x320);
++			uint32_t r1 = *(volatile uint32_t *)(cpufreq_reg[1] + 0x320);
++			uint32_t r2 = *(volatile uint32_t *)(cpufreq_reg[2] + 0x320);
++
++			IOLog("cpufreq: rows read back %u/%u/%u (%s)\n", r0, r1, r2, cpufreq_high ? "top" : "low");
++			cpufreq_logged = cpufreq_high;
++		}
++		lck_mtx_unlock(&cpufreq_lock);
++		annibale_sleep_ms(cpufreq_high ? cpufreq_tick_ms : cpufreq_idle_ms);
++	}
++}
++
+ static void
+ annibale_cpufreq_raise(void)
+ {
+-	static const uint32_t base[3] = { 0x18591000u, 0x18592000u, 0x18593000u };
+-	uint32_t on = 1;
++	uint32_t mode = 1;
++	thread_t thread;
+ 
+-	(void) PE_parse_boot_argn("cpufreq", &on, sizeof(on));
+-	if (!on) {
++	(void) PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
++	if (mode == 0) {
+ 		return;
+ 	}
+-	for (unsigned d = 0; d < 3; d++) {
+-		vm_offset_t b = ml_io_map(base[d], 0x1000);
+-		uint32_t top = 0, top_khz = 0, was, en, now;
++	PE_parse_boot_argn("cpufreq_boost_ms", &cpufreq_boost_ms, sizeof(cpufreq_boost_ms));
++	PE_parse_boot_argn("cpufreq_boot_ms", &cpufreq_boot_ms, sizeof(cpufreq_boot_ms));
++	PE_parse_boot_argn("cpufreq_tick_ms", &cpufreq_tick_ms, sizeof(cpufreq_tick_ms));
++	PE_parse_boot_argn("cpufreq_trace", &cpufreq_trace, sizeof(cpufreq_trace));
++	PE_parse_boot_argn("cpufreq_load", &cpufreq_load, sizeof(cpufreq_load));
++	PE_parse_boot_argn("cpufreq_load_low", &cpufreq_load_low, sizeof(cpufreq_load_low));
++	PE_parse_boot_argn("cpufreq_idle_ms", &cpufreq_idle_ms, sizeof(cpufreq_idle_ms));
++	PE_parse_boot_argn("cpufreq_burst_ms", &cpufreq_burst_ms, sizeof(cpufreq_burst_ms));
++	if (cpufreq_tick_ms < 10) {
++		cpufreq_tick_ms = 10;
++	}
++	if (cpufreq_boost_ms < cpufreq_tick_ms) {
++		cpufreq_boost_ms = cpufreq_tick_ms;
++	}
++	for (unsigned d = 0; d < CPUFREQ_DOMAINS; d++) {
++		vm_offset_t b = ml_io_map(cpufreq_base[d], 0x1000);
++		uint32_t top = 0, top_khz = 0, low = 0, low_khz = 0, was, en, now;
+ 
+ 		if (b == 0) {
+-			IOLog("cpufreq: domain %u at %#x: cannot map\n", d, base[d]);
+-			continue;
++			IOLog("cpufreq: domain %u at %#x: cannot map\n", d, cpufreq_base[d]);
++			return;
+ 		}
++		cpufreq_reg[d] = b;
+ 		en = *(volatile uint32_t *)(b + 0x0);
+ 		for (uint32_t r = 0; r < 40; r++) {
+ 			uint32_t e = *(volatile uint32_t *)(b + 0x100 + 4 * r);
+@@ -70,20 +213,36 @@ annibale_cpufreq_raise(void)
+ 			if (r > 0 && khz <= top_khz) {
+ 				break;
+ 			}
++			if (low_khz == 0 && khz > 0) {
++				low = r;
++				low_khz = khz;
++			}
+ 			top = r;
+ 			top_khz = khz;
+ 		}
++		cpufreq_top[d] = top;
++		cpufreq_top_khz[d] = top_khz;
++		cpufreq_low[d] = low;
++		cpufreq_low_khz[d] = low_khz;
+ 		was = *(volatile uint32_t *)(b + 0x320);
+ 		*(volatile uint32_t *)(b + 0x320) = top;
+ 		__builtin_arm_dsb(0xf);
+ 		delay_for_interval(20, NSEC_PER_MSEC);
+ 		now = *(volatile uint32_t *)(b + 0x320);
+-		IOLog("cpufreq: domain %u at %#x: enable %#x, row %u -> %u (%u MHz), reads back %u\n", d, base[d], en,
+-		    was, top, top_khz / 1000, now);
++		IOLog("cpufreq: domain %u at %#x: enable %#x, rows low %u (%u MHz) top %u (%u MHz), was %u -> %u, reads back %u\n",
++		    d, cpufreq_base[d], en, low, low_khz / 1000, top, top_khz / 1000, was, top, now);
++	}
++	clock_interval_to_absolutetime_interval(cpufreq_burst_ms, NSEC_PER_MSEC, &cpufreq_burst_ticks);
++	cpufreq_on = 1;
++	cpufreq_high = 1;
++	clock_interval_to_deadline(cpufreq_boot_ms, NSEC_PER_MSEC, &cpufreq_until);
++	if (kernel_thread_start(cpufreq_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		IOLog("cpufreq: cannot start the clock thread; cores stay at the top rows\n");
+ 	}
+ }
+ 
+-
+ /*
+  * The touch driver's timing lines ("tl: ..."): tl: s (a swap handed over),
+  * tl: v (a frame drawn into the panel), tl: l (the panel latched a frame) and
+@@ -146,6 +305,7 @@ annibale_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
+ 	touch_post_locked(type, finger, x, y);
+ 	lck_mtx_unlock(&touch_lock);
+ 	wakeup(&touch_queue);
++	annibale_cpufreq_boost();
+ }
+ 
+ static int
+@@ -234,4 +394,6 @@ annibale_input_init(void)
+ 	annibale_goodix_init();          /* boot-arg touchscreen=1: the FTS touch screen */
+ 	annibale_buttons_init();         /* the PMIC keys (power, volume), buttons=0 turns them off */
+ 	annibale_adreno_init();
++	annibale_battery_init();        /* the IOPMPowerSource service, with placeholders before the first reading */
++	annibale_adsp_init();           /* boot-arg adsp=1: the audio DSP, for its battery manager */
+ }
+diff --git a/bsd/dev/star/annibale_sleep.c b/bsd/dev/star/annibale_sleep.c
+new file mode 100644
+index 0000000..dbf85ce
+--- /dev/null
++++ b/bsd/dev/star/annibale_sleep.c
+@@ -0,0 +1,33 @@
++/*
++ * Blocking sleeps for the port's polling threads. delay_for_interval() spins with interrupts
++ * enabled and holds a core at full clock; the button, touch, ADSP link and battery threads used
++ * it between polls, so four of seven cores were busy doing nothing. assert_wait_timeout() and
++ * thread_block() park the thread and let the scheduler idle the core instead.
++ */
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <mach/mach_types.h>
++#include <sys/systm.h>
++
++static int annibale_sleep_event_us, annibale_sleep_event_ms;
++
++void
++annibale_sleep_us(uint32_t us)
++{
++	if (us == 0) {
++		return;
++	}
++	assert_wait_timeout((event_t)&annibale_sleep_event_us, THREAD_UNINT, us, NSEC_PER_USEC);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++annibale_sleep_ms(uint32_t ms)
++{
++	if (ms == 0) {
++		return;
++	}
++	assert_wait_timeout((event_t)&annibale_sleep_event_ms, THREAD_UNINT, ms, NSEC_PER_MSEC);
++	thread_block(THREAD_CONTINUE_NULL);
++}
+diff --git a/bsd/sys/annibale_battery.h b/bsd/sys/annibale_battery.h
+new file mode 100644
+index 0000000..3bf0c0e
+--- /dev/null
++++ b/bsd/sys/annibale_battery.h
+@@ -0,0 +1,26 @@
++/*
++ * What the audio DSP's battery manager (PMIC_RTR_ADSP_APPS, owner 32778) says about the
++ * battery and the USB port, as bsd/dev/star/annibale_adsp.c hands it to
++ * bsd/dev/star/annibale_battery.c and iokit/Kernel/AnnibaleBattery.cpp.
++ */
++#ifndef _SYS_ANNIBALE_BATTERY_H_
++#define _SYS_ANNIBALE_BATTERY_H_
++
++#include <sys/types.h>
++
++struct annibale_battery_state {
++	uint32_t size;
++	int32_t percent_hundredths;     /* hundredths of a percent: 2345 is 23.45% */
++	int32_t voltage_uv;             /* battery voltage, microvolts */
++	int32_t current_ua;             /* the DSP's battery current: negative while the battery takes charge */
++	int32_t temperature_hundredths; /* hundredths of a degree Celsius */
++	int32_t present, external, status;  /* status: 1 charging, 2 discharging, 3 not charging, 4 full */
++	int32_t charge_uah, full_uah, design_uah, cycles;
++	int32_t usb_type;               /* Linux POWER_SUPPLY_USB_TYPE_*: 1 SDP, 2 DCP, 3 CDP, 6 PD, ... */
++	int32_t usb_voltage_uv, usb_current_ua;
++};
++
++extern void annibale_battery_init(void);
++extern void annibale_battery_report(const struct annibale_battery_state *b);
++
++#endif /* _SYS_ANNIBALE_BATTERY_H_ */
+diff --git a/iokit/Kernel/AnnibaleBattery.cpp b/iokit/Kernel/AnnibaleBattery.cpp
+new file mode 100644
+index 0000000..c429b28
+--- /dev/null
++++ b/iokit/Kernel/AnnibaleBattery.cpp
+@@ -0,0 +1,335 @@
++/*
++ * AnnibaleBattery: the phone's battery as Darwin looks for it, an IOPMPowerSource.
++ *
++ * powerd finds every service of the class IOPMPowerSource (it calls the first "InternalBattery-0"),
++ * listens for its kIOPMMessageBatteryStatusHasChanged and then reads its properties: whether a
++ * battery is installed, CurrentCapacity and MaxCapacity (without both it gives up on the battery),
++ * whether a charger is connected and charging, voltage, current, cycles, the charger's details.
++ * From them it makes the power sources list (IOPSCopyPowerSourcesInfo) and posts its notifications,
++ * and everything else follows from that: the status bar's battery, the lock screen's "Charging",
++ * the Batteries widget, Settings > Battery.
++ *
++ * What the values are comes from the audio DSP's battery manager over PMIC_RTR_ADSP_APPS
++ * (bsd/dev/star/annibale_adsp.c, with adsp=1), by way of bsd/dev/star/annibale_battery.c, which
++ * calls AnnibaleBatteryReport() with every reading; the first one makes the service's values.
++ * The service itself is made at boot by AnnibaleBatteryStart() (from annibale_battery_init) with
++ * empty BatteryData/ChargerData dictionaries, because batteryintelligenced may look for the power
++ * source before the DSP's first reading arrives.
++ *
++ * As on Apple's newer batteries, CurrentCapacity is the percentage that the fuel gauge shows (and
++ * MaxCapacity 100); the charges in mAh are AppleRawCurrentCapacity, AppleRawMaxCapacity (what the
++ * gauge has learnt a full charge to be), NominalChargeCapacity and DesignCapacity.
++ *
++ * The DSP reports the battery current negative while the battery takes charge (the same value
++ * Android's /sys/class/power_supply/battery/current_now shows); Darwin's Amperage is positive
++ * while charging, so it is negated here.
++ */
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <IOKit/pwr_mgt/IOPM.h>
++#include <IOKit/pwr_mgt/IOPMPowerSource.h>
++#include <libkern/c++/OSBoolean.h>
++#include <libkern/c++/OSData.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSSymbol.h>
++
++/* The same as struct annibale_battery_state in bsd/sys/annibale_battery.h, which is not seen from here. */
++struct annibale_battery_state {
++	uint32_t size;
++	int32_t percent_hundredths;
++	int32_t voltage_uv;
++	int32_t current_ua;             /* negative while the battery takes charge */
++	int32_t temperature_hundredths;
++	int32_t present, external, status;
++	int32_t charge_uah, full_uah, design_uah, cycles;
++	int32_t usb_type;
++	int32_t usb_voltage_uv, usb_current_ua;
++};
++
++extern "C" void AnnibaleBatteryReport(const void * state, unsigned size);
++extern "C" bool AnnibaleBatteryStart(void);
++
++class AnnibaleBattery : public IOPMPowerSource
++{
++	OSDeclareDefaultStructors(AnnibaleBattery);
++
++public:
++	void report(const struct annibale_battery_state * b);
++	void placeholders(void);
++
++private:
++	void number(const char * key, long long value);
++	void flag(const char * key, bool value);
++	void object(const char * key, OSObject * value);
++	void dicts(int32_t cycles);
++};
++
++OSDefineMetaClassAndStructors(AnnibaleBattery, IOPMPowerSource);
++
++static AnnibaleBattery * battery;
++
++void
++AnnibaleBattery::number(const char * key, long long value)
++{
++	const OSSymbol * symbol = OSSymbol::withCString(key);
++	OSNumber * n = OSNumber::withNumber((unsigned long long) value, 32);
++
++	if (symbol != NULL && n != NULL) {
++		setPSProperty(symbol, n);
++	}
++	OSSafeReleaseNULL(n);
++	OSSafeReleaseNULL(symbol);
++}
++
++void
++AnnibaleBattery::flag(const char * key, bool value)
++{
++	const OSSymbol * symbol = OSSymbol::withCString(key);
++
++	if (symbol != NULL) {
++		setPSProperty(symbol, value ? kOSBooleanTrue : kOSBooleanFalse);
++	}
++	OSSafeReleaseNULL(symbol);
++}
++
++void
++AnnibaleBattery::object(const char * key, OSObject * value)
++{
++	const OSSymbol * symbol = OSSymbol::withCString(key);
++
++	if (symbol != NULL && value != NULL) {
++		setPSProperty(symbol, value);
++	}
++	OSSafeReleaseNULL(symbol);
++}
++
++/*
++ * What Darwin calls the charger by (IOPSKeysPrivate.h's kIOPSFamilyCode*, iokit_family_err(sub_iokit_usb, n)),
++ * from Linux's POWER_SUPPLY_USB_TYPE_*, as the DSP gives it.
++ */
++static unsigned
++family_code(int usb_type)
++{
++	switch (usb_type) {
++	case 1: return 0xe0004000;      /* SDP, a computer's port: kIOPSFamilyCodeUSBHost */
++	case 2: return 0xe0004004;      /* DCP, a charger: kIOPSFamilyCodeUSBChargingPortDedicated */
++	case 3: return 0xe0004005;      /* CDP, a computer's charging port: kIOPSFamilyCodeUSBChargingPortDownstream */
++	case 5: return 0xe0004009;      /* USB-C: kIOPSFamilyCodeUSBCTypeC */
++	case 6: case 7: case 8: return 0xe000400a;      /* USB Power Delivery: kIOPSFamilyCodeUSBCPD */
++	default: return 0xe0004007;     /* kIOPSFamilyCodeUSBUnknown */
++	}
++}
++
++static void
++set_u32(OSDictionary * dict, const char * key, uint32_t value)
++{
++	OSNumber * n = OSNumber::withNumber((unsigned long long) value, 32);
++
++	if (n != NULL) {
++		dict->setObject(key, n);
++		n->release();
++	}
++}
++
++static void
++set_data(OSDictionary * dict, const char * key, const void * bytes, unsigned len)
++{
++	OSData * d = OSData::withBytes(bytes, len);
++
++	if (d != NULL) {
++		dict->setObject(key, d);
++		d->release();
++	}
++}
++
++/*
++ * batteryintelligenced pulls BatteryData/ChargerData out of the registry properties
++ * (IORegistryEntryCreateCFProperties on the first IOPMPowerSource match): BatteryAlgorithmsInit
++ * requires non-empty BatteryData, ChargerData, and BatteryData["LifetimeData"], and OnDeviceACAM
++ * expects TimeAtHighSoc as NSData of 4-byte integer bins and VacVoltageLimit in [4335, 4505] mV.
++ */
++void
++AnnibaleBattery::dicts(int32_t cycles)
++{
++	OSDictionary * battData = OSDictionary::withCapacity(4);
++	OSDictionary * lifetime = OSDictionary::withCapacity(3);
++	OSDictionary * chargerData = OSDictionary::withCapacity(2);
++
++	if (battData != NULL && lifetime != NULL && chargerData != NULL) {
++		uint32_t cycleCount = cycles > 0 ? (uint32_t) cycles : 0u;
++		uint32_t teqZero = 0u;
++
++		if (cycles > 0) {
++			set_u32(battData, "CycleCount", cycleCount);
++		}
++		set_u32(lifetime, "TotalOperatingTime", 0u);
++		set_u32(lifetime, "CycleCountLastQmax", cycleCount);
++		set_data(lifetime, "TimeAtHighSoc", &teqZero, sizeof(teqZero));
++		set_u32(chargerData, "VacVoltageLimit", 4400u);
++		battData->setObject("LifetimeData", lifetime);
++		object("BatteryData", battData);
++		object("ChargerData", chargerData);
++	}
++	OSSafeReleaseNULL(battData);
++	OSSafeReleaseNULL(lifetime);
++	OSSafeReleaseNULL(chargerData);
++}
++
++/* The empty BatteryData/ChargerData skeletons for the service made at boot, before the first reading. */
++void
++AnnibaleBattery::placeholders(void)
++{
++	dicts(0);
++}
++
++void
++AnnibaleBattery::report(const struct annibale_battery_state * b)
++{
++	int percent = (b->percent_hundredths + 50) / 100;
++	int amperage = -(b->current_ua / 1000);
++
++	percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
++	setBatteryInstalled(b->present != 0);
++	setExternalConnected(b->external != 0);
++	setExternalChargeCapable(b->external != 0);
++	setIsCharging(b->status == 1);                          /* POWER_SUPPLY_STATUS_CHARGING */
++	flag("FullyCharged", b->status == 4);                   /* POWER_SUPPLY_STATUS_FULL */
++	flag("AppleRawExternalConnected", b->external != 0);
++	setCurrentCapacity((unsigned) percent);
++	setMaxCapacity(100);
++	setVoltage((unsigned) (b->voltage_uv > 0 ? b->voltage_uv / 1000 : 0));
++	setAmperage(amperage);
++	number("InstantAmperage", amperage);
++	number("Temperature", b->temperature_hundredths);
++	setTimeRemaining(-1);
++	number("AvgTimeToEmpty", 65535);
++	number("AvgTimeToFull", 65535);
++	if (b->charge_uah > 0) {
++		number("AppleRawCurrentCapacity", b->charge_uah / 1000);
++	}
++	if (b->full_uah > 0) {
++		number("AppleRawMaxCapacity", b->full_uah / 1000);
++		number("NominalChargeCapacity", b->full_uah / 1000);
++	}
++	if (b->design_uah > 0) {
++		number("DesignCapacity", b->design_uah / 1000);
++	}
++	if (b->cycles > 0) {
++		setCycleCount((unsigned) b->cycles);
++		dicts(b->cycles);
++	}
++
++	if (b->external) {
++		OSDictionary * adapter = OSDictionary::withCapacity(6);
++		long long mv = b->usb_voltage_uv / 1000, ma = b->usb_current_ua / 1000;
++		OSNumber * n;
++
++		if (adapter != NULL) {
++			if ((n = OSNumber::withNumber((unsigned long long) ((mv * ma + 500000) / 1000000), 32)) != NULL) {
++				adapter->setObject(kIOPMPSAdapterDetailsWattsKey, n);
++				n->release();
++			}
++			if ((n = OSNumber::withNumber((unsigned long long) ma, 32)) != NULL) {
++				adapter->setObject(kIOPMPSAdapterDetailsAmperageKey, n);
++				n->release();
++			}
++			if ((n = OSNumber::withNumber((unsigned long long) mv, 32)) != NULL) {
++				adapter->setObject(kIOPMPSAdapterDetailsVoltage, n);
++				n->release();
++			}
++			if ((n = OSNumber::withNumber((unsigned long long) family_code(b->usb_type), 32)) != NULL) {
++				adapter->setObject(kIOPMPSAdapterDetailsFamilyKey, n);
++				n->release();
++			}
++			adapter->setObject("IsWireless", kOSBooleanFalse);
++			object(kIOPMPSAdapterDetailsKey, adapter);
++			adapter->release();
++		}
++	} else {
++		OSDictionary * none = OSDictionary::withCapacity(1);
++		OSNumber * n = OSNumber::withNumber(0ULL, 32);    /* kIOPSFamilyCodeDisconnected */
++
++		if (none != NULL && n != NULL) {
++			none->setObject(kIOPMPSAdapterDetailsFamilyKey, n);
++			object(kIOPMPSAdapterDetailsKey, none);
++		}
++		OSSafeReleaseNULL(n);
++		OSSafeReleaseNULL(none);
++	}
++	updateStatus();
++}
++
++static AnnibaleBattery *
++make_service(void)
++{
++	AnnibaleBattery * made = OSTypeAlloc(AnnibaleBattery);
++	IOService * platform = IOService::getPlatform();
++
++	if (platform == NULL || made == NULL || !made->init()) {
++		OSSafeReleaseNULL(made);
++		return NULL;
++	}
++	made->placeholders();
++	if (!made->attach(platform)) {
++		made->release();
++		return NULL;
++	}
++	made->setName("AnnibaleBattery");
++	if (!made->start(platform)) {
++		made->detach(platform);
++		made->release();
++		return NULL;
++	}
++	made->registerService();
++	return made;
++}
++
++/* At boot (annibale_battery_init), so the power source exists before daemons ask for it; readings fill in later. */
++bool
++AnnibaleBatteryStart(void)
++{
++	if (battery == NULL) {
++		battery = make_service();
++	}
++	return battery != NULL;
++}
++
++/* With every reading of the battery (bsd/dev/star/annibale_battery.c). One caller at a time. */
++void
++AnnibaleBatteryReport(const void * state, unsigned size)
++{
++	const struct annibale_battery_state * b = (const struct annibale_battery_state *) state;
++
++	if (size != sizeof(struct annibale_battery_state) || b->size != sizeof(struct annibale_battery_state)) {
++		static bool said;
++
++		if (!said) {
++			said = true;
++			IOLog("AnnibaleBattery: the battery's state is %u bytes, not %lu: bsd/sys/annibale_battery.h and this file disagree\n",
++			    size, sizeof(struct annibale_battery_state));
++		}
++		return;
++	}
++	if (battery == NULL && !AnnibaleBatteryStart()) {
++		return;
++	}
++	battery->report(b);
++	static bool announced;
++	if (!announced) {
++		announced = true;
++		IOLog("AnnibaleBattery: the battery's power source is up: %d%%, %s\n", (b->percent_hundredths + 50) / 100,
++		    b->external ? (b->status == 1 ? "charging" : "on a charger, not charging") : "not on a charger");
++	}
++	/* each change of charger or charging state, to tell a charger that drops out from one that stops charging */
++	static int32_t external = -1, status = -1, usb_type = -1;
++	if (b->external != external || b->status != status || b->usb_type != usb_type) {
++		external = b->external;
++		status = b->status;
++		usb_type = b->usb_type;
++		IOLog("AnnibaleBattery: %d%%, %s, status %d, %d mA; USB type %d, %d mV, %d mA\n", (b->percent_hundredths + 50) / 100,
++		    b->external ? "on a charger" : "not on a charger", b->status, -(b->current_ua / 1000), b->usb_type,
++		    b->usb_voltage_uv / 1000, b->usb_current_ua / 1000);
++	}
++}
+diff --git a/iokit/conf/files b/iokit/conf/files
+index fc2d5a3..8c89666 100644
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -85,6 +85,7 @@ iokit/Kernel/StarDisk.cpp			optional iokitcpp
+ iokit/Kernel/MiniIOSurface.cpp			optional iokitcpp
+ iokit/Kernel/MiniIOMobileFramebuffer.cpp		optional iokitcpp
+ iokit/Kernel/AnnibaleGPU.cpp				optional iokitcpp
++iokit/Kernel/AnnibaleBattery.cpp			optional iokitcpp
+ iokit/Kernel/MiniAppleARMBacklight.cpp		optional iokitcpp
+ iokit/Kernel/MiniAppleKeyStore.cpp		optional iokitcpp
+ iokit/Kernel/MiniIONetworkStack.cpp		optional iokitcpp
+diff --git a/osfmk/arm64/loader_return.c b/osfmk/arm64/loader_return.c
+index 42e039f..14f526d 100644
+--- a/osfmk/arm64/loader_return.c
++++ b/osfmk/arm64/loader_return.c
+@@ -56,6 +56,8 @@ extern void adreno8_quiesce(void);
+ extern void adreno8_return_quiesce(void);
+ extern void annibale_wifi_stop(void);
+ extern void annibale_wifi_quiesce(void);
++extern void annibale_adsp_stop(void);
++extern void annibale_adsp_quiesce(void);
+ extern void annibale_haptic_quiesce(void);
+ extern void annibale_torch_quiesce(void);
+ extern bool annibale_iris_return_quiesce(void);
+@@ -649,6 +651,7 @@ loader_return(void)
+ 	adreno8_return_quiesce();       /* the GMU back in reset and its translation off without parking */
+ 	bool iris_quiesced = annibale_iris_return_quiesce();
+ 	annibale_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
++	annibale_adsp_quiesce();         /* and the audio DSP, whose battery manager is running */
+ 	annibale_haptic_quiesce();      /* or the PMIC's haptics block of the other phone, if it was configured */
+ 	annibale_torch_quiesce();       /* or the other phone's, lit on its PMIC's flash module */
+ 	if (annibale_halting_poweroff) {
+@@ -724,6 +727,7 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
+ 	if (!as_panic) {
+ 		annibale_var_save_on_return();   /* the data volume kept, while the system is still whole */
+ 		annibale_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
++		annibale_adsp_stop();            /* and the audio DSP, whose battery manager is running */
+ 	}
+ 	if (PE_parse_boot_argn("return_cpu", &cpu, sizeof(cpu)) && cpu <= (uint32_t)ml_get_max_cpu_number() &&
+ 	    cpu_xcall((int)cpu, loader_return_test, (void *)(uintptr_t)(as_panic ? 2 : 1)) == KERN_SUCCESS) {
+@@ -768,6 +772,7 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
+ 		}
+ 		annibale_var_save_on_return();
+ 		annibale_wifi_stop();
++		annibale_adsp_stop();
+ 		loader_return();
+ 	}
+ 	clock_interval_to_deadline(100, NSEC_PER_MSEC, &deadline);

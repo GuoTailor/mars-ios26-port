@@ -2137,3 +2137,88 @@ DPU 7.0，面板由 loader 以 60 Hz 驱动）：
 - 同时发现并修复：`loader_return_after=1200` 会让内核 20 分钟后把控制权交回
   loader（xnuloader），之后按电源键看起来无反应；交互启动 cmdline 改为
   `loader_return_after=0`。
+
+
+## 54. 2026-12-16 电量与充电状态即时显示、USB-A 充电与待机降耗（ci-battery）
+
+- 需求：iOS 里看不到电量/充电状态；连电脑 USB-A 口要能显示充电并真正充进电。
+- ADSP 电量/充电管理（`patches/ci-battery.patch`，新文件 `bsd/dev/star/annibale_adsp.c`、
+  `annibale_adsp_platform.inc`、`annibale_adsp_link.inc`、`annibale_battery.c`、
+  `annibale_sleep.c`、`bsd/sys/annibale_battery.h`、`iokit/Kernel/AnnibaleBattery.cpp`）：
+  - SM8350 的电量计和充电由音频 DSP（LPASS ADSP）上的 battery manager 管理。内核按
+    hakios-mars 的步骤把 DSP 拉起来：`fw/adsp.mdt` 与 `adsp.bNN`（从 staged ramdisk 的
+    APFS `/dev/md0` 读取）经 TrustZone 认证/复位/写入 DSP 内存（`0x86100000`），建立
+    SMEM（`0x80900000`）分区和 SMP2P item（429/443/423）、IPCC 门铃（`0x00408000`）、
+    AOP mailbox（`0x0c300000`）与 RPMh `lcx.lvl`/`lmx.lvl` 电源请求，再通过 GLINK 打开
+    `IPCRTR`、`apr_audio_svc`、`PMIC_RTR_ADSP_APPS` 通道。返回 loader 时
+    `loader_return.c` 调用 `annibale_adsp_stop()`/`annibale_adsp_quiesce()` 停掉 DSP。
+  - 电池管理器协议：owner `32778`，request/response opcode `0x30` 电池 GET、`0x31` 电池
+    SET、`0x32` USB GET、`0x33` USB SET、`0x50` XM GET、`0x51` XM SET；每轮读取
+    capacity/status/present/voltage/current/temp/charge/full/design/cycles 以及 USB
+    online/type/adap_type/voltage/current/ICL/FCC，默认 1 s 一轮、250 ms 看一次插拔/充电状态
+    变化，数据交给 `annibale_battery.c`（sysctl `kern.annibale.battery_*`）和
+    `AnnibaleBattery.cpp`。
+  - `AnnibaleBattery` 是 `IOPMPowerSource`：启动时先注册空 `BatteryData`/`ChargerData`
+    占位，第一份读数到达后发布 CurrentCapacity/MaxCapacity/ExternalConnected/IsCharging/
+    Voltage/Amperage（DSP 原始电流负为充电，Apple Amperage 取反）/Temperature/CycleCount/
+    AdapterDetails（Watts/Amperage/Voltage/FamilyCode）并 `updateStatus()`。powerd、
+    SpringBoard 立刻更新状态栏、锁屏百分比、充电闪电和电池小组件。
+- 功耗与调频：
+  - 轮询线程原来用 `delay_for_interval()` 忙等（按键 16 ms、触摸 4 ms、ADSP 链路 1 ms），
+    4 个核一直空转。新增 `annibale_sleep.c` 用 `assert_wait_timeout()`+`thread_block()`
+    阻塞睡眠，按键/触摸/ADSP/电池线程改为真正休眠（`annibale_buttons.c`、
+    `annibale_goodix.c`、`annibale_adsp.c`）。
+  - `annibale_input.c` 的 EPSS 调频从“开机后永远钉顶行”改为动态：启动前
+    `cpufreq_boot_ms=90000` 保持顶行；之后无活动 120 ms 降到低行（domain0/1/2 分别
+    300/710/844 MHz，顶行 1804/2419/2841 MHz），触摸立即升顶并延长 120 ms；GPU 连续
+    3 次间隔小于 `cpufreq_burst_ms=45` 的提交（约 60 fps 动画）才升顶——主屏 10 fps
+    时钟图标每帧一次提交会被此条件排除；负载平均值高于 `cpufreq_load=2500/1000` 时
+    保持/升顶，低于 `cpufreq_load_low=2000/1000` 后才降回低行（主屏低行约 1.5~1.8、顶行约
+    1.2~1.8，早期 1500/1300 阈值会在主屏每 100 ms 低/顶振荡，实测 cl83x trace 确认）。
+    `cpufreq=0` 关闭，`cpufreq_trace=1` 打印每次切换和读回行号。
+  - GPU 钉 540 MHz（`adreno_speed=5 adreno_speed_floor=5 gpu_pdc=0`），840/778 MHz
+    空闲后降档会挂死，540 MHz 稳定。
+  - 删除残留 `/private/var/tmp/ipa/test-Sileo.ipa`：TrollStore `watch` 守护进程此前
+    反复安装该 IPA，占 38% 核；删除后空闲 CPU 降到 0.06 s。图标缓存目录每次开机仍被
+    iconservicesagent 清空重建（约 75 s、两核满载；K90 记录的保留条件是
+    `__cache_info__` 版本匹配、属主 `_iconservices`、目录无 ACL，mars 尚未处理）。
+- USB-A 充电结论：
+  - mars 的 USB 是 USB 2.0 high-speed（`a600000.dwc3 high-speed`），电脑 USB-A 口按
+    BC1.2 SDP 只给 500 mA；实测 Android 上写 `/sys/class/qcom-battery/mtbf_current=900`
+    后 DSP 读回 ICL=900000、FCC=900000，但 `usb/current_now` 仍 500000，关屏电池电流
+    -445 mA（系统约 55 mA，输入约 500 mA）。iOS 侧发送 `XM_PROP_MTBF_CURRENT`（XM prop
+    69）同样返回 `accepted, result 0`，读回 ICL/FCC=900000，实际输入仍是 500000；固件
+    字符串中的 `USB3.0 Detected, ICL for SDP set by HLOS` 与 `i_sdp`/`MtbfVoterClient`
+    投票也表明 SDP 的 500 mA 硬件限流不会被该属性抬高。因此 USB-A 口充电的关键是
+    把系统自身功耗压到 500 mA 以内。
+  - 电池管理器读回：`capacity 700, status 1, present 1, 3698000 uV, -7000 uA, temp 2700,
+    charge 275870, USB online 1 (type 1/1 real 0x1, 4898000 uV, 500000 uA, ICL 900000,
+    FCC 900000)`（7%，充电中）。
+  - 修复 GPU burst（连续 3 次快速提交才升顶）与 `cpufreq_load_low=2000` 后，主屏/锁屏静态时
+    CPU 停在低行（`rows read back 0/0/0 (low)`），不再每 100 ms 振荡；但 500 mA 输入下
+    亮屏功耗仍由 OLED 白色区域决定：锁屏（黑底）和熄屏时净充电，主屏（黑色壁纸 + 两张白色
+    `Waiting...` 小组件 + 图标，约 76 nits）约 560 mA，比输入多 55~66 mA。把 GPU 从
+    540 MHz 降到 491 MHz、触摸轮询 4 ms→8 ms（cl83y2）只把白色 Siri 引导页从 +55~66 mA
+    降到 +37~74 mA，改善有限且 8 ms 触摸解锁不稳，因此保持 540 MHz / 4 ms。
+- 验证（磁盘根 root47 + fwimg；cl83y/cl83y2 带 `cpufreq_trace=1`，cl83z 为最终生产载荷）：
+  - 日志 `adsp: THE AUDIO DSP IS UP AND LINKED, 3547 ms after the kernel began on it`；
+    `adsp: battmgr: SDP input current limit 900 mA (type 1): accepted, result 0`；
+    `AnnibaleBattery: the battery's power source is up: 8%, charging`。
+  - cl83y（`cpufreq_load=2500 load_low=1800 boost=120ms boot=90s`）：启动 90 s 内顶行，
+    图标缓存构建后降到低行（`cpufreq: cores at low rows (idle), load 1783/1000`、
+    `rows read back 0/0/0 (low)`）；熄屏/锁屏电池电流 -7 ~ -74 mA（净充电）；锁屏点亮
+    （黑底）低行仍净充电（cl83y 约 -22 ~ -48 mA，cl83y2 约 -40 ~ -85 mA），截图见
+    `docs/shots/ios26-battery-charging-lock-1440x3200.png`（`7% Charged` + 闪电）。
+  - cl83x（旧阈值 1500/1300）trace 显示主屏低行 load ~1.5、顶行 ~1.2，会在 100 ms 级
+    低/顶振荡；cl83y 新阈值下主屏低行 load 1783~1799 保持低行，亮屏主屏 +55 ~ +66 mA
+    （白底小组件/图标）；`cl83u` 修复前主屏因 10 fps 时钟图标两次提交误触发 frames 升顶，
+    观察 +125 ~ +232 mA（cl83s 为 +250 ~ +430 mA）放电。
+  - cl83z（最终生产载荷，无 trace）：`adsp: THE AUDIO DSP IS UP AND LINKED, 5138 ms after
+    the kernel began on it`、`AnnibaleBattery: the battery's power source is up: 5%, charging`；
+    熄屏锁屏显示 `4% Charged` + 闪电，电池电流 -40 ~ -66 mA（净充电）；截图见
+    `docs/shots/ios26-battery-lock-final-1440x3200.png`。
+- 产物：`patches/ci-battery.patch`（14 个文件：新 ADSP 驱动/电池发布器/睡眠封装，修改
+  `bsd/conf/files`、`iokit/conf/files`、`annibale_input.c`、`annibale_adreno.c`、
+  `annibale_buttons.c`、`annibale_goodix.c`、`loader_return.c`）。最终生产载荷
+  `payload-ios26cl83z.bin` = `local-batt19`（md5 `40e21d68352161adf811108d6150e49d`）+
+  root47/fwimg + cmdline 追加 `adsp=1 battmgr=1 cpufreq=1`（去掉 `cpufreq_trace`）。

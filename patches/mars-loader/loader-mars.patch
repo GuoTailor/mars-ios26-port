@@ -94,3 +94,77 @@
 +	}
  	return 0;
  }
+
+--- /tmp/hxu-orig/boot/src/usb.c
++++ /root/star26/hxu/arch/arm64/boot/src/usb.c
+@@ -20,6 +20,9 @@
+ static int download_ramdisk_append; /* ... "oem ramdisk append": after what is there (an image over 4 GB, in pieces) */
+ static uint8_t *usb_rx_buf, *usb_tx_buf;
+ static int usb_connected;
++/* Seconds a transfer may wait without progress (0: wait for ever). A host stopped in the middle of a download would leave the endpoint busy for good; the same applies to an upload the host stopped reading. */
++static uint64_t usb_data_timeout;
++static int usb_rx_queued;       /* usb_poll_command() has left the receive for the next command with the controller */
+ 
+ static const uint8_t usb_dev_desc[18] = { 18, 1, 0x10, 0x02, 0, 0, 0, 64, 0xd1, 0x18, 0x0d, 0xd0, 0x00, 0x01, 1, 2, 3, 1 };
+ static const uint8_t usb_ss_dev_desc[18] = { 18, 1, 0x00, 0x03, 0, 0, 0, 9, 0xd1, 0x18, 0x0d, 0xd0, 0x00, 0x01, 1, 2, 3, 1 };
+@@ -122,6 +125,17 @@
+ 		}
+ 		/* with a kernel running, a host that went away must not keep this core from watching it */
+ 		if (running_live != NULL && READ_SYSREG(CNTVCT_EL0) - began > 3 * freq) {
++			if (endpoint != 0xff && USB->abort_xfer != NULL) {
++				USB->abort_xfer(endpoint);
++			}
++			usb_rx_queued = 0;
++			return -1;
++		}
++		if (usb_data_timeout != 0 && endpoint != 0xff && READ_SYSREG(CNTVCT_EL0) - began > usb_data_timeout * freq) {
++			if (USB->abort_xfer != NULL) {
++				USB->abort_xfer(endpoint);
++			}
++			usb_rx_queued = 0;
+ 			return -1;
+ 		}
+ 		if (msg == UsbDeviceEventTransferNotification && data.transfer.endpoint_index == endpoint) {
+@@ -134,8 +148,6 @@
+ 	}
+ }
+ 
+-static int usb_rx_queued;       /* usb_poll_command() has left the receive for the next command with the controller */
+-
+ static int64_t
+ usb_rx(uint8_t *buf, uint64_t len)
+ {
+--- /tmp/hxu-orig/boot/src/commands.c
++++ /root/star26/hxu/arch/arm64/boot/src/commands.c
+@@ -250,6 +250,7 @@
+ 				resident_rd_size = before;      /* (what was after it is being written over) */
+ 			}
+ 			fb_reply_data(total);
++			usb_data_timeout = 20;
+ 			while (got < total) {
+ 				uint64_t want = total - got > USB_CHUNK ? USB_CHUNK : total - got;
+ 				int64_t r = usb_rx(usb_rx_buf, want);
+@@ -260,6 +261,7 @@
+ 				got += (uint64_t)r;
+ 				host_last_cmd = READ_SYSREG(CNTVCT_EL0);        /* (a host sending is a host there: the watchdog is petted) */
+ 			}
++			usb_data_timeout = 0;
+ 			if (!to_ramdisk && !to_inbox && (got != total || patch_data != NULL)) {
+ 				/* the payload's area holds no payload now -- part of one, or the patch's bytes: "oem run" says so */
+ 				((struct payload_header *)PAYLOAD_BASE)->magic = 0;
+@@ -302,6 +304,7 @@
+ 		} else if (starts_with(cmd, "upload")) {
+ 			uint64_t sent = 0;
+ 			fb_reply_data(staged_len);
++			usb_data_timeout = 20;
+ 			while (sent < staged_len) {
+ 				uint64_t chunk = staged_len - sent > USB_CHUNK ? USB_CHUNK : staged_len - sent;
+ 				if (usb_tx((const uint8_t *)staged_data + sent, chunk) < 0) {
+@@ -310,6 +313,7 @@
+ 				sent += chunk;
+ 				host_last_cmd = READ_SYSREG(CNTVCT_EL0);
+ 			}
++			usb_data_timeout = 0;
+ 			if (sent == staged_len) {
+ 				fb_reply("OKAY", "");
+ 			} else {

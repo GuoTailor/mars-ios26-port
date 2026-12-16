@@ -32,14 +32,13 @@ Ubuntu 22.04 的 clang-14 在链接前会报 `error: fixup value out of range`�
 必须用 clang-15：
 
 ```sh
-IDENTITY=/path/to/DeviceTree.v54.bin \
-LOADER_CC=/usr/lib/llvm-15/bin/clang \
-LOADER_LINK=/usr/lib/llvm-15/bin/lld-link \
+LOADER_CC=clang-15 LOADER_LINK=lld-link-15 \
+LOADER_IDENTITY=$PWD/arch/arm64/boot/identity-v59ap.h \
 bash arch/arm64/boot/build.sh
 ```
 
-`DeviceTree.v54.bin` 由自己的 IPSW 解出：`im4p` 里 `bvx2` 之后的部分用 lzfse
-解压（iPhone18,2 / V54，iOS 26.5.2 23F84）。
+当前基线使用 `identity-v59ap.h`（iPhone 16e / V59AP，避免 QuartzCore exclaves 指示灯失败）；
+`loader.efi` 97,792 B，打包为 102,400 B 的 HKUB 容器，gzip 后为 `out/mars37.hkub.gz`（46,658 B）。
 
 ## 3. 修补内容
 
@@ -57,6 +56,9 @@ bash arch/arm64/boot/build.sh
    不一定真的复位。
 6. **loader.c**：内核返回后不再立即 `reboot()`，改为打印日志并保持 30 秒
    （`== holding here 30 s, then reset ==`）。
+7. **usb.c / commands.c**：fastboot download/upload 传输增加 `usb_data_timeout = 20` 秒；
+   等待超时（以及有内核运行时的 3 秒超时）调用 `USB->abort_xfer(endpoint)` 并清 `usb_rx_queued`，
+   防止主机脚本中途被终止后端点永久占用、loader USB 不可用。
 
 ## 4. 载荷与容器
 

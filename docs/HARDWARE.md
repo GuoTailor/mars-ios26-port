@@ -93,9 +93,9 @@ star 基线：UFSHCI 存储栈已验证 APFS 容器挂载（同 SoC）。mars �
 | `mdss_mdp` | `0xae00000` |
 | `mdss_dsi_ctrl0` | `0xae94000` |
 
-## Wi-Fi 限制
+## Wi-Fi
 
-QCA6490（PCIe）在 hackios-mars 上的状态：ath11k 前 21 个 bring-up 阶段通过，QMI 有应答；stage 22 因 radio 每次启动最多接收 4 条 6,144 字节消息，而厂商 board data 为 58 KB，无法下发。详见 hackios-mars `docs/wifi-board-limit.md`。iOS 26 移植中 Wi-Fi 不是首阶段目标。
+QCA6490（PCIe；`17cb:1103`，SM8350 PCIe root complex 0）。2026-12-16 已在 mars iOS 26 磁盘根线实机打通：内核 shim（`ci-wifi.patch`）提供 PCIe/QMP/SMMU、BHI/MHI 固件下载、IPCR/QRTR/QMI、Apple80211、BSD `en0` 与 `IO80211` 节点；Linux 7.0.14 的 ath11k 经 `tools/mk-ath11k.sh` 打 QCA6490 profile 后由 `HAKIOS_OBJECTS` 链入内核；`wifi/lx` 提供 LinuxKPI/mac80211/WPA2 层。Settings 可扫描并连接 WPA2 网络、DHCP 与状态栏图标正常，Safari 可加载网页。架构与根镜像（`root52` 的 ExtensionKit/ExtensionPoints/Cryptex）要求见 [`WIFI.md`](WIFI.md)。
 
 ## 启动链
 

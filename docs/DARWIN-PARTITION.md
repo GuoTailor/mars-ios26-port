@@ -2222,3 +2222,28 @@ DPU 7.0，面板由 loader 以 60 Hz 驱动）：
   `annibale_buttons.c`、`annibale_goodix.c`、`loader_return.c`）。最终生产载荷
   `payload-ios26cl83z.bin` = `local-batt19`（md5 `40e21d68352161adf811108d6150e49d`）+
   root47/fwimg + cmdline 追加 `adsp=1 battmgr=1 cpufreq=1`（去掉 `cpufreq_trace`）。
+
+## 55. 2026-12-16 Wi-Fi（QCA6490）与 Safari 网页
+
+- 内核 Wi-Fi 栈：`patches/ci-wifi.patch`（33 个文件，源码按职责拆成 `hakios.wifi_pcie.c` + 8 个
+  `hakios.wifi_pcie_*.inc` 与其余 `hakios.*` 模块）、`patches/ci-sandbox.patch`（MobileSafari / WebKit
+  扩展需要的 sandbox extension）、`tools/mk-ath11k.sh` + `tools/hakios-ath11k-profile.py` +
+  `wifi/lx/`（Linux 7.0.14 ath11k 的 QCA6490 profile 与 LinuxKPI/mac80211/WPA2 层）。`makedefs/MakeInc.def`
+  用 `HAKIOS_OBJECTS` 链入 `ath11k-build/out/ath11k.o`，CI 的 `build-xnu.yml` 同步增加 patch 与 ath11k 构建步骤。
+- 实机结果：Settings 的 Wi-Fi 页可扫描并加入 WPA2 网络；日志出现
+  `wifi-pcie: lx: THE NETWORK IS JOINED: frames can pass`、`apple80211: the station says: a join is over, 0`、
+  `apple80211: the station says: the link, 1`；状态栏显示 Wi-Fi 图标。Safari 启动
+  `com.apple.WebKit.WebContent/Networking/GPU` 扩展进程，渲染 `https://example.com/`，见
+  `docs/shots/ios26-wifi-safari-example-1440x3200.png`、`docs/WIFI.md`。
+- 根镜像 `root52`（8,096,309,248 B）：SystemCryptex（`094-54345-109.dmg`，sealed APFS HASHED/NOHEADER
+  Btree + 物理 fext tree，decmpfs type 14 LZBITMAP）解到 `/private/preboot/Cryptexes/OS`，AppCryptex
+  （`094-54871-112.dmg`）解到 `.../App`；并恢复完整基础 `/System/Library/ExtensionKit`（62 个
+  `.appexpt` 含 `com.apple.BrowserEngine.appexpt`，261 个 appex，其中 5 个 WebKit 扩展为指向
+  `/System/Cryptexes/OS/...` 的符号链接）。此前只补 5 个 appex 时 `lsd` 日志报
+  `Failed to read extension point cache at URL file:///System/Library/ExtensionKit/ExtensionPoints/`，
+  Safari 查 WebKit 扩展记录得 `-10814`；恢复 ExtensionKit 后删 LaunchServices csstore 并重启 `lsd`，
+  lsd 登记 261 个 appex，Safari 日志变为 `Found matching appex record`。
+- 修复：`lx_os_lock` 懒初始化锁竞态（cl95+root50 的 `Mutex ... not owned by thread @lock_mtx.c:148` panic）
+  改为静态 `LCK_MTX_DECLARE(pcie_lock, ...)` + `lck_mtx_sleep_deadline`；`loader-mars.patch` 增加
+  fastboot download/upload 20 秒超时与 `USB->abort_xfer` 防端点卡死，重打包 `out/mars37.hkub.gz`
+  （loader.efi 97,792 B，HKUB 102,400 B，gzip 46,658 B）。

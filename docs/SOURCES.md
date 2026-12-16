@@ -12,6 +12,8 @@
 | UniXNU-zeta | https://github.com/none24smu/UniXNU-zeta | iOS 26 / SM8350 参考；分支 `ios26` | `../UniXNU-zeta` | 见上游 |
 | IOS-LISA | https://github.com/ETCHDEV/IOS-LISA | iOS 26 在 SM7325 的 bring-up | `../IOS-LISA` | 见上游 |
 | Mu-Silicium | https://github.com/Project-Silicium/Mu-Silicium | ARM64 UEFI，可选启动链 | `../Mu-Silicium` | 见上游 |
+| Linux ath11k | https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.0.14.tar.xz | Linux 7.0.14 `drivers/net/wireless/ath/ath11k`（+ `spectral_common.h`）；`tools/mk-ath11k.sh` 下载并校验 | 不入库（构建目录） | BSD-3-Clause-Clear（含一处 ISC） |
+| FreeBSD LinuxKPI | https://download.freebsd.org/releases/amd64/15.1-RELEASE/src.txz | FreeBSD 15.1-RELEASE 的 `sys/compat/linuxkpi` 等头文件；`tools/mk-ath11k.sh` 下载并应用 `wifi/lx/patches` | 不入库（构建目录） | BSD-2-Clause |
 
 ## 上游关键文件
 
@@ -30,7 +32,7 @@ mars 设备层：
 - `devices/mars/u-boot/files/dts/upstream/src/arm64/qcom/sm8350-xiaomi-mars.dts` — splash 地址与内存保留
 - `drivers/input/hakios.focaltech.c` — FTM5 触摸（SPI）
 - `docs/devices/mars.md` — 部件状态说明
-- `docs/wifi-board-limit.md` — QCA6490 board data 限制
+- `docs/wifi-board-limit.md` — QCA6490 board data 限制（历史；本移植已打通，见 `docs/WIFI.md`）
 
 iOS 26 用户态 / ADT：
 

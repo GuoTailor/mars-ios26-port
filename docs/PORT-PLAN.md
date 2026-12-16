@@ -140,7 +140,7 @@ star 基线：UFSHCI 读、APFS 容器挂载已验证（按上游文档）。mar
 
 1. 电池：ADSP battmgr（hackios-mars 已在 mars 验证）。
 2. 按键：电源/音量。
-3. Wi-Fi：QCA6490 PCIe。hackios-mars 卡在 board data 超过 radio 消息上限（`docs/wifi-board-limit.md`），先不阻塞主线。
+3. Wi-Fi：QCA6490 PCIe —— 已完成（2026-12-16），见 `docs/WIFI.md`。
 4. 音频：CS35L41 + TERT_MI2S，hackios-mars 状态为 PCM 有效但无声，暂停。
 
 ### M7 GPU / Metal

@@ -104,4 +104,4 @@ Safari 网页渲染依赖三个 WebKit ExtensionKit 扩展（`com.apple.WebKit.W
 | cl98 / root52 | 恢复完整 `ExtensionKit`（62 points + 261 appex） | lsd 登记 261 扩展；Safari 打开 `https://example.com/` 正常渲染，截图 `docs/shots/ios26-wifi-safari-example-1440x3200.png` |
 | cl99 / root52 | 拆分 Wi-Fi 源码后的干净内核（无 applog）+ 新 `out/mars37.hkub.gz` | 启动正常；Wi-Fi join/link up，Safari 渲染 `https://example.com/`，状态栏 Wi-Fi 图标正常；无 `-10814`；截图更新为 `docs/shots/ios26-wifi-safari-example-1440x3200.png` |
 
-日志摘录保存在本批 `wifi-port/`（不进仓库）：`cl98-r52-lsdlog.txt`、`cl98-r52-safari-log.txt`、`cl98-r52-example.png`。
+结论材料保存在本批 `wifi-port/`（不进仓库）：`cl98-r52-lsdlog.txt`、`cl99-r52-final-log.txt`、`cl99-r52-example.png`、`cl99-home.png`。

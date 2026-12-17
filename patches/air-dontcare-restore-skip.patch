@@ -2,7 +2,7 @@ diff --git a/src/compiler/air/air_metal_render_draw.inc b/src/compiler/air/air_m
 index 170c4dc..610cac4 100644
 --- a/src/compiler/air/air_metal_render_draw.inc
 +++ b/src/compiler/air/air_metal_render_draw.inc
-@@ -506,8 +506,15 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -522,8 +522,15 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
        fb.zsbuf = zsurf;
     }
     state_framebuffer(device, &fb);

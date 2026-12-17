@@ -1,0 +1,70 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6981,7 +6981,18 @@
+ 	}
+ }
+ 
++/* Processes that receive the Metal registration library: SpringBoard, backboardd and
++ * iconservicesagent.  MercuryPosterExtension is still an unmodified arm64e binary and
++ * cannot load the plain arm64 AIR library on SM8350. */
+ static bool
++annibale_sbmetal_target(const char *name, size_t namelen)
++{
++	return (namelen == 11 && strncmp(name, "SpringBoard", 11) == 0) ||
++	       (namelen == 10 && strncmp(name, "backboardd", 10) == 0) ||
++	       (namelen == 17 && strncmp(name, "iconservicesagent", 17) == 0);
++}
++
++static bool
+ exec_inject_env(struct image_params *imgp, char *env, size_t size)
+ {
+ 	const char *name, *p = exec_inject_conf;
+@@ -7040,8 +7051,7 @@
+ 		star_sbmetal_enabled = v ? 1 : 0;
+ 	}
+ 	if (star_sbmetal_enabled && used + 1 + 50 < size &&
+-	    ((namelen == 11 && strncmp(name, "SpringBoard", 11) == 0) ||
+-	    (namelen == 10 && strncmp(name, "backboardd", 10) == 0))) {
++	    annibale_sbmetal_target(name, namelen)) {
+ 		static const char exp[] =
+ 		    "/annibale/lib/libannibale-sbmetal-experiment.dylib";
+ 		if (any) {
+@@ -9125,22 +9135,30 @@
+ 	os_reason_t signature_failure_reason = OS_REASON_NULL;
+ 
+ 	/*
+-	 * ci-sbinject: with sb_inject set, drop CS_RESTRICT from SpringBoard so
+-	 * dyld honours DYLD_INSERT_LIBRARIES (it ignores DYLD_* for restricted
+-	 * platform binaries).
++	 * ci-sbinject: with sb_inject or star_sbmetal set, drop CS_RESTRICT from the
++	 * programs that receive our injected libraries so dyld honours
++	 * DYLD_INSERT_LIBRARIES (it ignores DYLD_* for restricted platform binaries).
+ 	 */
+ 	{
+-		static int sb_inject_relax = -1;
++		static int metal_relax = -1;
+ 
+-		if (sb_inject_relax < 0) {
++		if (metal_relax < 0) {
+ 			char path[256];
++			uint32_t metal = 0;
+ 
+-			sb_inject_relax = PE_parse_boot_argn("sb_inject", path, sizeof(path)) ? 1 : 0;
++			metal_relax = (PE_parse_boot_argn("sb_inject", path, sizeof(path)) ||
++			    (PE_parse_boot_argn("star_sbmetal", &metal, sizeof(metal)) && metal != 0)) ? 1 : 0;
+ 		}
+-		if (sb_inject_relax && strncmp(p->p_comm, "SpringBoard", 11) == 0 &&
++		if (metal_relax && imgp->ip_ndp != NULL &&
++		    annibale_sbmetal_target(imgp->ip_ndp->ni_cnd.cn_nameptr,
++		        imgp->ip_ndp->ni_cnd.cn_namelen) &&
+ 		    (imgp->ip_csflags & (CS_RESTRICT | CS_HARD)) != 0) {
++			char line[160];
++
+ 			imgp->ip_csflags &= ~(CS_RESTRICT | CS_HARD);
+-			loader_log_line("ci-sbinject: SpringBoard csflags: cleared CS_RESTRICT|CS_HARD\n");
++			snprintf(line, sizeof(line), "ci-sbinject: %.*s csflags: cleared CS_RESTRICT|CS_HARD\n",
++			    (int)imgp->ip_ndp->ni_cnd.cn_namelen, imgp->ip_ndp->ni_cnd.cn_nameptr);
++			loader_log_line(line);
+ 		}
+ 	}
+ 	/*

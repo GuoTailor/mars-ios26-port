@@ -31,11 +31,11 @@ jobs:
         run: |
           set -euo pipefail
           git clone --depth 1 --branch k90-port https://github.com/iola1999/hackios-xnu-userland.git ul
-          git -C ul fetch --depth 1 origin ff4360323d22b10f922b494c8bfcff4fed2320bc
-          git -C ul checkout --detach ff4360323d22b10f922b494c8bfcff4fed2320bc
+          git -C ul fetch --depth 1 origin 3b33f37545ece83102a58a774d26643a8dde10ba
+          git -C ul checkout --detach 3b33f37545ece83102a58a774d26643a8dde10ba
           git clone --depth 1 --branch k90-port https://github.com/iola1999/hackios-xnu-kernel.git k
-          git -C k fetch --depth 1 origin f29b768341a4a2c121ba28f07b81d075ef720b8f
-          git -C k checkout --detach f29b768341a4a2c121ba28f07b81d075ef720b8f
+          git -C k fetch --depth 1 origin c8102945b3dde58a0210a275eac86b1642b3060b
+          git -C k checkout --detach c8102945b3dde58a0210a275eac86b1642b3060b
           git -C ul log --oneline -1
           git -C k log --oneline -1
           ls k/tools/userland-driver/annibalemetal.m k/tools/userland-driver/annibaledrawable.m
@@ -50,14 +50,8 @@ jobs:
           s = m.read_text()
           assert '"Adreno (TM) 830"' in s
           s = s.replace('"Adreno (TM) 830"', '"FD660"')
-          # First bring-up runs the Metal stack on Mesa's softpipe: the Adreno
-          # submission path hard-resets the phone, and this isolates the
-          # userland/UI side from it.
           old_call = 'held_device=register_device("/annibale/lib/libannibalemetal.dylib",NO);'
           assert old_call in s
-          s = s.replace(old_call,
-              'setenv("RWA_SOFTWARE","1",1);\n'
-              '    held_device=register_device("/annibale/lib/libannibalemetal.dylib",YES);')
           m.write_text(s)
           inc = pathlib.Path('ul/userland/src/inject/sb_metal_registration_sequence.inc')
           s = inc.read_text()

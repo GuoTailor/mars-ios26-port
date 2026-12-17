@@ -130,6 +130,7 @@ jobs:
           git apply -v "$GITHUB_WORKSPACE/patches/ci-gmem-size.patch"
           git apply -v "$GITHUB_WORKSPACE/patches/ci-dpu-zero-copy.patch"
           git apply -v "$GITHUB_WORKSPACE/patches/ci-gpu-memory.patch"
+          git apply -v "$GITHUB_WORKSPACE/patches/ci-sbmetal-targets.patch"
 
       - name: Provide private headers
         run: |

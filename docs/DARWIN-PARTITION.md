@@ -2585,3 +2585,76 @@ quiesce 后 CB4 恢复启动态；但桌面滑动帧率只从 cl135 的 89.2/113
   设备已停止 iOS、重启回 Android 充电（adb 电量 28% charging）。本轮清理 cl141 及更早
   cl99–cl126 中间核/载荷、临时诊断库/配置、构建日志与原始运行日志（保留 cl135 基线、
   cl142 最终产物、本结论与截图）。
+
+
+## 60. 2026-12-18 Control Center 空白控件与右上黑块：恢复 294 个 appex 与 LaunchServices 重建（root61）
+
+- 现象：控制中心打开后 Calculator/Camera/BarcodeScanner 等圆钮图标空白，顶栏右上出现纯黑块。
+- 图标根因（静态+实机探针）：
+  - `/private/var/mobile/Library/ControlCenter/ControlsIconState.plist` 的控件元素是 iOS 26
+    WidgetKit control 扩展：`com.apple.calculator.CalculatorWidget.control`（appex
+    `CalculatorWidget.appex`，extension `com.apple.calculator.CalculatorWidget`）、
+    `com.apple.camera.deeplink.button`（`LauncherControlExtension.appex`，extension
+    `com.apple.camera.LauncherControlExtension`）、`com.apple.BarcodeScanner.button`
+    （`BarcodeScannerWidgetExtension.appex`，extension
+    `com.apple.BarcodeScanner.BarcodeScannerWidgetExtension`）；其余为旧版 CCUI 模块。
+  - root45 起的 tree-build 丢掉了 `/Applications/**/PlugIns|Extensions` 下全部 `.appex`
+    （PlugIns 为空）；旧 `CCUIAppLauncherModule` 资源与 `Assets.car` 并非这些控件的来源
+    （`iconGlyph`/`init` 钩子在控制中心打开时未命中，root59/root60 只补 33 个 Assets.car 仍空白）。
+  - 从 `os-apfs.img`（`/mnt/osimg/root/Applications` 与
+    `/private/var/staged_system_apps`）恢复全部 294 个 `.appex` 到 tree-build（87 个 app、
+    3,206 个文件、365,673,048 B），含上述 3 个控制扩展及 Weather/Calendar 小组件扩展；
+    `CalculatorWidget` md5 `cc858aa02e15b023b60dd3772dfdc7cd`、`LauncherControlExtension`
+    `62090f45e6be653919cd7bc0f7769e49`、`BarcodeScannerWidgetExtension`
+    `ec3220dd622990bd40d1fd0ce36c1f92`。root60 已恢复的 33 个
+    `System/Library/ControlCenter/Bundles/*/Assets.car` 保留。
+- root61 构建与写入：`mkapfs_lowmem.py -z` 生成 `root61.apfs` 8,297,316,352 B（2,025,712 个
+  4 KiB 块、256 空闲；143,057 文件、135,792 目录、1,949 符号链接、1,981,964 数据块），拆为
+  `root61-1.bin`（4,026,531,840 B，md5 `cb3ea0f29d6f4cbef61bd707aea9716f`）与
+  `root61-2.bin`（4,270,784,512 B，前 126×4 MiB md5 `df4b1ad1971b0f756daaa7e6c96c0cb5`）。
+  Android 电量 21% 时用 `write_root61.sh` 写入 `sda35`（start 444422144、size 50331648），
+  `/data/local/tmp` 余量 189,824,600 KB，回读 MD5 一致（`OK: darwin holds root61`），并删除手机端
+  临时 part 文件。
+- LaunchServices 重建：持久 `/private/var` 中 root60 的 csstore 未包含新 appex（冷启动后
+  Weather/Calendar 小组件仍显示 `Waiting...`）。删除
+  `/private/var/mobile/Containers/Data/InternalDaemon/C1D53975-DF17-4549-AA6C-D60DFCD29882/Library/Caches`
+  下 4 个文件（`com.apple.LaunchServices-20971544-v2.csstore` 7,780,752 B、SystemDataOnly 版、
+  SettingsStore.sql、AppProtectionStore.plist）并终止 `lsd`；`lsd` 重启后约 50 s 重建
+  `com.apple.LaunchServices-20971544-v2.csstore` 9,355,264 B 与 SystemDataOnly 9,031,896 B
+  （lsd CPU 约 51 s）。重启 SpringBoard 后主屏 Weather/Calendar 小组件开始渲染占位骨架/标签，
+  控制中心 Calculator/Camera/QRCode 圆钮显示对应图标（截图
+  `docs/shots/ios26-root61-controlcenter-1320x2868.png`、`docs/shots/ios26-root61-home-widgets-1320x2868.png`）。
+- 右上黑块：
+  - root58/root59/root60 的首次控制中心截图在像素 x=1152..1319、y=192..367（384..440 ×
+    64..122.67 pt）出现纯黑 (1,1,1) 矩形（root60-cc2 约 84 s 后只剩 x=1152..1279、y=320..367 的
+    底部残块及右缘小块；画面其余区域逐像素不变，黑块随背景材质重绘逐渐消退）。
+  - 用注入 `regionprobe.dylib` 在 CCUIHeaderPocketView/CCUIStatusBar `layoutSubviews` 时扫描
+    `SBControlCenterWindow` 全部视图与 CALayer：该区域没有任何对应 UIView/CALayer；CC 背景是
+    全屏 `MTMaterialLayer`（`MTMaterialView`，filters `gaussianBlur`+`colorMatrix`），另有
+    SBHomeScreenWindow 的 MTMaterialLayer 滤镜与 SBStatusBarWindow 的 luma tracking backdrop。
+    黑块不是独立图层，而是背景材质/合成缓存残留。
+  - root61 恢复 appex 并重建 LaunchServices 后，SpringBoard 重启首开 CC 与冷启动（原版
+    sbdlink2.dylib）首开 CC 的同一区域均无黑块（像素 y192/250/300/367、x1200 为随背景渐变的
+    9..79 灰）；此前 root58-60 的 widget 扩展处于 `Waiting...` 缺失状态，恢复后未再复现。
+- 内核/用户态改动（cl144 载荷）：
+  - 新增 `patches/ci-sbmetal-targets.patch`（`build-xnu.yml` 在 ci-gpu-memory 后应用）：Metal
+    注入目标扩展为 SpringBoard、backboardd、iconservicesagent（name len 17），`star_sbmetal=1`
+    或存在 `sb_inject` 时清理这些进程的 CS_RESTRICT|CS_HARD；MercuryPosterExtension 仍是未改
+    的 arm64e 二进制，不能载入 plain arm64 AIR 库，故不列入。生产载荷
+    `payload-ios26cl144.bin` 12,975,120 B，md5 `56c237a79de3df404e9f6eabd14e1d95`，内核 md5
+    `1ee3e42c1b7e70f6ce5ec7ca932f2df6`；tree-build `libannibaleair.dylib` md5
+    `18d3b25a30a8ddfc8be32d06e496b137`，`libannibalemetal.dylib`
+    `9ae0576a97742fc2e7caccb94b510c11`，`libannibale-sbmetal-experiment.dylib`
+    `f4e92e7c4bfc57cb60fbf8b83371fdba`。
+  - `.github/workflows/build-userland.yml` 更新 K90 用户态/内核 pin 为
+    `3b33f37545ece83102a58a774d26643a8dde10ba` / `c8102945b3dde58a0210a275eac86b1642b3060b`，
+    移除 softpipe `RWA_SOFTWARE` 回退；`patches/air-dontcare-restore-skip.patch` 的 hunk 行号随
+    新用户态源移到 `@@ -522,8 +522,15 @@`，保留 DontCare 颜色附件（i>=1 且非 framebuffer fetch）
+    跳过 GMEM restore 的逻辑，避免多 pass 小组件输出丢失。
+- 收尾与清理：设备最终留在 root61 + cl144 的 iOS 桌面（已关闭控制中心）；guest
+  `/private/var/tmp/sbdlink2.dylib` 恢复原始 71,360 B 版本，删除本轮临时探针/日志
+  （imgprobe、lstest、icontest、lsprobe、bundleprobe、ccsprobe、plistprobe、sbkill、
+  iconprobe.log、viewprobe.log、lsreset、regionprobe.log 等），保留 anntouch、libt.dylib、
+  sbdlink2.dylib。宿主删除 root58/root59/root60 中间镜像及分片（E: 24,289,042,432 B，WSL
+  23 GiB）、本批临时目录 1.4 GB、`tools/__pycache__` 与 cl143 中间核/载荷（26 MB）；保留 root61
+  （apfs 与分片）、root57 基线分片及 tree-build。

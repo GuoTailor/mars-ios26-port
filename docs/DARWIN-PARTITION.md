@@ -2398,3 +2398,93 @@ DPU 7.0，面板由 loader 以 60 Hz 驱动）：
   （起手 `first latch` p50 44-45 ms 仍受 SpringBoard 主线程 IconServices/PosterLegibilityKit 影响）。
 - 本轮收尾：darwin 已恢复最终 root57(v2) 镜像；设备先回 Android 待机充电（iOS 整屏 120 Hz
   负载在 PC 500 mA 下净放电，避免低电量无人值守）。
+
+
+## 58. 2026-12-17 DPU apps_smmu 零拷贝上屏（cl140/cl141）
+
+目标：去掉 presenter 每帧把 CA 1320×2868 BGRA8 IOSurface（bytesPerRow 5376，alloc 15,433,728 B）
+CPU 复制 15 MB 到低 DMA A/B 扫描缓冲的结构性开销，让 DPU VIG0/VIG1 直接扫描 CA 的 IOSurface。
+结论：apps_smmu Stage-1 零拷贝上屏已打通并稳定运行，0 CPU 拷贝、0 回退、0 Stage-1 fault、
+quiesce 后 CB4 恢复启动态；但桌面滑动帧率只从 cl135 的 89.2/113.1 fps 变为 cl141 的
+90.3/107.7 fps（cl140 为 94.3/111.6），剩余差距在 GPU pass 尾延迟与 CA/SpringBoard 主线程，
+不在显示拷贝路径。
+
+- **apps_smmu 探测（cl136）。** DT `qcom,smmu_sde_unsec_cb` 的 iommus 为 SID 0x820 mask 0x402。
+  probe 读出 `SCR 0x250406 IDR0 0x4c017e59 IDR1 0x6000004b matches 89 contexts 75 s2 0
+  page 0x1000 pages 128`；启动 SMR[4] `0x84020820 stream 0x820 mask 0x402 S2CR 0x4 type 0 cb 4`；
+  CB4 `CBAR 0x1f000 CBA2R 1 SCTLR 0xe0 TCR 0 TTBR0 0 MAIR0 0 FSR 0x400`。bootloader 未启用
+  translation（SCTLR.M=0，physical bypass）。
+- **内核实现（`iokit/Kernel/MiniFramebufferSmmu.inc`，689 行，新增）。** 复用启动 SMR[4]/S2CR/CBAR，
+  只编程 CB4 Stage-1：CB4 偏移 `(128+4)*0x1000=0x84000`；TCR2 `0x00038011`、TCR `0x00803519`、
+  TTBR0 `root_pa|(cb<<48)`、MAIR0 `0xf404ff44`、FSR `0xc00001fe`、TLBIASID/TLBSYNC、
+  SCTLR 写 `0x1127` 读回 `0x127`（bit12 被 hypervisor 屏蔽）。4 KB SMMU 粒度（内核 PAGE_SIZE
+  为 16 KB）；kmem_alloc 96 页页表（实际用 48 页），L1 根 + 按需 L2（最多 4）+ L3（最多 64）。
+  IOVA 两个 2 MB 对齐槽：slot0 `0x30000000`、slot1 `0x31200000`，槽大小 align_up(flip.bytes,2MB)
+  = 18 MiB；物理扫描/兜底/quiesce 需要的 `flip.pa[0]=0xaf400000`、`flip.pa[1]=0xeb794000`、
+  `flip.bootPa=0xea600000` 恒等映射 NC。Surface 映射 WB shareable 到槽内；同 surface/phys/size/
+  offset/stride 命中缓存，0 次 TLB sync；`SRC0_ADDR = slot_iova + info.offset + flip.offset[p]`。
+  启动日志 `MFSMMU: zero-copy ready: CB 4 SCTLR 0x127 ...`。
+- **物理连续与 padded stride。** 零拷贝要求 surface 物理连续：`MiniIOSurface::surfaceMemory()`
+  对 ≥4 MiB 的分配先试 `kIOMemoryPhysicallyContiguous|kIOMemoryHostPhysicallyContiguous`，失败记录
+  一次并回退普通页；非连续或部分区域更新走原 CPU 拷贝并记 fallback。CA 的 bytesPerRow=5376
+  （64 B 行对齐）而 packed 宽度×4=5280；整屏零拷贝的 QSEED3LITE `YSTRIDE0` 改为 5376
+  （`flip_config_scale(..., bytesPerRow, ...)`），`dpu_smmu_prepare` 要求 stride==bytesPerRow、
+  stride>=sw*4、4 字节对齐且 sw/sh 为整张 surface；回退时恢复 copyStride=5280。
+- **生命周期竞态与最终方案。** zero-copy 后 DPU 直接扫描 CA 的两张全屏 surface（sid1/sid2），
+  CA/GPU 不能覆盖正在扫描或已指向但未 latch 的 surface：
+  - cl138 不设门控：出现半帧/字形覆盖，确认竞态。
+  - cl139 在 `present()/show()` 等自己的 latch：画面稳定但 CPU/GPU/vblank 串行化，
+    滑动降到 56.9 / post 77.3 fps，否决。
+  - cl140/cl141 最终方案：保留异步 swap 流水线，显示侧跟踪扫描状态。`flip_point` 在
+    `flip.shown=which` 后调用 `dpu_smmu_pointed(which)` 置 `pending`；presenter 在 `show()` 后
+    `flip_wait_latch()`，latch 成功调用 `dpu_smmu_latched()` 将 `pending` 转为 `scanning` 并
+    `wakeup`。`AnnibaleGPUUserClient::submit` 在 cache maintenance 前扫描提交命名的 `bos`
+    对应的 surface：若 `annibale_display_surface_busy(s)`，先 retain surface，**释放 gGPULock**，
+    调 `annibale_display_wait_surface(s)` 等 `scanning/pending` 不再是该 surface，再释放、重锁、
+    重查 GPU ready。等待带 40 ms 绝对截止，避免同 surface 原地更新死锁（计入 wait_timeouts）。
+    这样 CA CPU/swap 可继续跑在前，GPU 执行等到面板切走目标 surface，实测正常交替
+    0 same / 0 timeout。
+- **GPU 一致性与回退。** surface 在 apps_smmu 中 WB shareable，GPU 用 `gpu_coherent=1`
+  （Adreno IOCOHERENT），无需 CPU cache maintenance；截屏走 `loader_live_screen` 直接用连续
+  物理 surface（`oem screenshot` 读线性物理内存）。`flip_restore_boot_scale` 调
+  `dpu_smmu_stop_zero_copy()`；`flip_dpu_scale_restore` 的源使用
+  `dpu_smmu_restore_source(shown, flip.va[shown])`；`Quiesce/PowerOff` 在 `flip_taken` 后调
+  `dpu_smmu_quiesce()` 恢复 boot CB 寄存器并清 scanning/enabled，日志
+  `MFSMMU: quiesced: ... CB 4 back to SCTLR 0xe0`。
+- **测量（root57 不变，三线程，5 轮滑动 `tools/ui-fps.py --scenes desktop --swipe-rounds 5`）。**
+  - cl135 基线：moving 89.2 / post 113.1 fps，copy p50/p90 1.8/7.46 ms。
+  - cl139 latch 门控：moving 56.9 / post 77.3 fps（否决）。
+  - cl140：moving 94.3 fps（1b 85.7%、2b 7.6%、p50/p95 8.33/25.00 ms），post 111.6 fps
+    （1b 96.5%、p50/p95 8.33/8.33 ms）；2101 帧，4 maps / 2097 hits / 0 fallbacks / 0 fault
+    samples；驱动约 186-197 us/帧。
+  - cl141（清理日志后的最终版）：moving 90.3 fps（1b 81.9%、2b 10.9%、p50/p95 8.33/25.00 ms），
+    post 107.7 fps（1b 93.2%、p50/p95 8.33/16.67 ms）；1025 帧，6 maps / 1019 hits / 0 fallbacks，
+    746 waits 共 2,496,832 us，0 same / 0 timeout；驱动约 188 us/帧，第一个 latch p50 7.85 ms；
+    quiesce 时 1515 帧（6 maps / 1509 hits / 0 fallbacks / 0 fault samples），CB4 恢复 SCTLR 0xe0。
+  - 零拷贝已消除 CPU 15 MB 拷贝，但滑动帧率与基线基本持平（cl140/cl141 波动约 ±4 fps），
+    说明当前瓶颈是 GPU 整屏 pass（约 4-5 ms）尾延迟与 SpringBoard/CA 主线程停顿；GPU 等待面板
+    latch 平均约 3.3 ms，swap 流水线仍受 vblank 与 GPU 执行时长约束，尚未稳定达到 120 fps。
+  - 验证截图：cl140 桌面 `docs/shots/ios26-root57-cl140-home.png`（1320×2868，md5
+    `94dcfe76d1be35b209ee0100bcb9eb19`；画面完整无撕裂）。
+- **代码与仓库改动。**
+  - 新增 `patches/ci-dpu-zero-copy.patch`（1027 行，md5 `ea4e423184a4bd44ad367def141ae5cc`），
+    涵盖下列文件；`.github/workflows/build-xnu.yml` 在 ci-gmem-size 后追加应用该补丁。
+  - `iokit/Kernel/MiniFramebufferSmmu.inc` 新增；`MiniFramebufferFlip.inc`（`flip_point`/`flip_start`/
+    `flip_wait_latch`/Quiesce/PowerOff）、`MiniFramebufferDpuScale.inc`（restore source、停止零拷贝）、
+    `MiniFramebufferRows.inc`（`drawDpuScaled` 整屏 padded stride 走 SMMU，否则回退）、
+    `MiniFramebufferPacing.inc`（`present()` 迁入，presenter 在 `show()` 后等 latch 并上报
+    `dpu_smmu_latched`）、`MiniIOMobileFramebuffer.cpp`（移除旧 present/show 门控，1155 行）、
+    `MiniIOSurface.cpp`（≥4 MiB 优先连续物理内存）、`MiniIOSurface.h`（导出 surface busy/wait）、
+    `AnnibaleGPUSubmit.inc`（submit 前 surface 扫描等待，释放 gGPULock）。
+  - 新增文件与改动后代码文件均 ≤1200 行（Smmu.inc 689、Flip 625、DpuScale 463、Rows 474、
+    Pacing 251、MiniIOMobileFramebuffer.cpp 1155、MiniIOSurface.cpp 1086、AnnibaleGPUSubmit.inc 338）。
+  - 固件产物：`kernel-cl141.bin`（12,974,024 B，md5 `23015395db7fb00fa8a3e57a09a54792`，
+    stage-8 kalloc gate PASS）、`payload-ios26cl141.bin`（12,974,960 B，md5
+    `512be203d9ba31936e0f67c65fa14e0d`，cmdline 默认 `fb_dpu_zerocopy=1`）；中间验证核
+    cl140 `kernel-cl140.bin` md5 `d904613b95290d1a5493d87d47f622f2` /
+    `payload-ios26cl140.bin` md5 `ffecb19e705c54a3de9d3e7acbd9c153`（文档记录后不再保留）。
+- **回退与收尾。** `fb_dpu_zerocopy=0` 或 `fb_queue>1` 可关闭零拷贝回全 CPU 拷贝；物理不连续、
+  非整屏/裁剪更新、几何不满足时自动回退并计数。darwin 保持 root57（干净 v2 arm64 库）；设备
+  已停止 iOS、重启回 Android 充电（adb `fe59b3e9`，电量 24% charging）。本轮已清理 cl136-cl140
+  中间核/载荷、构建日志、原始串口/运行日志、临时工作副本与旧截图（保留 cl135 基线、cl141 最终产物、
+  本截图及结论材料）。

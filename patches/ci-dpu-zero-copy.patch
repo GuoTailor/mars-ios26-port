@@ -1,0 +1,1027 @@
+diff --git a/iokit/Kernel/MiniFramebufferFlip.inc b/iokit/Kernel/MiniFramebufferFlip.inc
+--- a/iokit/Kernel/MiniFramebufferFlip.inc
++++ b/iokit/Kernel/MiniFramebufferFlip.inc
+@@ -249,6 +249,15 @@
+ 	return false;
+ }
+ 
++/* Wait for the flip just presented to be taken by the panel; the latch stays for the next show. */
++static void
++flip_wait_latch(void)
++{
++	if (flip.pending && !flip.taken_valid) {
++		flip_taken(40000, true);
++	}
++}
++
+ /* The latch observed by flip_target, consumed once by the presenter. A timeout has no reading. */
+ static bool
+ flip_latch(uint32_t *swap, uint64_t *at, uint32_t *frame)
+@@ -265,6 +274,9 @@
+ }
+ 
+ static void dpu_scale_report_scanout(uint64_t pa);
++static uint32_t dpu_smmu_scan_addr(int which, unsigned p, uint64_t phys);
++static void dpu_smmu_report_scanout(int which, uint64_t pa);
++static void dpu_smmu_pointed(int which);
+ 
+ /* The pipes onto buffer WHICH, taken at the next refresh. */
+ static void
+@@ -273,7 +285,7 @@
+ 	__builtin_arm_dsb(0xf);         /* (the frame's writes out of the write buffers before the display reads them) */
+ 	for (unsigned p = 0; p < FLIP_PIPES; p++) {
+ 		if (flip.pipes & (1u << p)) {
+-			flip_wr(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR, (uint32_t) (flip.pa[which] + flip.offset[p]));
++			flip_wr(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR, dpu_smmu_scan_addr(which, p, flip.pa[which] + flip.offset[p]));
+ 		}
+ 	}
+ 	flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH, flip.flush);
+@@ -281,12 +293,14 @@
+ 		flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_START, 1);
+ 	}
+ 	flip.shown = which;
+-	dpu_scale_report_scanout(flip.pa[which]);
++	dpu_smmu_pointed(which);
++	dpu_smmu_report_scanout(which, flip.pa[which]);
+ }
+ 
+ #include "MiniFramebufferDim.inc"
+ #include "MiniFramebufferDCS.inc"
+ #include "MiniFramebufferDpuScale.inc"
++#include "MiniFramebufferSmmu.inc"
+ 
+ static void
+ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
+@@ -424,6 +438,7 @@
+ 		}
+ 	}
+ 	dpu_scale_init();
++	dpu_smmu_init();
+ 	/* first buffer on screen; does a flush alone get taken, or does each refresh need a start? */
+ 	flip_point(0);
+ 	if (!flip_taken(50000, true)) {
+@@ -451,7 +466,7 @@
+ 	if (!flip.ready) {
+ 		return base;
+ 	}
+-	if (flip.pending && !flip_taken(40000, true)) {
++	if (flip.pending && !flip.taken_valid && !flip_taken(40000, true)) {
+ 		flip.late++;
+ 		if (flip.late <= 8 || flip.late % 256 == 0) {
+ 			IOLog("MiniIOMobileFramebuffer: flip: flush not taken within 40 ms (%llu)\n", flip.late);
+@@ -544,6 +559,7 @@
+ 	}
+ 	flip_point(0);
+ 	flip_taken(40000, false);
++	dpu_smmu_quiesce();
+ 	flip_dfps_restore();
+ 	flip.ready = false;
+ }
+@@ -560,6 +576,7 @@
+ 		}
+ 		flip_point(0);
+ 		flip_taken(40000, false);
++		dpu_smmu_quiesce();
+ 		flip_dfps_restore();
+ 		flip.ready = false;
+ 	} else {
+diff --git a/iokit/Kernel/MiniFramebufferDpuScale.inc b/iokit/Kernel/MiniFramebufferDpuScale.inc
+--- a/iokit/Kernel/MiniFramebufferDpuScale.inc
++++ b/iokit/Kernel/MiniFramebufferDpuScale.inc
+@@ -11,6 +11,8 @@
+  * Included by MiniFramebufferFlip.inc after MiniFramebufferDCS.inc.
+  */
+ extern "C" void loader_live_screen(uint64_t physical, uint32_t width, uint32_t height, uint32_t stride);
++static const uint8_t * dpu_smmu_restore_source(int shown, const uint8_t * fallback);
++static void dpu_smmu_stop_zero_copy(void);
+ 
+ static TUNABLE(uint32_t, gDpuScale, "fb_dpu_scale", 0);
+ 
+@@ -327,6 +329,7 @@
+ 	dpu_pipe_restore(0, &dpuScale.boot[0]);
+ 	dpu_pipe_restore(1, &dpuScale.boot[1]);
+ 	dpuScale.active = false;
++	dpu_smmu_stop_zero_copy();
+ 	dpuScale.src_w = dpuScale.src_h = dpuScale.stride = dpuScale.fmt = 0;
+ }
+ 
+@@ -427,7 +430,7 @@
+ 	panel_h = dpuScale.dst_h;
+ 	dst_stride = dpuScale.boot[0].ystride0;
+ 	{
+-		const uint8_t * src_buf = flip.va[flip.shown];
++		const uint8_t * src_buf = dpu_smmu_restore_source(flip.shown, flip.va[flip.shown]);
+ 		uint8_t * tmp_buf = flip.va[flip.shown ^ 1];
+ 
+ 		if (src_buf != NULL && tmp_buf != NULL && dst_stride >= panel_w * 4u &&
+diff --git a/iokit/Kernel/MiniFramebufferRows.inc b/iokit/Kernel/MiniFramebufferRows.inc
+--- a/iokit/Kernel/MiniFramebufferRows.inc
++++ b/iokit/Kernel/MiniFramebufferRows.inc
+@@ -183,8 +183,21 @@
+ 		}
+ 		return false;
+ 	}
++	unsigned targetBuf = flip.ready ? (unsigned) (flip.shown ^ 1) : 0;
++	bool fullSurf = sx == 0 && sy == 0 && sw == (int32_t) s->info.width && sh == (int32_t) s->info.height &&
++	    s->info.bytesPerRow >= copyStride && (s->info.bytesPerRow & 3u) == 0;
++
++	if (fullSurf &&
++	    flip_config_scale((uint32_t) sw, (uint32_t) sh, s->info.bytesPerRow, s->info.pixelFormat)) {
++		if (dpu_smmu_prepare(s, (int) targetBuf, (uint32_t) sw, (uint32_t) sh, s->info.bytesPerRow)) {
++			fRowHashRows = 0;
++			flip_dpu_scale_finish();
++			return true;
++		}
++		flip_config_scale((uint32_t) sw, (uint32_t) sh, copyStride, s->info.pixelFormat);
++	}
++	dpu_smmu_fallback((int) targetBuf);
+ 	memset(&job, 0, sizeof(job));
+-	unsigned targetBuf = flip.ready ? (unsigned) (flip.shown ^ 1) : 0;
+ 	job.dstBase = fBase;
+ 	job.pixels = s->pixels();
+ 	job.stride = s->info.bytesPerRow;
+diff --git a/iokit/Kernel/MiniFramebufferPacing.inc b/iokit/Kernel/MiniFramebufferPacing.inc
+--- a/iokit/Kernel/MiniFramebufferPacing.inc
++++ b/iokit/Kernel/MiniFramebufferPacing.inc
+@@ -84,6 +84,51 @@
+ static uint32_t fStatSettleReused = 0;
+ static uint32_t shownDrawn[SWAP_LAYERS] = { 0 };
+ static uint64_t lastFrame = 0;
++
++/* SwapEnd: the swap is handed to the thread that puts frames on the panel, as soon as that has no other waiting. */
++void
++IOMobileFramebuffer::present(const uint8_t * swap)
++{
++	AbsoluteTime deadline;
++
++	uint64_t now = mach_absolute_time(), period, pause;
++
++	/* (a frame that is late on the panel was late here already, or it was not: for telling whose it is) */
++	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz() * 5 / 4, &period);
++	nanoseconds_to_absolutetime(FRAME_PAUSE * NSEC_PER_MSEC, &pause);
++	clock_interval_to_deadline(SWAP_HELD_MS, kMillisecondScale, &deadline);
++	if (gTouchLat) {
++		char who[24] = "?";
++
++		proc_selfname(who, sizeof(who));
++		annibale_tl("tl: s %u %d %llu %s at %llu\n", swapWord(swap, SWAP_ID),
++		    proc_pid(current_proc()), (unsigned long long)thread_tid(current_thread()), who, micros(now));
++	}
++	IOLockLock(fSwapLock);
++	fStatSwapsLate += fSwapTime != 0 && now - fSwapTime > period && now - fSwapTime < pause;
++	fSwapTime = now;
++	fStatHeld += fSwapsWaiting >= swapQueue();
++	while (fSwapsWaiting >= swapQueue()) {
++		if (IOLockSleepDeadline(fSwapLock, &fSwapsWaiting, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
++		    fSwapsWaiting >= swapQueue()) {
++			fStatLost++;                    /* (the GPU has stopped answering: the frame before is waiting for it) */
++			IOLockUnlock(fSwapLock);
++			return;
++		}
++	}
++	unsigned slot = (fSwapFirst + fSwapsWaiting) % SWAP_QUEUE;
++
++	memcpy(fSwap[slot], swap, SWAP_SIZE);
++	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
++		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
++
++		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
++	}
++	fSwapsWaiting++;
++	IOLockWakeup(fSwapLock, fSwap, true);
++	IOLockUnlock(fSwapLock);
++}
++
+ 
+ void
+ IOMobileFramebuffer::presenterMain(void * self, wait_result_t result __unused)
+@@ -150,6 +195,12 @@
+ 			fDrewNearest = false;
+ 			show(swap, surfaces);
+ 			lastFrame = mach_absolute_time();
++			if (flip.pending && !flip.taken_valid) {
++				flip_wait_latch();
++				if (flip.taken_valid) {
++					dpu_smmu_latched();
++				}
++			}
+ 		}
+ 		/* (a frame that drew nothing leaves the rows of the one before, so an unsettled panel stays so) */
+ 		unsettled = gFilter == 2 && !fFilterFrame && (unsettled || fDrewNearest);
+diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -853,50 +853,6 @@
+ 	fFramePauses = fFrameLongest = 0;
+ }
+ 
+-/* SwapEnd: the swap is handed to the thread that puts frames on the panel, as soon as that has no other waiting. */
+-void
+-IOMobileFramebuffer::present(const uint8_t * swap)
+-{
+-	AbsoluteTime deadline;
+-
+-	uint64_t now = mach_absolute_time(), period, pause;
+-
+-	/* (a frame that is late on the panel was late here already, or it was not: for telling whose it is) */
+-	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz() * 5 / 4, &period);
+-	nanoseconds_to_absolutetime(FRAME_PAUSE * NSEC_PER_MSEC, &pause);
+-	clock_interval_to_deadline(SWAP_HELD_MS, kMillisecondScale, &deadline);
+-	if (gTouchLat) {
+-		char who[24] = "?";
+-
+-		proc_selfname(who, sizeof(who));
+-		annibale_tl("tl: s %u %d %llu %s at %llu\n", swapWord(swap, SWAP_ID),
+-		    proc_pid(current_proc()), (unsigned long long)thread_tid(current_thread()), who, micros(now));
+-	}
+-	IOLockLock(fSwapLock);
+-	fStatSwapsLate += fSwapTime != 0 && now - fSwapTime > period && now - fSwapTime < pause;
+-	fSwapTime = now;
+-	fStatHeld += fSwapsWaiting >= swapQueue();
+-	while (fSwapsWaiting >= swapQueue()) {
+-		if (IOLockSleepDeadline(fSwapLock, &fSwapsWaiting, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
+-		    fSwapsWaiting >= swapQueue()) {
+-			fStatLost++;                    /* (the GPU has stopped answering: the frame before is waiting for it) */
+-			IOLockUnlock(fSwapLock);
+-			return;
+-		}
+-	}
+-	unsigned slot = (fSwapFirst + fSwapsWaiting) % SWAP_QUEUE;
+-
+-	memcpy(fSwap[slot], swap, SWAP_SIZE);
+-	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+-		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
+-
+-		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
+-	}
+-	fSwapsWaiting++;
+-	IOLockWakeup(fSwapLock, fSwap, true);
+-	IOLockUnlock(fSwapLock);
+-}
+-
+ /* A swap's surfaces onto the panel, once the GPU is done with them. */
+ void
+ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+diff --git a/iokit/Kernel/MiniIOSurface.cpp b/iokit/Kernel/MiniIOSurface.cpp
+--- a/iokit/Kernel/MiniIOSurface.cpp
++++ b/iokit/Kernel/MiniIOSurface.cpp
+@@ -211,6 +211,18 @@
+ 			bzero(memory->getBytesNoCopy(), gSurfaceClear ? bytes : PAGE_SIZE);
+ 		}
+ 	}
++	if (memory == NULL && bytes >= (4u << 20)) {
++		memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++		    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous | kIOMemoryHostPhysicallyContiguous,
++		    bytes, PAGE_SIZE);
++		if (memory == NULL) {
++			static unsigned said;
++			if (said++ < 4) {
++				IOLog("MiniIOSurface: no physically contiguous memory for %llu bytes, using pages\n",
++				    (unsigned long long) bytes);
++			}
++		}
++	}
+ 	if (memory == NULL) {
+ 		memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, bytes,
+ 		    PAGE_SIZE);
+diff --git a/iokit/Kernel/MiniIOSurface.h b/iokit/Kernel/MiniIOSurface.h
+--- a/iokit/Kernel/MiniIOSurface.h
++++ b/iokit/Kernel/MiniIOSurface.h
+@@ -112,6 +112,10 @@
+ void            MiniIOSurfaceClearKept(void);
+ /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (AnnibaleGPU.cpp). */
+ bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
++/* The display's DPU zero-copy (MiniFramebufferSmmu.inc): is this surface scanned or about to be by the
++ * panel, and wait until the GPU may draw into it again. */
++bool            annibale_display_surface_busy(MiniIOSurface * surface);
++void            annibale_display_wait_surface(MiniIOSurface * surface);
+ MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
+ void            MiniIOSurfaceDrop(MiniIOSurface * surface);
+ /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */
+diff --git a/iokit/Kernel/AnnibaleGPUSubmit.inc b/iokit/Kernel/AnnibaleGPUSubmit.inc
+--- a/iokit/Kernel/AnnibaleGPUSubmit.inc
++++ b/iokit/Kernel/AnnibaleGPUSubmit.inc
+@@ -130,6 +130,29 @@
+ 		IOLockUnlock(gGPULock);
+ 		ret = kIOReturnNotReady;
+ 		goto out;
++	}
++	/*
++	 * DPU zero-copy: a full-screen surface the panel is scanning (or has just been pointed at)
++	 * must not be written by the GPU until the panel has switched to the other surface. Wait
++	 * without holding gGPULock: the display's thread needs it to check the GPU and flip.
++	 */
++	for (uint32_t i = 0; i < request->nr_bos; i++) {
++		struct gpu_buffer * b = buffer(bos[i].handle);
++		MiniIOSurface * s;
++
++		if (b == NULL || (s = b->surface) == NULL || !annibale_display_surface_busy(s)) {
++			continue;
++		}
++		s->retain();
++		IOLockUnlock(gGPULock);
++		annibale_display_wait_surface(s);
++		s->release();
++		IOLockLock(gGPULock);
++		if (gGPUReported || !annibale_gpu_ready()) {
++			IOLockUnlock(gGPULock);
++			ret = kIOReturnNotReady;
++			goto out;
++		}
+ 	}
+ 	/*
+ 	 * The GPU reads memory and writes memory. What this processor's cache holds of an IOSurface
+diff --git a/iokit/Kernel/MiniFramebufferSmmu.inc b/iokit/Kernel/MiniFramebufferSmmu.inc
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/MiniFramebufferSmmu.inc
+@@ -0,0 +1,689 @@
++/*
++ * DPU zero-copy through apps_smmu: the display stream (SID 0x820, mask 0x402, context bank 4)
++ * translates a 3-level 39-bit Stage-1 table; a full-screen BGRA surface's physically contiguous
++ * pixels are mapped into one of two 2 MB aligned slots and the VIG pipes scan them directly.
++ * The bootloader left that context bank with translation off; the A/B buffers and the boot
++ * framebuffer are identity mapped (non-cacheable) so every existing physical scanout path keeps
++ * working while translation is on.
++ */
++#include <vm/memory_types.h>
++#include <vm/vm_kern_xnu.h>
++#include <kern/kalloc.h>
++
++extern "C" uint64_t kvtophys(vm_offset_t va);
++
++extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++
++static TUNABLE(uint32_t, gDpuZeroCopy, "fb_dpu_zerocopy", 1);
++
++#define DPU_SMMU_PHYS           0x15000000UL
++#define DPU_SMMU_SIZE           0x100000UL
++#define DPU_SMMU_SID            0x820u
++#define DPU_SMMU_MASK           0x402u
++
++#define DPU_SMMU_SMR(n)         (0x800u + 4u * (n))
++#define DPU_SMMU_S2CR(n)        (0xc00u + 4u * (n))
++
++#define DPU_CB_SCTLR            0x000u
++#define DPU_CB_TCR2             0x010u
++#define DPU_CB_TTBR0            0x020u
++#define DPU_CB_TTBR1            0x028u
++#define DPU_CB_TCR              0x030u
++#define DPU_CB_MAIR0            0x038u
++#define DPU_CB_MAIR1            0x03cu
++#define DPU_CB_FSR              0x058u
++#define DPU_CB_FAR              0x060u
++#define DPU_CB_FSYNR0           0x068u
++#define DPU_CB_TLBIASID         0x610u
++#define DPU_CB_TLBSYNC          0x7f0u
++#define DPU_CB_TLBSTATUS        0x7f4u
++#define DPU_SGFSR               0x048u
++#define DPU_CB_SID              0x1400u
++
++#define DPU_CB_TCR2_VALUE       0x00038011u
++#define DPU_CB_TCR_VALUE        0x00803519u
++#define DPU_CB_MAIR0_VALUE      0xf404ff44u
++#define DPU_CB_FSR_ALL          0xc00001feu
++#define DPU_CB_SCTLR_VALUE      0x1127u
++#define DPU_CB_FSR_FAULT        0xc00001feu
++
++#define DPU_PTE_TABLE           3ULL
++#define DPU_PTE_ADDR_MASK       0x0000fffffffff000ULL
++#define DPU_PTE_NORMAL_NC       (3ULL | (1ULL << 6) | (0ULL << 2) | (3ULL << 8) | (1ULL << 10) | (1ULL << 11))
++#define DPU_PTE_NORMAL_WB       (3ULL | (1ULL << 6) | (1ULL << 2) | (3ULL << 8) | (1ULL << 10) | (1ULL << 11))
++
++#define DPU_SMMU_TABLE_PAGES    96u
++#define DPU_SMMU_MAX_L2         4u
++#define DPU_SMMU_MAX_L3         64u
++#define DPU_SMMU_SLOT_IOVA      0x30000000ULL
++#define DPU_SMMU_MAX_SLOT       (20ULL << 20)
++
++struct dpu_smmu_slot {
++	MiniIOSurface * surf;
++	uint64_t        phys;           /* physical address of kpixels (contiguous) */
++	uint64_t        size;
++	uint32_t        offset;
++	uint32_t        stride;
++	bool            active;         /* DPU is (or will be) pointed into this slot */
++};
++
++static struct {
++	bool                    enabled;
++	vm_offset_t             mmio;
++	uint32_t                page, pages, contexts, matches, cb, cb_off;
++	uint32_t                cbar, cba2r;
++	uint32_t                boot_sctlr, boot_tcr2, boot_ttbr0, boot_ttbr0_hi;
++	uint32_t                boot_ttbr1, boot_ttbr1_hi, boot_tcr;
++	uint32_t                boot_mair0, boot_mair1, boot_fsr;
++	vm_offset_t             tables;
++	uint64_t                root_pa;
++	uint32_t                table_next;
++	struct { uint32_t idx; uint64_t pa; uint64_t * va; } l2[DPU_SMMU_MAX_L2];
++	unsigned                l2_count;
++	struct { uint32_t key; uint64_t pa; uint64_t * va; } l3[DPU_SMMU_MAX_L3];
++	unsigned                l3_count;
++	uint64_t                slot_size;
++	uint64_t                slot_iova[2];
++	struct dpu_smmu_slot    slot[2];
++	uint64_t                frames, maps, hits, fallbacks, faults;
++	bool                    said_nocontig, said_fault;
++	IOLock *                wait_lock;
++	MiniIOSurface *         scanning, * pending;
++	uint64_t                wait_gen, waits, wait_us, wait_timeouts, wait_same;
++} dpuSmmu;
++
++static inline uint32_t
++dpu_smmu_rd(uint32_t off)
++{
++	return *(volatile uint32_t *) (dpuSmmu.mmio + off);
++}
++
++static inline void
++dpu_smmu_wr(uint32_t off, uint32_t val)
++{
++	*(volatile uint32_t *) (dpuSmmu.mmio + off) = val;
++	__builtin_arm_dsb(0xf);
++}
++
++static void
++dpu_smmu_clean(const void * addr, size_t len)
++{
++	uintptr_t p = (uintptr_t) addr & ~(uintptr_t) 63;
++	uintptr_t end = ((uintptr_t) addr + len + 63) & ~(uintptr_t) 63;
++
++	__builtin_arm_dsb(0xf);
++	for (; p < end; p += 64) {
++		__asm__ volatile ("dc civac, %0" : : "r"(p) : "memory");
++	}
++	__builtin_arm_dsb(0xf);
++}
++
++static bool
++dpu_smmu_tlb_sync(void)
++{
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TLBIASID, dpuSmmu.cb);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TLBSYNC, 0);
++	for (uint32_t i = 0; i < 20000; i++) {
++		if ((dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_TLBSTATUS) & 1u) == 0) {
++			return true;
++		}
++		if (i == 2000) {
++			delay(1);
++		}
++	}
++	return false;
++}
++
++static uint64_t *
++dpu_smmu_alloc_table(uint64_t *pa_out)
++{
++	vm_offset_t va;
++	uint64_t pa;
++
++	if (dpuSmmu.table_next >= DPU_SMMU_TABLE_PAGES) {
++		return NULL;
++	}
++	va = dpuSmmu.tables + (vm_offset_t) dpuSmmu.table_next * 4096u;
++	pa = kvtophys(va);
++	if (pa == 0 || (pa & 0xfffu) != 0) {
++		return NULL;
++	}
++	dpuSmmu.table_next++;
++	*pa_out = pa;
++	return (uint64_t *) va;
++}
++
++static uint64_t *
++dpu_smmu_l2_for(uint32_t idx1, uint64_t *pa_out)
++{
++	for (unsigned i = 0; i < dpuSmmu.l2_count; i++) {
++		if (dpuSmmu.l2[i].idx == idx1) {
++			*pa_out = dpuSmmu.l2[i].pa;
++			return dpuSmmu.l2[i].va;
++		}
++	}
++	if (dpuSmmu.l2_count >= DPU_SMMU_MAX_L2) {
++		return NULL;
++	}
++	uint64_t pa;
++	uint64_t *va = dpu_smmu_alloc_table(&pa);
++
++	if (va == NULL) {
++		return NULL;
++	}
++	((uint64_t *) dpuSmmu.tables)[idx1 & 0x1ffu] = (pa & DPU_PTE_ADDR_MASK) | DPU_PTE_TABLE;
++	dpuSmmu.l2[dpuSmmu.l2_count].idx = idx1;
++	dpuSmmu.l2[dpuSmmu.l2_count].pa = pa;
++	dpuSmmu.l2[dpuSmmu.l2_count].va = va;
++	dpuSmmu.l2_count++;
++	*pa_out = pa;
++	return va;
++}
++
++static uint64_t *
++dpu_smmu_l3_for(uint64_t iova, bool create)
++{
++	uint32_t key = (uint32_t) (iova >> 21);
++	uint32_t idx1 = (uint32_t) (iova >> 30) & 0x1ffu;
++	uint32_t idx2 = (uint32_t) (iova >> 21) & 0x1ffu;
++
++	for (unsigned i = 0; i < dpuSmmu.l3_count; i++) {
++		if (dpuSmmu.l3[i].key == key) {
++			return dpuSmmu.l3[i].va;
++		}
++	}
++	if (!create || dpuSmmu.l3_count >= DPU_SMMU_MAX_L3) {
++		return NULL;
++	}
++	uint64_t l2_pa, l3_pa;
++	uint64_t *l2 = dpu_smmu_l2_for(idx1, &l2_pa);
++
++	if (l2 == NULL) {
++		return NULL;
++	}
++	uint64_t *l3 = dpu_smmu_alloc_table(&l3_pa);
++
++	if (l3 == NULL) {
++		return NULL;
++	}
++	l2[idx2] = (l3_pa & DPU_PTE_ADDR_MASK) | DPU_PTE_TABLE;
++	dpuSmmu.l3[dpuSmmu.l3_count].key = key;
++	dpuSmmu.l3[dpuSmmu.l3_count].pa = l3_pa;
++	dpuSmmu.l3[dpuSmmu.l3_count].va = l3;
++	dpuSmmu.l3_count++;
++	return l3;
++}
++
++static bool
++dpu_smmu_map_pages(uint64_t iova, uint64_t phys, uint64_t size, uint64_t attrs)
++{
++	for (uint64_t off = 0; off < size; off += 4096u) {
++		uint64_t *l3 = dpu_smmu_l3_for(iova + off, true);
++
++		if (l3 == NULL) {
++			return false;
++		}
++		l3[((iova + off) >> 12) & 0x1ffu] = ((phys + off) & DPU_PTE_ADDR_MASK) | attrs;
++	}
++	return true;
++}
++
++static void
++dpu_smmu_clean_slot(uint64_t iova, uint64_t size)
++{
++	uint64_t first = iova >> 21;
++	uint64_t last = (iova + size + 0x1fffffULL - 1) >> 21;
++
++	for (uint64_t key = first; key <= last; key++) {
++		for (unsigned i = 0; i < dpuSmmu.l3_count; i++) {
++			if (dpuSmmu.l3[i].key == (uint32_t) key) {
++				uint64_t base = key << 21;
++				uint64_t lo = iova > base ? iova : base;
++				uint64_t hi = iova + size < base + 0x200000ULL ? iova + size : base + 0x200000ULL;
++				uint32_t leaf0 = (uint32_t) ((lo >> 12) & 0x1ffu);
++				uint32_t leaf1 = (uint32_t) (((hi - 1) >> 12) & 0x1ffu);
++
++				dpu_smmu_clean(dpuSmmu.l3[i].va + leaf0, (size_t) (leaf1 - leaf0 + 1) * 8u);
++				break;
++			}
++		}
++	}
++}
++
++static bool
++dpu_smmu_identity(uint64_t pa, uint64_t size)
++{
++	uint64_t slot0 = dpuSmmu.slot_iova[0];
++	uint64_t slot1 = dpuSmmu.slot_iova[1] + dpuSmmu.slot_size;
++
++	if (size == 0 || (pa & 0xfffu) != 0 || pa + size > 0x100000000ULL) {
++		return false;
++	}
++	if (pa < slot1 && slot0 < pa + size) {
++		return false;
++	}
++	return dpu_smmu_map_pages(pa, pa, (size + 0xfffu) & ~0xfffu, DPU_PTE_NORMAL_NC);
++}
++
++static void
++dpu_smmu_restore_boot(void)
++{
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_SCTLR, 0);
++	dpu_smmu_tlb_sync();
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TCR2, dpuSmmu.boot_tcr2);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TTBR0, dpuSmmu.boot_ttbr0);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TTBR0 + 4u, dpuSmmu.boot_ttbr0_hi);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TTBR1, dpuSmmu.boot_ttbr1);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TTBR1 + 4u, dpuSmmu.boot_ttbr1_hi);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TCR, dpuSmmu.boot_tcr);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_MAIR0, dpuSmmu.boot_mair0);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_MAIR1, dpuSmmu.boot_mair1);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_FSR, dpuSmmu.boot_fsr);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_SCTLR, dpuSmmu.boot_sctlr);
++}
++
++static void
++dpu_smmu_init(void)
++{
++	int match = -1;
++	uint32_t cb = 0;
++
++	if (dpuSmmu.enabled || gDpuScale == 0 || gDpuZeroCopy == 0 || !dpuScale.capable) {
++		return;
++	}
++	if (flip.pa[0] == 0 || flip.pa[1] == 0 || flip.bootPa == 0 || flip.bytes < 4096) {
++		return;
++	}
++	uint32_t queue = 1;
++	if (PE_parse_boot_argn("fb_queue", &queue, sizeof(queue)) && queue > 1) {
++		IOLog("MFSMMU: fb_queue=%u: zero-copy needs one swap in flight, off\n", queue);
++		return;
++	}
++	if (dpuSmmu.wait_lock == NULL) {
++		dpuSmmu.wait_lock = IOLockAlloc();
++		if (dpuSmmu.wait_lock == NULL) {
++			IOLog("MFSMMU: no lock for swap waiting, zero-copy off\n");
++			return;
++		}
++	}
++	dpuSmmu.mmio = ml_io_map_unmappable(DPU_SMMU_PHYS, DPU_SMMU_SIZE, VM_WIMG_IO);
++	if (dpuSmmu.mmio == 0) {
++		IOLog("MFSMMU: map %#lx failed, zero-copy off\n", (unsigned long) DPU_SMMU_PHYS);
++		return;
++	}
++	uint32_t scr0 = dpu_smmu_rd(0), idr0 = dpu_smmu_rd(0x20), idr1 = dpu_smmu_rd(0x24);
++
++	dpuSmmu.matches = idr0 & 0xffu;
++	dpuSmmu.contexts = idr1 & 0xffu;
++	dpuSmmu.page = (idr1 >> 31) ? 0x10000u : 0x1000u;
++	dpuSmmu.pages = 2u << ((idr1 >> 28) & 7u);
++	if (dpuSmmu.page != 0x1000 || dpuSmmu.pages != 128 || dpuSmmu.contexts == 0 || dpuSmmu.matches == 0) {
++		IOLog("MFSMMU: geometry scr %#x idr0 %#x idr1 %#x unsupported, zero-copy off\n", scr0, idr0, idr1);
++		return;
++	}
++	for (uint32_t i = 0; i < dpuSmmu.matches; i++) {
++		uint32_t smr = dpu_smmu_rd(DPU_SMMU_SMR(i));
++		if (!(smr & 0x80000000u)) {
++			continue;
++		}
++		uint32_t s2cr = dpu_smmu_rd(DPU_SMMU_S2CR(i));
++		if ((smr & 0x7fffu) == DPU_SMMU_SID && ((smr >> 16) & 0x7fffu) == DPU_SMMU_MASK &&
++		    ((s2cr >> 16) & 3u) == 0 && (s2cr & 0xffu) < dpuSmmu.contexts) {
++			match = (int) i;
++			cb = s2cr & 0xffu;
++			break;
++		}
++	}
++	if (match < 0) {
++		IOLog("MFSMMU: no display SMR (SID %#x mask %#x) in translate mode, zero-copy off\n", DPU_SMMU_SID,
++		    DPU_SMMU_MASK);
++		return;
++	}
++	dpuSmmu.cb = cb;
++	dpuSmmu.cb_off = (dpuSmmu.pages + cb) * dpuSmmu.page;
++	dpuSmmu.cbar = dpu_smmu_rd(dpuSmmu.page + 4u * cb);
++	dpuSmmu.cba2r = dpu_smmu_rd(dpuSmmu.page + 0x800u + 4u * cb);
++	if ((dpuSmmu.cbar & 0x30000u) != 0x10000u || (dpuSmmu.cba2r & 1u) == 0) {
++		IOLog("MFSMMU: CB %u CBAR %#x CBA2R %#x not stage-1 64-bit, zero-copy off\n", cb, dpuSmmu.cbar,
++		    dpuSmmu.cba2r);
++		return;
++	}
++	dpuSmmu.boot_sctlr = dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_SCTLR);
++	dpuSmmu.boot_tcr2 = dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_TCR2);
++	dpuSmmu.boot_ttbr0 = dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_TTBR0);
++	dpuSmmu.boot_ttbr0_hi = dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_TTBR0 + 4u);
++	dpuSmmu.boot_ttbr1 = dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_TTBR1);
++	dpuSmmu.boot_ttbr1_hi = dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_TTBR1 + 4u);
++	dpuSmmu.boot_tcr = dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_TCR);
++	dpuSmmu.boot_mair0 = dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_MAIR0);
++	dpuSmmu.boot_mair1 = dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_MAIR1);
++	dpuSmmu.boot_fsr = dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_FSR);
++	IOLog("MFSMMU: scr %#x idr0 %#x idr1 %#x SMR[%d] SID %#x mask %#x CB %u CBAR %#x CBA2R %#x boot SCTLR %#x FSR %#x\n",
++	    scr0, idr0, idr1, match, DPU_SMMU_SID, DPU_SMMU_MASK, cb, dpuSmmu.cbar, dpuSmmu.cba2r,
++	    dpuSmmu.boot_sctlr, dpuSmmu.boot_fsr);
++	dpuSmmu.slot_size = (flip.bytes + 0x1fffffULL) & ~0x1fffffULL;
++	if (dpuSmmu.slot_size < (16ULL << 20)) {
++		dpuSmmu.slot_size = 16ULL << 20;
++	}
++	if (dpuSmmu.slot_size > DPU_SMMU_MAX_SLOT) {
++		IOLog("MFSMMU: slot size %#llx too large, zero-copy off\n", (unsigned long long) dpuSmmu.slot_size);
++		return;
++	}
++	dpuSmmu.slot_iova[0] = DPU_SMMU_SLOT_IOVA;
++	dpuSmmu.slot_iova[1] = DPU_SMMU_SLOT_IOVA + dpuSmmu.slot_size;
++	if (kmem_alloc(kernel_map, &dpuSmmu.tables, (vm_size_t) DPU_SMMU_TABLE_PAGES * 4096u,
++	    (kma_flags_t) (KMA_KOBJECT | KMA_ZERO | KMA_DATA), VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		IOLog("MFSMMU: no table memory, zero-copy off\n");
++		return;
++	}
++	dpuSmmu.root_pa = kvtophys(dpuSmmu.tables);
++	if (dpuSmmu.root_pa == 0 || (dpuSmmu.root_pa & 0xfffu) != 0) {
++		IOLog("MFSMMU: table root %#llx bad, zero-copy off\n", (unsigned long long) dpuSmmu.root_pa);
++		return;
++	}
++	bool ok = true;
++	uint64_t id_size = (flip.bytes + 0xfffULL) & ~0xfffULL;
++
++	ok = ok && dpu_smmu_identity(flip.pa[0], id_size);
++	if (flip.pa[1] != flip.pa[0]) {
++		ok = ok && dpu_smmu_identity(flip.pa[1], id_size);
++	}
++	if (flip.bootPa != flip.pa[0] && flip.bootPa != flip.pa[1]) {
++		ok = ok && dpu_smmu_identity(flip.bootPa, id_size);
++	}
++	for (unsigned s = 0; s < 2 && ok; s++) {
++		for (uint64_t off = 0; off < dpuSmmu.slot_size; off += 0x200000ULL) {
++			ok = dpu_smmu_l3_for(dpuSmmu.slot_iova[s] + off, true) != NULL;
++			if (!ok) {
++				break;
++			}
++		}
++	}
++	if (!ok) {
++		IOLog("MFSMMU: page tables (%u pages) insufficient for identity + slots, zero-copy off\n",
++		    dpuSmmu.table_next);
++		return;
++	}
++	dpu_smmu_clean((const void *) dpuSmmu.tables, (size_t) dpuSmmu.table_next * 4096u);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_SCTLR, 0);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TCR2, DPU_CB_TCR2_VALUE);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TCR, DPU_CB_TCR_VALUE);
++	uint64_t ttbr0 = (dpuSmmu.root_pa & DPU_PTE_ADDR_MASK) | ((uint64_t) cb << 48);
++
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TTBR0, (uint32_t) ttbr0);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TTBR0 + 4u, (uint32_t) (ttbr0 >> 32));
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TTBR1, 0);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TTBR1 + 4u, 0);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_MAIR0, DPU_CB_MAIR0_VALUE);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_MAIR1, 0);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_FSR, DPU_CB_FSR_ALL);
++	bool synced = dpu_smmu_tlb_sync();
++
++	if (!synced) {
++		IOLog("MFSMMU: TLB sync before enable failed\n");
++		dpu_smmu_restore_boot();
++		return;
++	}
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_SCTLR, DPU_CB_SCTLR_VALUE);
++	uint32_t sctlr = dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_SCTLR);
++	uint32_t ttbr0_lo = dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_TTBR0);
++	uint32_t fsr = dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_FSR);
++
++	if ((sctlr & 1u) == 0 || ttbr0_lo != (uint32_t) ttbr0) {
++		IOLog("MFSMMU: CB %u enable rejected: SCTLR %#x TTBR0 %#x want %#x\n", cb, sctlr, ttbr0_lo,
++		    (uint32_t) ttbr0);
++		dpu_smmu_restore_boot();
++		return;
++	}
++	dpuSmmu.enabled = true;
++	IOLog("MFSMMU: zero-copy ready: CB %u SCTLR %#x TTBR0 %#llx tables %u pages, slots %#llx/%#llx size %#llx, identity %#llx %#llx %#llx, FSR %#x\n",
++	    cb, sctlr, (unsigned long long) ttbr0, dpuSmmu.table_next, (unsigned long long) dpuSmmu.slot_iova[0],
++	    (unsigned long long) dpuSmmu.slot_iova[1], (unsigned long long) dpuSmmu.slot_size,
++	    (unsigned long long) flip.pa[0], (unsigned long long) flip.pa[1], (unsigned long long) flip.bootPa, fsr);
++}
++
++static bool
++dpu_smmu_prepare(MiniIOSurface * s, int which, uint32_t sw, uint32_t sh, uint32_t stride)
++{
++	if (!dpuSmmu.enabled || which < 0 || which > 1 || s == NULL || s->client != NULL ||
++	    s->memory == NULL) {
++		return false;
++	}
++	if (sw != s->info.width || sh != s->info.height || stride != s->info.bytesPerRow ||
++	    stride < sw * 4u || (stride & 3u) != 0) {
++		return false;
++	}
++	uint64_t alloc = s->info.allocSize;
++	uint64_t offset = s->info.offset;
++
++	if (alloc == 0 || alloc > dpuSmmu.slot_size || offset + (uint64_t) sh * stride > alloc) {
++		return false;
++	}
++	IOByteCount seg_len = 0;
++	uint64_t pa = s->memory->getPhysicalSegment(PAGE_SIZE, &seg_len, kIOMemoryMapperNone);
++
++	if (pa == 0 || (pa & 0xfffu) != 0 || seg_len < alloc || (pa >> 36) != 0) {
++		dpuSmmu.fallbacks++;
++		if (!dpuSmmu.said_nocontig) {
++			dpuSmmu.said_nocontig = true;
++			IOLog("MFSMMU: surface %u pixels not physically contiguous (%#llx run %llu of %llu), zero-copy falls back\n",
++			    s->sid, (unsigned long long) pa, (unsigned long long) seg_len, (unsigned long long) alloc);
++		}
++		return false;
++	}
++	struct dpu_smmu_slot * sl = &dpuSmmu.slot[which];
++
++	if (sl->surf == s && sl->phys == pa && sl->size == alloc && sl->offset == (uint32_t) offset &&
++	    sl->stride == stride) {
++		sl->active = true;
++		dpuSmmu.frames++;
++		dpuSmmu.hits++;
++		if ((dpuSmmu.frames & 0x1ffu) == 1) {
++			IOLog("MFSMMU: zero-copy %llu frames (%llu maps, %llu hits, %llu fallbacks, %llu waits %llu us, %llu same, %llu to) surf %u slot %d iova %#llx\n",
++			    dpuSmmu.frames, dpuSmmu.maps, dpuSmmu.hits, dpuSmmu.fallbacks, dpuSmmu.waits,
++			    dpuSmmu.wait_us, dpuSmmu.wait_same, dpuSmmu.wait_timeouts, s->sid, which,
++			    (unsigned long long) (dpuSmmu.slot_iova[which] + offset));
++		}
++		return true;
++	}
++	s->retain();
++	if (!dpu_smmu_map_pages(dpuSmmu.slot_iova[which], pa, (alloc + 0xfffu) & ~0xfffu, DPU_PTE_NORMAL_WB)) {
++		s->release();
++		sl->active = false;
++		return false;
++	}
++	dpu_smmu_clean_slot(dpuSmmu.slot_iova[which], (alloc + 0xfffu) & ~0xfffu);
++	bool synced = dpu_smmu_tlb_sync();
++
++	if (!synced) {
++		IOLog("MFSMMU: TLB sync after mapping surface %u failed\n", s->sid);
++		s->release();
++		sl->active = false;
++		return false;
++	}
++	MiniIOSurface * old = sl->surf;
++
++	sl->surf = s;
++	sl->phys = pa;
++	sl->size = alloc;
++	sl->offset = (uint32_t) offset;
++	sl->stride = stride;
++	sl->active = true;
++	if (old != NULL) {
++		old->release();
++	}
++	dpuSmmu.maps++;
++	dpuSmmu.frames++;
++	if (dpuSmmu.frames == 1 || (dpuSmmu.frames & 0x1ffu) == 1) {
++		IOLog("MFSMMU: zero-copy %llu frames (%llu maps, %llu hits, %llu fallbacks, %llu waits %llu us, %llu same, %llu to) surf %u phys %#llx slot %d iova %#llx\n",
++		    dpuSmmu.frames, dpuSmmu.maps, dpuSmmu.hits, dpuSmmu.fallbacks, dpuSmmu.waits,
++		    dpuSmmu.wait_us, dpuSmmu.wait_same, dpuSmmu.wait_timeouts, s->sid, (unsigned long long) pa,
++		    which, (unsigned long long) (dpuSmmu.slot_iova[which] + offset));
++	}
++	if ((dpuSmmu.frames & 0x1ffu) == 0 && (dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_FSR) & DPU_CB_FSR_FAULT) != 0) {
++		dpuSmmu.faults++;
++		if (!dpuSmmu.said_fault) {
++			dpuSmmu.said_fault = true;
++			IOLog("MFSMMU: CB %u fault FSR %#x FAR %#llx FSYNR0 %#x global %#x\n", dpuSmmu.cb,
++			    dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_FSR),
++			    (unsigned long long) ((uint64_t) dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_FAR + 4u) << 32 |
++			    dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_FAR)),
++			    dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_FSYNR0), dpu_smmu_rd(DPU_SGFSR));
++		}
++	}
++	return true;
++}
++
++static void
++dpu_smmu_fallback(int which)
++{
++	if (!dpuSmmu.enabled || which < 0 || which > 1) {
++		return;
++	}
++	if (dpuSmmu.slot[which].active) {
++		dpuSmmu.slot[which].active = false;
++		dpuSmmu.fallbacks++;
++	}
++}
++
++static void
++dpu_smmu_pointed(int which)
++{
++	if (dpuSmmu.wait_lock == NULL) {
++		return;
++	}
++	MiniIOSurface * s = NULL;
++
++	if (which >= 0 && which <= 1 && dpuSmmu.slot[which].active) {
++		s = dpuSmmu.slot[which].surf;
++	}
++	IOLockLock(dpuSmmu.wait_lock);
++	dpuSmmu.pending = s;
++	IOLockUnlock(dpuSmmu.wait_lock);
++}
++
++static void
++dpu_smmu_latched(void)
++{
++	if (dpuSmmu.wait_lock == NULL) {
++		return;
++	}
++	IOLockLock(dpuSmmu.wait_lock);
++	dpuSmmu.scanning = dpuSmmu.pending;
++	dpuSmmu.pending = NULL;
++	dpuSmmu.wait_gen++;
++	IOLockWakeup(dpuSmmu.wait_lock, &dpuSmmu.wait_gen, true);
++	IOLockUnlock(dpuSmmu.wait_lock);
++}
++
++bool
++annibale_display_surface_busy(MiniIOSurface * s)
++{
++	bool busy = false;
++
++	if (s == NULL || dpuSmmu.wait_lock == NULL) {
++		return false;
++	}
++	IOLockLock(dpuSmmu.wait_lock);
++	busy = dpuSmmu.enabled && (dpuSmmu.scanning == s || dpuSmmu.pending == s);
++	IOLockUnlock(dpuSmmu.wait_lock);
++	return busy;
++}
++
++void
++annibale_display_wait_surface(MiniIOSurface * s)
++{
++	uint64_t began, now, ns;
++	bool waited = false;
++
++	if (s == NULL || dpuSmmu.wait_lock == NULL) {
++		return;
++	}
++	began = mach_absolute_time();
++	AbsoluteTime deadline;
++
++	clock_interval_to_deadline(40, kMillisecondScale, &deadline);
++	IOLockLock(dpuSmmu.wait_lock);
++	while (dpuSmmu.enabled && (dpuSmmu.scanning == s || dpuSmmu.pending == s)) {
++		wait_result_t wr;
++
++		waited = true;
++		wr = IOLockSleepDeadline(dpuSmmu.wait_lock, &dpuSmmu.wait_gen, deadline, THREAD_UNINT);
++		if (wr == THREAD_TIMED_OUT && dpuSmmu.enabled &&
++		    (dpuSmmu.scanning == s || dpuSmmu.pending == s)) {
++			dpuSmmu.wait_timeouts++;
++			break;
++		}
++	}
++	IOLockUnlock(dpuSmmu.wait_lock);
++	if (waited) {
++		now = mach_absolute_time();
++		absolutetime_to_nanoseconds(now - began, &ns);
++		IOLockLock(dpuSmmu.wait_lock);
++		dpuSmmu.waits++;
++		dpuSmmu.wait_us += ns / 1000;
++		IOLockUnlock(dpuSmmu.wait_lock);
++	}
++}
++
++static void
++dpu_smmu_stop_zero_copy(void)
++{
++	dpuSmmu.slot[0].active = false;
++	dpuSmmu.slot[1].active = false;
++}
++
++static uint32_t
++dpu_smmu_scan_addr(int which, unsigned p, uint64_t phys)
++{
++	if (dpuSmmu.enabled && which >= 0 && which <= 1 && dpuSmmu.slot[which].active) {
++		return (uint32_t) (dpuSmmu.slot_iova[which] + dpuSmmu.slot[which].offset + flip.offset[p]);
++	}
++	return (uint32_t) phys;
++}
++
++static void
++dpu_smmu_report_scanout(int which, uint64_t pa)
++{
++	if (dpuSmmu.enabled && which >= 0 && which <= 1 && dpuSmmu.slot[which].active &&
++	    dpuSmmu.slot[which].surf != NULL) {
++		dpu_scale_report_scanout(dpuSmmu.slot[which].phys + dpuSmmu.slot[which].offset);
++	} else {
++		dpu_scale_report_scanout(pa);
++	}
++}
++
++static const uint8_t *
++dpu_smmu_restore_source(int shown, const uint8_t * fallback)
++{
++	if (dpuSmmu.enabled && shown >= 0 && shown <= 1 && dpuSmmu.slot[shown].active &&
++	    dpuSmmu.slot[shown].surf != NULL) {
++		return dpuSmmu.slot[shown].surf->pixels();
++	}
++	return fallback;
++}
++
++static void
++dpu_smmu_quiesce(void)
++{
++	dpu_smmu_stop_zero_copy();
++	if (!dpuSmmu.enabled) {
++		return;
++	}
++	dpu_smmu_restore_boot();
++	if (dpuSmmu.wait_lock != NULL) {
++		IOLockLock(dpuSmmu.wait_lock);
++		dpuSmmu.enabled = false;
++		dpuSmmu.scanning = dpuSmmu.pending = NULL;
++		dpuSmmu.wait_gen++;
++		IOLockWakeup(dpuSmmu.wait_lock, &dpuSmmu.wait_gen, true);
++		IOLockUnlock(dpuSmmu.wait_lock);
++	} else {
++		dpuSmmu.enabled = false;
++	}
++	dpuSmmu.slot[0].surf = NULL;
++	dpuSmmu.slot[1].surf = NULL;
++	IOLog("MFSMMU: quiesced: %llu zero-copy frames (%llu maps, %llu hits, %llu fallbacks, %llu fault samples), CB %u back to SCTLR %#x\n",
++	    dpuSmmu.frames, dpuSmmu.maps, dpuSmmu.hits, dpuSmmu.fallbacks, dpuSmmu.faults, dpuSmmu.cb,
++	    dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_SCTLR));
++}

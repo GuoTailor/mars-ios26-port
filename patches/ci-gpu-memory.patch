@@ -1,0 +1,874 @@
+diff --git a/iokit/Kernel/AnnibaleGPU.cpp b/iokit/Kernel/AnnibaleGPU.cpp
+--- a/iokit/Kernel/AnnibaleGPU.cpp
++++ b/iokit/Kernel/AnnibaleGPU.cpp
+@@ -118,6 +118,11 @@
+ 	uint64_t size;
+ 	uint32_t flags, handle;
+ };
++struct annibale_gem_new {
++	struct msm_gem_new request;
++	uint64_t iova;
++};
++static_assert(sizeof(struct annibale_gem_new) == 24, "GEM_NEW with an address");
+ struct msm_gem_info {
+ 	uint32_t handle, info;
+ 	uint64_t value;
+@@ -243,6 +248,10 @@
+ 	uint32_t made_by_size[4];               /* ... how many of them under 64 KB, 1 MB, 8 MB, and larger */
+ 	uint64_t locking;                       /* ... and waiting for gGPULock to enter them */
+ 	uint64_t submitting, rooming;           /* time in submit() from its start, and in it waiting for room in the A830's queue */
++	uint32_t hit_by_size[4];                /* kept ones given again, in the size classes of made_by_size */
++	uint32_t miss_size, miss_flags;         /* a gemNew the pool had nothing the size of; the size there, the flags not */
++	uint32_t evict_entrycap, evict_bytecap; /* keep() drops: no free place of GPU_KEPT; over GPU_KEPT_BYTES */
++	uint32_t expire_drop;                   /* pool entries gemNew's scan let go for being kept GPU_KEPT_SECONDS */
+ } gGPUStat;
+ static uint32_t gGPUIrqsSeen;                   /* annibale_gpu_irqs() at the last statistics */
+ 
+@@ -518,6 +527,7 @@
+ 	uint32_t                        seed;           /* the surface's when it was last pushed out of the cache, */
+ 	uint64_t                        pushed;         /* ... and when that was */
+ 	bool                            seen;           /* by the program: mapped, and from then on written by it */
++	bool                            pooled;         /* came from gemNew() and is not shared memory */
+ 	uint32_t                        fence;          /* the last submission that names it (0: none has) */
+ };
+ 
+@@ -533,6 +543,7 @@
+ 	MiniIOSurface *                 surface;
+ 	uint64_t                        address, size;
+ 	uint32_t                        fence, flags;
++	bool                            pooled;
+ };
+ #define GPU_LEFT                256     /* given back while the GPU is busy: about a frame of an animation's worth */
+ 
+@@ -554,10 +565,12 @@
+ 	uint64_t                        address, size, since;
+ 	uint32_t                        flags;
+ };
+-#define GPU_KEPT                48
+-#define GPU_KEPT_BYTES          (160ull << 20)
+-#define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
+-#define GPU_KEEP_FROM           (256u << 10)    /* bytes: smaller ones are not worth it */
++#define GPU_KEPT_SMALL_TARGET   320             /* soft share when full: sizes under 64 KB are most gemNew requests */
++#define GPU_KEPT_MEDIUM_TARGET  128             /* 64 KB to 1 MB */
++#define GPU_KEPT_LARGE_TARGET   48              /* 1 MB to 8 MB */
++#define GPU_KEPT_HUGE_TARGET    16              /* 8 MB and up: few requests, but costly to make again */
++#define GPU_KEPT                (GPU_KEPT_SMALL_TARGET + GPU_KEPT_MEDIUM_TARGET + GPU_KEPT_LARGE_TARGET + GPU_KEPT_HUGE_TARGET)
++struct gpu_garbage;
+ static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
+ static TUNABLE(uint32_t, gGpuCmds, "gpu_cmds", 0);     /* boot-arg gpu_cmds=N: the first N submissions' command words */
+ static TUNABLE(uint32_t, gGpuMaxSubmits, "gpu_max_submits", 0);     /* boot-arg gpu_max_submits=N: a client gets N submissions, then nothing (a test) */
+@@ -579,17 +592,19 @@
+ 	uint32_t                fStrangers;             /* requests that named a buffer the client does not have */
+ 	struct gpu_left         fLeft[GPU_LEFT];
+ 	uint32_t                fLeftCount;
+-	struct gpu_kept         fKept[GPU_KEPT];
++	struct gpu_kept *       fKept;                  /* allocated with fBuffers: GPU_KEPT of them would not fit the object itself */
+ 	uint64_t                fKeptBytes;
+ 
+ 	struct gpu_buffer * buffer(uint32_t handle);
+ 	uint32_t lastUse(uint32_t handle);
+ 	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle);
+-	void freeBuffer(struct gpu_buffer * b);
+-	bool keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags);
+-	bool dropKept(struct gpu_kept * k);
+-	void reap(void);
+-	IOReturn gemNew(struct msm_gem_new * request);
++	void freeBuffer(struct gpu_buffer * b, struct gpu_garbage * garbage = NULL);
++	bool keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags,
++	    struct gpu_garbage * garbage = NULL);
++	bool dropKept(struct gpu_kept * k, struct gpu_garbage * garbage = NULL);
++	void reap(struct gpu_garbage * garbage = NULL, uint32_t budget = 0);
++	IOReturn gemClose(uint32_t handle);
++	IOReturn gemNew(struct msm_gem_new * request, uint64_t * iova);
+ 	IOReturn surfaceBuffer(struct annibale_surface * request);
+ 	IOReturn memoryBuffer(struct annibale_memory * request);
+ 	IOReturn gemInfo(struct msm_gem_info * request);
+@@ -630,56 +645,20 @@
+ 		return false;
+ 	}
+ 	fBuffers = IONewZero(struct gpu_buffer, GPU_BUFFERS);
+-	return fBuffers != NULL;
++	if (fBuffers == NULL) {
++		return false;
++	}
++	fKept = IONewZero(struct gpu_kept, GPU_KEPT);
++	if (fKept == NULL) {
++		IODelete(fBuffers, struct gpu_buffer, GPU_BUFFERS);
++		fBuffers = NULL;
++		return false;
++	}
++	return true;
+ }
+ 
+ #include "AnnibaleGPUMemory.inc"
+ 
+-IOReturn
+-AnnibaleGPUUserClient::gemInfo(struct msm_gem_info * request)
+-{
+-	struct gpu_buffer * b;
+-	IOReturn ret = kIOReturnSuccess;
+-
+-	IOLockLock(gGPULock);
+-	b = buffer(request->handle);
+-	if (b == NULL) {
+-		ret = kIOReturnBadArgument;
+-	} else if (request->info == MSM_INFO_GET_OFFSET) {
+-		request->value = (uint64_t) request->handle << 32;      /* nobody maps by it here */
+-	} else if (request->info == MSM_INFO_GET_IOVA) {
+-		/*
+-		 * The address the buffer was given when it was made, and the buffer's until it is
+-		 * given back. Nothing here ever moves a live buffer, so a caller may ask once and
+-		 * keep the answer -- which is what freedreno does (fd_bo_init_common).
+-		 */
+-		request->value = b->address;
+-	} else if (request->info == MSM_INFO_SET_IOVA) {
+-		/*
+-		 * Where a buffer goes is not the program's to choose here: every client is in the
+-		 * one SMMU context 0, so an address one program picked would be a place in every
+-		 * other program's space as well. Linux draws the line in the same place for the
+-		 * two parameters that describe a space -- VA_START and VA_SIZE are refused unless
+-		 * the client has page tables of its own (adreno_gpu.c, adreno_get_param) -- and
+-		 * placing a buffer is the stronger request of the two. Said once, by name, rather
+-		 * than returned as a bare code nobody can look up.
+-		 */
+-		if (!gGPUSaidSetIova) {
+-			gGPUSaidSetIova = true;
+-			IOLog("AnnibaleGPU: a program asked to place buffer %u at %#llx itself: refused. There is one "
+-			    "page table here for every client, so addresses are the kernel's to give and "
+-			    "MSM_INFO_GET_IOVA is how to learn them\n", request->handle, request->value);
+-		}
+-		ret = kIOReturnUnsupported;
+-	} else if (request->info == MSM_INFO_GET_FLAGS) {
+-		request->value = b->flags;
+-	} else if (request->info != MSM_INFO_SET_NAME) {            /* a name for somebody's debugger: not kept */
+-		ret = kIOReturnUnsupported;
+-	}
+-	IOLockUnlock(gGPULock);
+-	return ret;
+-}
+-
+ #include "AnnibaleGPUSubmit.inc"
+ 
+ /* Pixels of the caller's (32 bits each, blue first) copied to the panel: for a test to show what it has drawn. */
+@@ -755,7 +734,7 @@
+ 
+ 	union {
+ 		struct msm_param param;
+-		struct msm_gem_new gemNew;
++		struct annibale_gem_new gemNew;
+ 		struct msm_gem_info gemInfo;
+ 		struct msm_gem_cpu_prep cpuPrep;
+ 		struct msm_gem_submit submit;
+@@ -770,7 +749,6 @@
+ 		struct annibale_worked worked;
+ 	} r;
+ 	size_t size = args->structureInputSize;
+-	struct gpu_buffer * b;
+ 	IOReturn ret = kIOReturnSuccess;
+ 	uint64_t zero = 0, patience, waitBegan;
+ 	uint32_t fence;
+@@ -794,12 +772,9 @@
+ 		}
+ 		return kIOReturnBadArgument;
+ 	}
+-	if (selector != kAnnibaleShow) {
+-		if (gGPULock == NULL) return kIOReturnNotReady;
+-		IOLockLock(gGPULock);
+-		bool available = !gGPUReported && annibale_gpu_ready();
+-		IOLockUnlock(gGPULock);
+-		if (!available) return kIOReturnNotReady;
++	if (selector != kAnnibaleShow &&
++	    (gGPULock == NULL || __atomic_load_n(&gGPUReported, __ATOMIC_RELAXED) || !annibale_gpu_ready())) {
++		return kIOReturnNotReady;
+ 	}
+ 	bzero(&r, sizeof(r));
+ 	memcpy(&r, args->structureInput, size);
+@@ -835,7 +810,7 @@
+ 	case kMsmSubmitQueueClose:
+ 		break;
+ 	case kMsmGemNew:
+-		ret = gemNew(&r.gemNew);
++		ret = gemNew(&r.gemNew.request, size == sizeof(r.gemNew) ? &r.gemNew.iova : NULL);
+ 		break;
+ 	case kMsmGemInfo:
+ 		ret = gemInfo(&r.gemInfo);
+@@ -895,15 +870,7 @@
+ 		}
+ 		break;
+ 	case kDrmGemClose:
+-		IOLockLock(gGPULock);
+-		b = buffer(r.close.handle);
+-		if (b == NULL) {
+-			ret = kIOReturnBadArgument;
+-		} else {
+-			freeBuffer(b);
+-			reap();
+-		}
+-		IOLockUnlock(gGPULock);
++		ret = gemClose(r.close.handle);
+ 		break;
+ 	case kAnnibaleGPUWorked:
+ 		if (annibale_platform_is_annibale()) {
+diff --git a/iokit/Kernel/AnnibaleGPUMemory.inc b/iokit/Kernel/AnnibaleGPUMemory.inc
+--- a/iokit/Kernel/AnnibaleGPUMemory.inc
++++ b/iokit/Kernel/AnnibaleGPUMemory.inc
+@@ -1,3 +1,62 @@
++#define GPU_GARBAGE_CAP         32
++#define GPU_REAP_SUBMIT_BUDGET  16
++#define GPU_REAP_CLOSE_BUDGET   16
++#define GPU_KEEP_EVICT_MAX      16
++#define GPU_EXPIRE_BUDGET       16
++
++/*
++ * Detached backing descriptors and surfaces whose GPU SMMU mappings are already unmapped and
++ * invalidated: released outside gGPULock so VM page teardown never stalls concurrent callers.
++ */
++struct gpu_garbage {
++	IOMemoryDescriptor *    memory[GPU_GARBAGE_CAP];
++	MiniIOSurface *         surface[GPU_GARBAGE_CAP];
++	uint32_t                memory_count;
++	uint32_t                surface_count;
++};
++
++static void
++gpuGarbageReleaseMemory(struct gpu_garbage * garbage, IOMemoryDescriptor * memory)
++{
++	if (memory == NULL) {
++		return;
++	}
++	if (garbage != NULL && garbage->memory_count < GPU_GARBAGE_CAP) {
++		garbage->memory[garbage->memory_count++] = memory;
++		return;
++	}
++	memory->release();
++}
++
++static void
++gpuGarbageDropSurface(struct gpu_garbage * garbage, MiniIOSurface * surface)
++{
++	if (surface == NULL) {
++		return;
++	}
++	if (garbage != NULL && garbage->surface_count < GPU_GARBAGE_CAP) {
++		garbage->surface[garbage->surface_count++] = surface;
++		return;
++	}
++	MiniIOSurfaceDrop(surface);
++}
++
++static void
++gpuGarbageFlush(struct gpu_garbage * garbage)
++{
++	if (garbage == NULL) {
++		return;
++	}
++	for (uint32_t i = 0; i < garbage->memory_count; i++) {
++		garbage->memory[i]->release();
++	}
++	garbage->memory_count = 0;
++	for (uint32_t i = 0; i < garbage->surface_count; i++) {
++		MiniIOSurfaceDrop(garbage->surface[i]);
++	}
++	garbage->surface_count = 0;
++}
++
+ /* The descriptor and IOVA remain owned until unmap and TLB invalidation succeed.
+  * A failed backend may still DMA into any submitted buffer, even with no returned fence. */
+ static bool
+@@ -20,13 +79,29 @@
+  * retains its existing record.
+  */
+ void
+-AnnibaleGPUUserClient::freeBuffer(struct gpu_buffer * b)
++AnnibaleGPUUserClient::freeBuffer(struct gpu_buffer * b, struct gpu_garbage * garbage)
+ {
+ 	uint32_t last = annibale_gpu_ready() ? annibale_gpu_last() : 0;
+ 	bool busy = gGPUReported || !annibale_gpu_ready() || (last != 0 && !annibale_gpu_done(last));
+ 
+ 	if (busy && fLeftCount == GPU_LEFT && !gGPUReported && annibale_gpu_ready()) {
+-		busy = !gpuWait(last, 1000);            /* (nowhere to keep it: this one is waited for) */
++		reap(garbage, GPU_REAP_CLOSE_BUDGET);
++	}
++	/*
++	 * Nowhere to keep it: wait until `last` retires. One of the camera's still-image passes runs
++	 * for seconds, so a wait that runs out here is tried again; gpuWait() reports a core whose
++	 * retired timestamp stood still for GPU_STALL_MS and closes submissions, which ends this loop.
++	 * The wait lets go of the lock, so a reap() meanwhile may make room.
++	 */
++	if (busy && fLeftCount == GPU_LEFT && !gGPUReported && annibale_gpu_ready()) {
++		uint64_t began = mach_absolute_time(), ns;
++
++		do {
++			busy = !gpuWait(last, GPU_PATIENCE_MS);
++		} while (busy && fLeftCount == GPU_LEFT && !gGPUReported && annibale_gpu_ready());
++		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
++		IOLog("AnnibaleGPU: %u buffers given back wait for the GPU; one more waited %llu ms for submission %u: %s\n",
++		    GPU_LEFT, ns / NSEC_PER_MSEC, last, busy ? "not done" : "done");
+ 	}
+ 	if (busy && fLeftCount < GPU_LEFT) {
+ 		struct gpu_left * left = &fLeft[fLeftCount++];
+@@ -37,57 +112,85 @@
+ 		left->size = b->size;
+ 		left->fence = last;
+ 		left->flags = b->flags;
++		left->pooled = b->pooled;
+ 	} else {
+-		if (!busy && b->surface == NULL && keep(b->memory, b->kernel, b->address, b->size, b->flags)) {
++		if (!busy && b->surface == NULL && b->pooled &&
++		    keep(b->memory, b->kernel, b->address, b->size, b->flags, garbage)) {
+ 			b->memory = NULL;
+ 		} else if (busy || !gpuReleaseMapping(b->address, b->size)) {
+ 			gGPUReported = true;
+ 			IOLog("AnnibaleGPU: retaining %llu bytes until reset after unconfirmed completion or unmap\n", b->size);
+ 			return;
+ 		}
+-		if (b->memory != NULL) {
+-			b->memory->release();
+-		}
+-		if (b->surface != NULL) {
+-			MiniIOSurfaceDrop(b->surface);
+-		}
++		gpuGarbageReleaseMemory(garbage, b->memory);
++		gpuGarbageDropSurface(garbage, b->surface);
+ 	}
+-	b->memory = NULL;
+ 	b->surface = NULL;
++	b->pooled = false;
++	__atomic_store_n(&b->memory, NULL, __ATOMIC_RELEASE);
+ 	fBufferCount--;
+ 	fBufferBytes -= b->size;
+ }
+ 
+-/* The buffers that were given back early and that the GPU is done with now: freed. With the lock held. */
++/*
++ * Reap retired buffers from fLeft under gGPULock, bounding per-call work when `budget` is non-zero
++ * and deferring memory/surface teardown into `garbage` so callers release pages outside gGPULock.
++ */
+ void
+-AnnibaleGPUUserClient::reap(void)
++AnnibaleGPUUserClient::reap(struct gpu_garbage * garbage, uint32_t budget)
+ {
++	uint32_t reaped = 0;
++
+ 	for (uint32_t i = 0; i < fLeftCount;) {
+ 		struct gpu_left * left = &fLeft[i];
+ 
++		if (budget != 0 && (reaped >= budget || (garbage != NULL &&
++		    (garbage->memory_count >= budget || garbage->surface_count >= budget)))) {
++			break;
++		}
+ 		if (gGPUReported || !annibale_gpu_ready() || !annibale_gpu_done(left->fence)) {
+ 			i++;
+ 			continue;
+ 		}
+-		if (left->surface == NULL && keep(left->memory, NULL, left->address, left->size, left->flags)) {
++		if (left->surface == NULL && left->pooled &&
++		    keep(left->memory, NULL, left->address, left->size, left->flags, garbage)) {
+ 			left->memory = NULL;
+ 		} else if (!gpuReleaseMapping(left->address, left->size)) {
+ 			i++;
+ 			continue;
+ 		}
+-		if (left->memory != NULL) {
+-			left->memory->release();
+-		}
+-		if (left->surface != NULL) {
+-			MiniIOSurfaceDrop(left->surface);
+-		}
++		gpuGarbageReleaseMemory(garbage, left->memory);
++		gpuGarbageDropSurface(garbage, left->surface);
+ 		*left = fLeft[--fLeftCount];
++		reaped++;
++	}
++}
++
++IOReturn
++AnnibaleGPUUserClient::gemClose(uint32_t handle)
++{
++	struct gpu_garbage garbage = {};
++	struct gpu_buffer * b;
++	IOReturn ret = kIOReturnSuccess;
++
++	IOLockLock(gGPULock);
++	b = buffer(handle);
++	if (b == NULL) {
++		ret = kIOReturnBadArgument;
++	} else {
++		freeBuffer(b, &garbage);
++		reap(&garbage, GPU_REAP_CLOSE_BUDGET);
+ 	}
++	IOLockUnlock(gGPULock);
++	gpuGarbageFlush(&garbage);
++	return ret;
+ }
+ 
+ IOReturn
+ AnnibaleGPUUserClient::clientClose(void)
+ {
++	struct gpu_garbage garbage = {};
++
+ 	if (fBuffers != NULL) {
+ 		IOLockLock(gGPULock);
+ 		/* what the client had the GPU do last may still be going on, in these buffers */
+@@ -96,17 +199,18 @@
+ 		}
+ 		for (uint32_t i = 0; i < GPU_BUFFERS; i++) {
+ 			if (fBuffers[i].memory != NULL) {
+-				freeBuffer(&fBuffers[i]);
++				freeBuffer(&fBuffers[i], &garbage);
+ 			}
+ 		}
+-		reap();
++		reap(&garbage, 0);
+ 		for (uint32_t i = 0; i < GPU_KEPT; i++) {
+-			dropKept(&fKept[i]);
++			dropKept(&fKept[i], &garbage);
+ 		}
+ 		if (fLeftCount != 0) {
+ 			IOLog("AnnibaleGPU: the GPU is not done with %u buffers of a program that is gone: they stay its own\n", fLeftCount);
+ 		}
+ 		IOLockUnlock(gGPULock);
++		gpuGarbageFlush(&garbage);
+ 	}
+ 	if (!isInactive()) {
+ 		terminate();
+@@ -117,6 +221,10 @@
+ void
+ AnnibaleGPUUserClient::free(void)
+ {
++	if (fKept != NULL) {
++		IODelete(fKept, struct gpu_kept, GPU_KEPT);
++		fKept = NULL;
++	}
+ 	if (fBuffers != NULL) {
+ 		IODelete(fBuffers, struct gpu_buffer, GPU_BUFFERS);
+ 		fBuffers = NULL;
+@@ -162,8 +270,74 @@
+ }
+ 
+ /*
++ * What a buffer of this client's is, without the GPU lock (batch 8). Everything asked here is
++ * fixed when the buffer is made and never written again while it lives (address, flags), or is
++ * no state at all (offset, name), so the only thing the read can catch mid-write is the making
++ * itself. Against that, every path that fills a slot writes the memory reference last and with
++ * release ordering, and the read of it here is acquire: a slot either reads as empty or with
++ * every field of its making visible, never half of it. Two residues, both accepted:
++ *
++ * - A close that races the query can read as the old buffer still there (fine: the answer is
++ *   right about the buffer as it was) or, if the slot has since been given out again, as the
++ *   new one. The lock never made that race meaningful either -- it only picked one order --
++ *   and a program that closes a buffer while asking about it gets nothing useful in any order.
++ * - The "not there" note buffer() writes (and its fStrangers count) is a write of shared
++ *   state, so it is not repeated here; a bad handle is still a bad argument, only silent.
++ *
++ * MSM_INFO_SET_IOVA's once-a-run note writes gGPUSaidSetIova, one boolean everyone writes the
++ * same value into: the worst a race does is print the refusal twice.
++ */
++IOReturn
++AnnibaleGPUUserClient::gemInfo(struct msm_gem_info * request)
++{
++	struct gpu_buffer * b;
++	IOReturn ret = kIOReturnSuccess;
++
++	if (request->handle == 0 || request->handle > GPU_BUFFERS) {
++		return kIOReturnBadArgument;
++	}
++	b = &fBuffers[request->handle - 1];
++	if (__atomic_load_n(&b->memory, __ATOMIC_ACQUIRE) == NULL) {
++		return kIOReturnBadArgument;
++	}
++	if (request->info == MSM_INFO_GET_OFFSET) {
++		request->value = (uint64_t) request->handle << 32;      /* nobody maps by it here */
++	} else if (request->info == MSM_INFO_GET_IOVA) {
++		/*
++		 * The address the buffer was given when it was made, and the buffer's until it is
++		 * given back. Nothing here ever moves a live buffer, so a caller may ask once and
++		 * keep the answer -- which is what freedreno does (fd_bo_init_common).
++		 */
++		request->value = b->address;
++	} else if (request->info == MSM_INFO_SET_IOVA) {
++		/*
++		 * Where a buffer goes is not the program's to choose here: every client is in the
++		 * one SMMU context 0, so an address one program picked would be a place in every
++		 * other program's space as well. Linux draws the line in the same place for the
++		 * two parameters that describe a space -- VA_START and VA_SIZE are refused unless
++		 * the client has page tables of its own (adreno_gpu.c, adreno_get_param) -- and
++		 * placing a buffer is the stronger request of the two. Said once, by name, rather
++		 * than returned as a bare code nobody can look up.
++		 */
++		if (!gGPUSaidSetIova) {
++			gGPUSaidSetIova = true;
++			IOLog("AnnibaleGPU: a program asked to place buffer %u at %#llx itself: refused. There is one "
++			    "page table here for every client, so addresses are the kernel's to give and "
++			    "MSM_INFO_GET_IOVA is how to learn them\n", request->handle, request->value);
++		}
++		ret = kIOReturnUnsupported;
++	} else if (request->info == MSM_INFO_GET_FLAGS) {
++		request->value = b->flags;
++	} else if (request->info != MSM_INFO_SET_NAME) {            /* a name for somebody's debugger: not kept */
++		ret = kIOReturnUnsupported;
++	}
++	return ret;
++}
++
++/*
+  * A handle and addresses of the GPU's for `size` bytes of a memory descriptor, from byte `from`
+- * of it on (wired memory; both in whole pages). With the lock held; NULL: allocation or mapping failed.
++ * of it on (wired memory; both in whole pages). With the lock held; NULL: allocation or mapping
++ * failed.
+  */
+ struct gpu_buffer *
+ AnnibaleGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle)
+@@ -205,22 +379,30 @@
+ 		if (!gpuReleaseMapping(b->address, size)) {
+ 			/* The caller releases its reference on failure; this record retains the backing pages. */
+ 			memory->retain();
+-			b->memory = memory;
++			b->kernel = NULL;
+ 			b->surface = NULL;
+ 			b->size = size;
+ 			b->flags = flags;
++			b->seed = 0;
++			b->pushed = 0;
++			b->seen = false;
++			b->pooled = false;
+ 			b->fence = 0;
++			/* the memory reference is the slot's validity, published last for gemInfo's lock-free read */
++			__atomic_store_n(&b->memory, memory, __ATOMIC_RELEASE);
+ 			fBufferCount++;
+ 			fBufferBytes += size;
+ 		}
+ 		IOLog("AnnibaleGPU: a buffer of %llu bytes cannot be entered into the GPU's address space\n", size);
+ 		return NULL;
+ 	}
++	b->kernel = NULL;
+ 	b->size = size;
+ 	b->flags = flags;
+ 	b->seed = 0;
+ 	b->pushed = 0;
+ 	b->seen = false;
++	b->pooled = false;
+ 	b->fence = 0;
+ 	b->surface = NULL;
+ 	fBufferCount++;
+@@ -230,7 +412,7 @@
+ 
+ /* With the lock held. */
+ bool
+-AnnibaleGPUUserClient::dropKept(struct gpu_kept * k)
++AnnibaleGPUUserClient::dropKept(struct gpu_kept * k, struct gpu_garbage * garbage)
+ {
+ 	if (k->memory == NULL) {
+ 		return true;
+@@ -238,39 +420,98 @@
+ 	if (!gpuReleaseMapping(k->address, k->size)) {
+ 		return false;
+ 	}
+-	k->memory->release();
++	gpuGarbageReleaseMemory(garbage, k->memory);
+ 	k->memory = NULL;
+ 	fKeptBytes -= k->size;
+ 	return true;
+ }
+ 
+-/* With the lock held, the GPU done with the buffer: kept if it is worth it (those kept longest make way). */
++#define GPU_KEPT_BYTES          (256ull << 20)
++#define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
++#define GPU_BUCKET_TO           (256u << 10)    /* smaller sizes are made in power-of-two buckets, this one and up exact */
++
++/* The size classes of GPU_KEPT_SMALL/MEDIUM/LARGE/HUGE_TARGET and of the statistics' size counters. */
++static uint32_t
++gpuKeptClass(uint64_t size)
++{
++	return size < (64u << 10) ? 0 : size < (1u << 20) ? 1 : size < (8u << 20) ? 2 : 3;
++}
++static const uint32_t gGPUKeptTarget[4] = {
++	GPU_KEPT_SMALL_TARGET, GPU_KEPT_MEDIUM_TARGET, GPU_KEPT_LARGE_TARGET, GPU_KEPT_HUGE_TARGET
++};
++
++/* With the lock held, the GPU done with the buffer: kept if it is worth it. */
+ bool
+-AnnibaleGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags)
++AnnibaleGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags,
++    struct gpu_garbage * garbage)
+ {
+ 	struct gpu_kept * place = NULL;
+ 
+-	if (gGPUKeep == 0 || size < GPU_KEEP_FROM || size > GPU_KEPT_BYTES / 4 || memory == NULL ||
++	if (gGPUKeep == 0 || size > GPU_KEPT_BYTES / 4 || memory == NULL ||
+ 	    (kernel == NULL && OSDynamicCast(IOBufferMemoryDescriptor, memory) == NULL)) {
+ 		return false;
+ 	}
+-	for (;;) {
++	for (uint32_t evicts = 0;; evicts++) {
+ 		struct gpu_kept * oldest = NULL;
++		struct gpu_kept * oldest_by_class[4] = { NULL, NULL, NULL, NULL };
++		uint32_t count[4] = { 0, 0, 0, 0 };
+ 
+ 		place = NULL;
+ 		for (uint32_t i = 0; i < GPU_KEPT; i++) {
+ 			if (fKept[i].memory == NULL) {
+ 				place = place != NULL ? place : &fKept[i];
+-			} else if (oldest == NULL || fKept[i].since < oldest->since) {
++				continue;
++			}
++			if (oldest == NULL || fKept[i].since < oldest->since) {
+ 				oldest = &fKept[i];
+ 			}
++			uint32_t keptClass = gpuKeptClass(fKept[i].size);
++
++			count[keptClass]++;
++			if (oldest_by_class[keptClass] == NULL || fKept[i].since < oldest_by_class[keptClass]->since) {
++				oldest_by_class[keptClass] = &fKept[i];
++			}
+ 		}
+ 		if (place != NULL && fKeptBytes + size <= GPU_KEPT_BYTES) {
+ 			break;
+ 		}
+-		if (!dropKept(oldest)) {
++		if (garbage != NULL && evicts >= GPU_KEEP_EVICT_MAX) {
++			return false;
++		}
++		struct gpu_kept * victim = NULL;
++
++		/*
++		 * Entry slots are shared in soft proportions when full, and byte-cap pressure protects
++		 * class 3 (>= 8 MiB) from being flushed to zero by smaller allocations. First evict the
++		 * oldest entry from any class above its soft target; if every class is within target,
++		 * entry-cap pressure evicts from the new entry's class and byte-cap pressure for < 8 MiB
++		 * entries restricts eviction to classes 0..2 before falling back to global oldest.
++		 */
++		for (uint32_t keptClass = 0; keptClass < 4; keptClass++) {
++			if (count[keptClass] > gGPUKeptTarget[keptClass] && oldest_by_class[keptClass] != NULL &&
++			    (victim == NULL || oldest_by_class[keptClass]->since < victim->since)) {
++				victim = oldest_by_class[keptClass];
++			}
++		}
++		if (victim == NULL) {
++			if (place == NULL) {
++				victim = oldest_by_class[gpuKeptClass(size)];
++			} else if (gpuKeptClass(size) < 3) {
++				for (uint32_t keptClass = 0; keptClass < 3; keptClass++) {
++					if (oldest_by_class[keptClass] != NULL &&
++					    (victim == NULL || oldest_by_class[keptClass]->since < victim->since)) {
++						victim = oldest_by_class[keptClass];
++					}
++				}
++			}
++		}
++		victim = victim != NULL ? victim : oldest;
++		if (!dropKept(victim, garbage)) {
+ 			return false;
+ 		}
++		/* no free place: the entry cap is what makes room; a free place and the bytes over: the byte cap */
++		gGPUStat.evict_entrycap += place == NULL;
++		gGPUStat.evict_bytecap += place != NULL;
+ 	}
+ 	place->memory = memory;
+ 	place->kernel = kernel != NULL ? kernel : (uint8_t *) OSDynamicCast(IOBufferMemoryDescriptor, memory)->getBytesNoCopy();
+@@ -283,7 +524,7 @@
+ }
+ 
+ IOReturn
+-AnnibaleGPUUserClient::gemNew(struct msm_gem_new * request)
++AnnibaleGPUUserClient::gemNew(struct msm_gem_new * request, uint64_t * iova)
+ {
+ 	uint64_t size = round_page_64(request->size), began = mach_absolute_time();
+ 	struct gpu_buffer * b;
+@@ -292,7 +533,32 @@
+ 	if (size == 0 || size > GPU_BUFFER_MAX) {
+ 		return kIOReturnBadArgument;
+ 	}
+-	/* one kept of this size and kind, if there is one (the one kept last: likeliest still in the caches' way) */
++	/*
++	 * Small sizes in power-of-two buckets, so that near sizes share one kept buffer: an icon's
++	 * texture of 15 pages and another of 10 are both 64 KB here, where exact sizes would sit in
++	 * the pool side by side, each waiting for its own repetition. The program is never told a
++	 * size -- nothing in the interface hands it back -- so only the making and the matching see
++	 * the bucket, and the spare pages are mapped and unused, as a quarter-larger kept buffer's
++	 * always were. Sizes of GPU_BUCKET_TO and more are left as asked.
++	 */
++	if (size < GPU_BUCKET_TO) {
++		uint64_t bucket = PAGE_SIZE;
++
++		while (bucket < size) {
++			bucket <<= 1;
++		}
++		size = bucket;
++	}
++	/*
++	 * One kept of this kind and of this size or up to a quarter larger, if there is one: the smallest,
++	 * and of those the one kept last (likeliest still in the caches' way). CoreAnimation's blur
++	 * targets change size from frame to frame of an animation, and with exact sizes only the 160 MB
++	 * kept were given again in none of most 30 s windows of kernel-12377-idle1-w1's gestures while
++	 * backboardd made 218 buffers of 8 MB or more. The program sees the size it asked for; the rest
++	 * is mapped and unused.
++	 */
++	struct gpu_garbage garbage = {};
++
+ 	IOLockLock(gGPULock);
+ 	if (gGPUReported || !annibale_gpu_ready()) {
+ 		IOLockUnlock(gGPULock);
+@@ -302,37 +568,58 @@
+ 	uint64_t old;
+ 
+ 	nanoseconds_to_absolutetime(GPU_KEPT_SECONDS * NSEC_PER_SEC, &old);
++	bool size_seen = false;         /* the pool has an entry of the size asked, whatever its flags: a miss is for the flags */
++	uint32_t expired = 0;
++
+ 	for (uint32_t i = 0; i < GPU_KEPT; i++) {
+ 		struct gpu_kept * k = &fKept[i];
+ 
+-		if (k->memory != NULL && began - k->since > old && !dropKept(k)) {
+-			IOLockUnlock(gGPULock);
+-			return kIOReturnNotReady;
++		if (k->memory != NULL && began - k->since > old && expired < GPU_EXPIRE_BUDGET) {
++			if (!dropKept(k, &garbage)) {
++				IOLockUnlock(gGPULock);
++				gpuGarbageFlush(&garbage);
++				return kIOReturnNotReady;
++			}
++			gGPUStat.expire_drop++;
++			expired++;
+ 		}
+ 
+-		if (k->memory != NULL && k->size == size && k->flags == request->flags && (found == NULL || k->since > found->since)) {
+-			found = k;
++		if (k->memory != NULL && k->size >= size && k->size - size <= size / 4) {
++			size_seen = true;
++			if (k->flags == request->flags &&
++			    (found == NULL || k->size < found->size || (k->size == found->size && k->since > found->since))) {
++				found = k;
++			}
+ 		}
+ 	}
++	if (found == NULL) {
++		gGPUStat.miss_size += !size_seen;
++		gGPUStat.miss_flags += size_seen;
++	}
+ 	for (uint32_t n = 0; found != NULL && n < GPU_BUFFERS; n++) {
+ 		uint32_t h = (fNextBuffer + n) % GPU_BUFFERS;
+ 
+ 		if (fBuffers[h].memory == NULL) {
+ 			b = &fBuffers[h];
+ 			bzero(b, sizeof(*b));
+-			b->memory = found->memory;
+ 			b->kernel = found->kernel;
+ 			b->address = found->address;
+ 			b->size = found->size;
+ 			b->flags = found->flags;
++			b->pooled = true;
++			/* the memory reference is the slot's validity, published last for gemInfo's lock-free read */
++			__atomic_store_n(&b->memory, found->memory, __ATOMIC_RELEASE);
+ 			fNextBuffer = h + 1;
+ 			fBufferCount++;
+-			fBufferBytes += size;
++			fBufferBytes += found->size;
+ 			request->handle = h + 1;
++			if (iova) *iova = b->address;
+ 			found->memory = NULL;
+-			fKeptBytes -= size;
++			fKeptBytes -= found->size;
+ 			gGPUStat.given_again++;
++			gGPUStat.hit_by_size[gpuKeptClass(b->size)]++;
+ 			IOLockUnlock(gGPULock);
++			gpuGarbageFlush(&garbage);
+ 			if (gGPUKeep == 2) {
+ 				bzero(b->kernel, (size_t) b->size);
+ 			}
+@@ -340,6 +627,7 @@
+ 		}
+ 	}
+ 	IOLockUnlock(gGPULock);
++	gpuGarbageFlush(&garbage);
+ 	/* (the memory comes zeroed, and making it write-combined pushes the zeroes out of the cache) */
+ 	memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared |
+ 	    (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
+@@ -357,12 +645,15 @@
+ 	gGPUStat.locking += mach_absolute_time() - allocated;
+ 	b = newBuffer(memory, 0, size, request->flags, &request->handle);
+ 	if (b != NULL) {
+-		b->memory = memory;
+ 		b->kernel = (uint8_t *) memory->getBytesNoCopy();
++		b->pooled = true;
++		if (iova) *iova = b->address;
+ 		gGPUStat.made++;
+ 		gGPUStat.making += mach_absolute_time() - began;
+ 		gGPUStat.allocating += allocated - began;
+-		gGPUStat.made_by_size[size < (64u << 10) ? 0 : size < (1u << 20) ? 1 : size < (8u << 20) ? 2 : 3]++;
++		gGPUStat.made_by_size[gpuKeptClass(size)]++;
++		/* the memory reference is the slot's validity, published last for gemInfo's lock-free read */
++		__atomic_store_n(&b->memory, memory, __ATOMIC_RELEASE);
+ 	}
+ 	IOLockUnlock(gGPULock);
+ 	if (b == NULL) {
+@@ -434,9 +725,11 @@
+ 		memory->release();
+ 		MiniIOSurfaceDrop(s);
+ 	} else if ((b = newBuffer(s->memory, PAGE_SIZE, size, 0, &request->handle)) != NULL) {
+-		b->memory = memory;
+ 		b->kernel = s->kbase + PAGE_SIZE;
+ 		b->surface = s;
++		b->pooled = false;
++		/* the memory reference is the slot's validity, published last for gemInfo's lock-free read */
++		__atomic_store_n(&b->memory, memory, __ATOMIC_RELEASE);
+ 		gGPUStat.surfaces++;
+ 	}
+ 	gGPUStat.taking += mach_absolute_time() - began;
+@@ -495,8 +788,10 @@
+ 	}
+ 	IOLockLock(gGPULock);
+ 	if (!gGPUReported && annibale_gpu_ready() && (b = newBuffer(memory, 0, request->size, flags, &request->handle)) != NULL) {
+-		b->memory = memory;
+ 		b->kernel = NULL;
++		b->pooled = false;
++		/* the memory reference is the slot's validity, published last for gemInfo's lock-free read */
++		__atomic_store_n(&b->memory, memory, __ATOMIC_RELEASE);
+ 	}
+ 	IOLockUnlock(gGPULock);
+ 	if (b == NULL) {
+diff --git a/iokit/Kernel/AnnibaleGPUSubmit.inc b/iokit/Kernel/AnnibaleGPUSubmit.inc
+--- a/iokit/Kernel/AnnibaleGPUSubmit.inc
++++ b/iokit/Kernel/AnnibaleGPUSubmit.inc
+@@ -11,6 +11,7 @@
+ 	IOReturn ret = kIOReturnBadArgument;
+ 	const bool a830 = annibale_platform_is_annibale();
+ 	bool noop = false;                              /* (a test: the fence is given, the commands are not) */
++	struct gpu_garbage garbage = {};
+ 
+ 	if (a830 && ((request->flags & ~MSM_SUBMIT_NO_IMPLICIT) != MSM_PIPE_3D0 ||
+ 	    request->in_syncobjs || request->out_syncobjs || request->nr_in_syncobjs ||
+@@ -242,7 +243,7 @@
+ 			}
+ 		}
+ 	}
+-	reap();
++	reap(&garbage, GPU_REAP_SUBMIT_BUDGET);
+ 	if (fSubmits++ < 4) {
+ 		IOLog("AnnibaleGPU: submission %u: %u command buffers, the first at %#llx, %u words\n", request->fence, count,
+ 		    addresses[0], words[0]);
+@@ -271,11 +272,14 @@
+ 		absolutetime_to_nanoseconds(gGPUStat.allocating, &allocating);
+ 		absolutetime_to_nanoseconds(gGPUStat.locking, &locking);
+ 		IOLog("AnnibaleGPU: buffers: %u made in %llu us each (%llu getting the memory, %llu waiting for the GPU lock; %u under "
+-		    "64 KB, %u under 1 MB, %u under 8 MB, %u larger), %u kept ones given again (%llu MB kept)\n",
++		    "64 KB, %u under 1 MB, %u under 8 MB, %u larger), %u kept ones given again (%u/%u/%u/%u by size; %llu MB kept; "
++		    "%u miss size, %u miss flags; %u evicted for room, %u for bytes, %u expired)\n",
+ 		    gGPUStat.made, gGPUStat.made ? making / NSEC_PER_USEC / gGPUStat.made : 0,
+ 		    gGPUStat.made ? allocating / NSEC_PER_USEC / gGPUStat.made : 0,
+ 		    gGPUStat.made ? locking / NSEC_PER_USEC / gGPUStat.made : 0, gGPUStat.made_by_size[0], gGPUStat.made_by_size[1],
+-		    gGPUStat.made_by_size[2], gGPUStat.made_by_size[3], gGPUStat.given_again, fKeptBytes >> 20);
++		    gGPUStat.made_by_size[2], gGPUStat.made_by_size[3], gGPUStat.given_again, gGPUStat.hit_by_size[0], gGPUStat.hit_by_size[1],
++		    gGPUStat.hit_by_size[2], gGPUStat.hit_by_size[3], fKeptBytes >> 20, gGPUStat.miss_size, gGPUStat.miss_flags,
++		    gGPUStat.evict_entrycap, gGPUStat.evict_bytecap, gGPUStat.expire_drop);
+ 		/* Three messages, one record each: what a window's submissions cost here, what the GPU did
+ 		 * with them, and what they named. */
+ 		IOLog("AnnibaleGPU: %u submissions in %llu ms: %llu us each in the kernel, %llu of them waiting for room in the queue; "
+@@ -317,6 +321,7 @@
+ 		bzero(&gGPUStat, sizeof(gGPUStat));
+ 	}
+ 	IOLockUnlock(gGPULock);
++	gpuGarbageFlush(&garbage);
+ 	ret = request->fence != 0 ? kIOReturnSuccess : kIOReturnTimeout;
+ out:
+ 	{

@@ -2488,3 +2488,100 @@ quiesce 后 CB4 恢复启动态；但桌面滑动帧率只从 cl135 的 89.2/113
   已停止 iOS、重启回 Android 充电（adb `fe59b3e9`，电量 24% charging）。本轮已清理 cl136-cl140
   中间核/载荷、构建日志、原始串口/运行日志、临时工作副本与旧截图（保留 cl135 基线、cl141 最终产物、
   本截图及结论材料）。
+## 59. 2026-12-17 K90 GPU 缓冲/锁优化回移与剩余帧率归因（cl142）
+
+目标：§58 的 DPU 零拷贝已消除每帧 15 MB CPU 拷贝，但桌面滑动仍约 90 fps（post 约 112 fps）。
+上一轮 `tl: t` 主线程栈里出现 `IOConnectCallStructMethod ← libannibaleair` 10–43 ms 的缓冲分配等待；
+参考 K90 后续提交回移其 GPU 内存/锁优化，再据此定位剩余缺口。
+
+- **K90 依据与回移内容。** 参考 K90 提交 `c89bca3`（batch8：锁外 `gemInfo`、ioctl 可用性预检无锁、
+  小缓冲按 2 的幂分桶、保留池扩大）、`7b45625`（1.25× 尺寸内复用）、`40848ac`（24 字节
+  `GEM_NEW` 回复直接带 IOVA）、`eeea3ec`（池/大小统计）、`15beb15`（512 项分尺寸配额）、
+  `0da878a`（锁外垃圾回收、`reap` 有界、仅保留 `gemNew` 缓冲）、`56ec3da`（256 MiB 池、
+  大块优先保护）。在 mars 单上下文、无 refusal API 的接口上适配，保留 stub/恢复、DPU 零拷贝门控：
+  - `AnnibaleGPUMemory.inc`：`GPU_KEPT` 512（320/128/48/16 配额），256 MiB / 60 s，
+    `<256 KB` 按 2 的幂分桶，匹配 `size <= k->size <= 1.25*size`（取最小、再取最新），
+    `GPU_KEEP` 仅收 `pooled` 的 `gemNew` 缓冲（surface 与 `memoryBuffer` 不保留）；
+    `fKept` 改为 `IONewZero` 512 项并在 `start`/`free` 分配释放；`gpu_buffer`/`gpu_left`
+    增加 `pooled`；`gemInfo` 改成无锁 acquire 读取，所有槽位填充最后以 release 发布
+    `b->memory`，`freeBuffer` 以 release 清空；`freeBuffer`/`reap`/`dropKept` 把
+    descriptor/surface 放入 `gpu_garbage`（上限 32，预算 16）在 `gGPULock` 外释放；
+    `reap` 不再每次都等待整块内存；`gemClose`/`clientClose` 在锁外 flush。
+  - `AnnibaleGPU.cpp`：`struct annibale_gem_new { struct msm_gem_new request; uint64_t iova; }`
+    （`static_assert` 24 字节），`externalMethod` 联合体与 `gemNew(&request, iova)` 适配
+    16/24 字节调用；无锁预检 `gGPULock == NULL || __atomic_load_n(&gGPUReported) ||
+    !annibale_gpu_ready()`（mars 的 `annibale_gpu_ready()` 本身就是无锁读 `gpu_kept`，
+    无需新增 `annibale_gpu_accepting`，`annibale_adreno.c` 未改）；`kDrmGemClose` 走
+    `gemClose`；统计增加池命中/未命中/淘汰/过期计数。
+  - `AnnibaleGPUSubmit.inc`：保留 §58 的 DPU surface 等待逻辑；`reap(&garbage, 16)` 并在
+    解锁后 `gpuGarbageFlush`；五秒统计行补充按尺寸命中、miss、evict、expire。
+  - 改动后行数：`AnnibaleGPU.cpp` 924、`AnnibaleGPUMemory.inc` 802、
+    `AnnibaleGPUSubmit.inc` 343（均 ≤1200，亦符合新 3000 行约定）。
+
+- **构建与产物。** `kernel-cl142.bin` 12,974,192 B，md5 `755b0fb63afb5ecd9a8cd7ca9a407b64`，
+  stage-8 kalloc gate PASS；`payload-ios26cl142.bin` 12,975,120 B，md5
+  `edf6c0620564e3e218c3a9dc6a41f518`（与 cl141 同 cmdline，`rdres=1b76000`、`--usb`、
+  `--no-version`）。新增 `patches/ci-gpu-memory.patch`（874 行，md5
+  `9b17901c562c35219bc3299e644ccb63`），`.github/workflows/build-xnu.yml` 在
+  ci-dpu-zero-copy 后追加应用。验证截图：`docs/shots/ios26-root57-cl142-home.png`
+  （1320×2868，md5 `983f9a35b08f07a01422780bd4d03ca3`，主屏无撕裂）。
+
+- **测量（root57 不变，5 轮桌面滑动，同一 cmdline）。**
+  - cl141 基线（同轮）：moving 88.9 fps（1b 83.7%、2b 7.8%、3b+ 8.4%，p50/p95 8.33/25.00 ms，
+    25+ 28 次、50+ 7 次），post 111.8 fps，all 102.0 fps；2–9 s 基准尾里 `tl: t` ≥25 ms
+    20 次（最大 59 ms），`tl: a` >10 ms 61 次（最大 65.1 ms）；GPU 缓冲每 5 s 仍新建
+    27 个（188 us/个）与 10 个（94 us/个），保留 152 MB。
+  - cl142 同轮：moving 92.5 fps（1b 86.1%、2b 6.0%、3b+ 7.9%，p50/p95 8.33/25.00 ms，
+    25+ 25 次、50+ 2 次），post 112.3 fps（1b 95.9%，25+ 6 次、50+ 1 次），all 104.3 fps；
+    `tl: t` ≥25 ms 12 次（最大 44 ms），`tl: a` >10 ms 62 次（最大 50.5 ms）；基准期间
+    每 5 s 仅新建 4/5/0/1 个缓冲、保留池命中 22/14/5/4 个（0/17/5/0 等尺寸分布），
+    保留池 246 MB、按字节上限淘汰 25 个；`s→ready` p50/p90/p99 4.06/5.31/5.59 ms。
+    第二遍 cl142（加 10 ms 栈采样）moving 89.3 / post 110.9 / all 101.6 fps，说明 FPS
+    轮间仍有 ±4 fps 波动；稳定结论是**缓冲分配路径的病态停顿消失**（≥25 ms 栈中不再出现
+    `IOConnectCallStructMethod`/`libannibaleair`，稳态新建量降一个数量级），而非单独把
+    FPS 拉到 120。
+
+- **剩余缺口定位（临时 10 ms `stall` 栈采样，不保留补丁）。** 93 条 >10 ms 主线程栈里，
+  最大项已从 IOKit 缓冲分配转为 CPU 侧：
+  - 手势起手延迟：每个滑动按下后约 86–116 ms 才出现首帧新 latch（期间 SpringBoard
+    `tl: a` 有 11.5 ms、34.5 ms 等长 turn，随后才提交其自身 4–5 次 GPU 提交），
+    对应栈 `_UIGestureRecognizerRegisterInContainer`、SpringBoardHome/UIKit 更新、
+    `IconServices`/`SBHIconServices` 约 42 ms、CA commit `QuartzCore+0x9a61c`。
+  - 高频同步 XPC：多条 10–33 ms 栈经 `dispatch_mach_send_with_result_and_wait_for_reply`
+    等回复，外层含 `CoreServices+0x520cc`/`+0x52494` 与 `Foundation+0x2984c`/`+0x29920`；
+    同轮另一组 CoreServices 栈符号化到 `-[LSApplicationIdentity
+    findApplicationRecordFetchingPlaceholder:error:]` / `-[LSApplicationRecord
+    initWithBundleIdentifier:fetchingPlaceholder:error:]` / `-[FSNode
+    initWithFileSystemRepresentation:flags:error:]`。这是 SpringBoard 主线程对
+    LaunchServices/lsd 的同步查询延迟，受 SM8350 CPU 与 lsd 响应影响，非 GPU/锁竞争。
+  - GPU 侧：提交在 kernel 内仍约 2.6–2.9 ms（含 DPU surface 等 latch 的 `tl: f` 等待），
+    GPU 实际工作约 3.4–3.5 ms/提交、约 440–470 次/5 s；稳态 8.33 ms 拍占比 post 95.9%，
+    滑动阶段的长间隔主要是起手与主线程停顿，而非 GPU pass 尾延迟单独造成。
+
+- **hackios-mars 参考评估。**
+  - `dl_max`：mars `sbdlink2.c` 已实现（`UIViewInProcessAnimationManager` /
+    `UIKit.InProcessAnimationManager` 按面板速率）。
+  - `anim_max`：按 hackios-mars `inject_sb.c` 机制临时实现 CALayer `addAnimation:forKey:`
+    钩子（对 requested range 非 80..120 的动画复制并设 `{80,120,120}`）。日志显示原有
+    动画多为 `30..120, 120`；实测 moving 94.7 / post 111.2 / all 104.4 fps，无显著收益，
+    未纳入仓库。
+  - `ax_rt`（Reduce Transparency）：用临时独立工具调用 libAccessibility
+    `_AXSSetEnhanceBackgroundContrastEnabled(1)` 测试，moving 88.6 / post 105.5 /
+    all 99.0 fps，无收益，已恢复为 0；最终未采用（保持原生外观）。
+  - `ax_rm`（Reduce Motion）：会改变滑动转场行为，未作为性能方案采用。
+  - hackios-mars 的 122 fps 是其自有渲染路径/简单桌面，不能直接套到 mars 的原生
+    UIKit/CA/Liquid Glass 桌面栈；其可复用的帧率钩子已评估。
+
+- **结论与下一步。** 本轮把 K90 的 GPU 缓冲/锁问题在 mars 上闭合：稳态缓冲池命中率接近
+  100%，主线程缓冲分配停顿消除，FPS 小幅改善（约 +3–4 fps，波动内），但仍未稳定 120 fps。
+  剩余缺口是 **SM8350 CPU 上 SpringBoard 主线程的起手工作与 LaunchServices 同步 XPC 延迟**；
+  下一步应针对 lsd/CoreServices 查询路径（为何每次滑动触发多次同步查询、能否加速 lsd 响应
+  或减少 SpringBoard 起手视图/图标工作）及主线程 CPU 调度/预热做优化，而非继续加 GPU
+  内存池或降低 UI 效果。
+
+- **回退与收尾。** 临时 `sbdlink2` 诊断库与 `sbdlink.cfg`（`dlmax,anim,stall,rates`）仅用于本轮
+  诊断，已把 `/private/var/tmp/sbdlink2.dylib` 恢复为原始 71,360 B 版本、`sbdlink.cfg` 恢复为
+  `dlmax,stall,rates`，并删除临时 `axset`；AX `rt=0/rm=0` 验证通过。darwin 保持 root57；
+  设备已停止 iOS、重启回 Android 充电（adb 电量 28% charging）。本轮清理 cl141 及更早
+  cl99–cl126 中间核/载荷、临时诊断库/配置、构建日志与原始运行日志（保留 cl135 基线、
+  cl142 最终产物、本结论与截图）。

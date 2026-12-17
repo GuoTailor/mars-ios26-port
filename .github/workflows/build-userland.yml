@@ -1,10 +1,12 @@
 name: build-userland
 
-# Builds the annibale Metal userland for iOS 26 arm64e from the public K90 sources
+# Builds the annibale Metal userland for iOS 26 from the public K90 sources
 # (iola1999/hackios-xnu-userland + hackios-xnu-kernel tools/userland-driver), patched for
 # mars (Adreno 660, build 23F84), plus libannibaleair from Mesa 26.2.5 with the K90
-# rebase-26 patch set. Artifacts are installed at /annibale/lib in the root image and
-# injected into SpringBoard/backboardd with boot-arg star_sbmetal=1.
+# rebase-26 patch set.  libannibaleair is built for plain arm64: the SM8350 has no
+# FEAT_PAuth, and an arm64e build ran about six times slower in PAC trap emulation.
+# Artifacts are installed at /annibale/lib in the root image and injected into
+# SpringBoard/backboardd with boot-arg star_sbmetal=1.
 on:
   workflow_dispatch:
     inputs:
@@ -121,15 +123,17 @@ jobs:
           cp -r ul/tools/mesa/annibale-drm mesa-26.2.5/src/annibale-drm
           rm -rf mesa-26.2.5/src/compiler/air
           cp -r ul/tools/mesa/air mesa-26.2.5/src/compiler/air
+          gpatch -s --fuzz=0 --batch --no-backup-if-mismatch -d mesa-26.2.5 -p1 \
+            < "$PWD/patches/air-dontcare-restore-skip.patch"
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           CLANG="$(xcrun --find clang)"; CLANGXX="$(xcrun --find clang++)"
           AR="$(xcrun --find ar)"; RANLIB="$(xcrun --find ranlib)"; STRIP="$(xcrun --find strip)"
           cat > cross.ini <<INI
           [binaries]
           bison = '$(brew --prefix bison)/bin/bison'
-          c = ['$CLANG', '-arch', 'arm64e', '-isysroot', '$SDK', '-miphoneos-version-min=26.0']
-          cpp = ['$CLANGXX', '-arch', 'arm64e', '-isysroot', '$SDK', '-miphoneos-version-min=26.0', '-fuse-cxa-atexit']
-          objc = ['$CLANG', '-arch', 'arm64e', '-isysroot', '$SDK', '-miphoneos-version-min=26.0']
+          c = ['$CLANG', '-arch', 'arm64', '-isysroot', '$SDK', '-miphoneos-version-min=26.0']
+          cpp = ['$CLANGXX', '-arch', 'arm64', '-isysroot', '$SDK', '-miphoneos-version-min=26.0', '-fuse-cxa-atexit']
+          objc = ['$CLANG', '-arch', 'arm64', '-isysroot', '$SDK', '-miphoneos-version-min=26.0']
           ar = '$AR'
           ranlib = '$RANLIB'
           strip = '$STRIP'
@@ -139,7 +143,7 @@ jobs:
           system = 'darwin'
           subsystem = 'ios'
           cpu_family = 'aarch64'
-          cpu = 'arm64e'
+          cpu = 'arm64'
           endian = 'little'
 
           [properties]

@@ -1,0 +1,13 @@
+diff --git a/bsd/dev/star/annibale_adreno.c b/bsd/dev/star/annibale_adreno.c
+--- a/bsd/dev/star/annibale_adreno.c
++++ b/bsd/dev/star/annibale_adreno.c
+@@ -3441,7 +3441,7 @@ annibale_gpu_parameter(uint32_t which, uint64_t *value)
+ 	case 0x11:                              /* RAYTRACING */
+ 		*value = 0;
+ 		return true;
+ 	case 0x02:                              /* GMEM_SIZE */
+-		*value = 512 * 1024;
++		*value = 0x180000;                 /* a660: Linux a6xx_catalog .gmem = SZ_1M + SZ_512K */
+ 		return true;
+ 	case 0x03:                              /* CHIP_ID, with the speed bin above it */
+ 		*value = GPU_CHIP_ID | (uint64_t)speed_bin << 32;

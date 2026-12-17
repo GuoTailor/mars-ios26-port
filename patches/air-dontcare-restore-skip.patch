@@ -1,0 +1,112 @@
+diff --git a/src/compiler/air/air_metal_render_draw.inc b/src/compiler/air/air_metal_render_draw.inc
+index 170c4dc..610cac4 100644
+--- a/src/compiler/air/air_metal_render_draw.inc
++++ b/src/compiler/air/air_metal_render_draw.inc
+@@ -506,8 +506,15 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+       fb.zsbuf = zsurf;
+    }
+    state_framebuffer(device, &fb);
+-   /* rwa_draw.discard: preserve rsc->valid; marking undefined drops GMEM tile resolve
+-    * when writeMask is 0 and corrupts multi-pass offscreen widget rendering. */
++   /* rwa_draw.discard: tell freedreno not to restore a DontCare colour attachment into GMEM
++    * (freedreno_resource.c fd_resource_contents_undefined). A framebuffer fetch target is
++    * left alone: its shader reads what is already in the tile. Attachment 0 keeps the
++    * previous handling. */
++   for (unsigned i = 1; i < draw->color_count && !device->software; i++) {
++      if ((draw->discard & (1u << i)) && draw->color[i] &&
++          !(render->finfo.fbfetch_targets & (1u << i)))
++         fd_resource_contents_undefined(pipe, draw->color[i]->res);
++   }
+    /* The viewport, and now its z as well. Gallium's window depth is
+     * clip_z/w * scale[2] + translate[2], and with clip_halfz (the rasterizer state
+     * above) the depth range [znear, zfar] is scale = zfar - znear, translate = znear --
+diff --git a/src/gallium/drivers/freedreno/freedreno_batch.h b/src/gallium/drivers/freedreno/freedreno_batch.h
+index 0753e1a..a4c7996 100644
+--- a/src/gallium/drivers/freedreno/freedreno_batch.h
++++ b/src/gallium/drivers/freedreno/freedreno_batch.h
+@@ -109,6 +109,12 @@ struct fd_batch {
+     */
+    BITMASK_ENUM(fd_buffer_mask) invalidated, cleared, restore, resolve;
+ 
++   /* HackiOS: colour attachments this batch marked MTLLoadActionDontCare
++    * (fd_resource_contents_undefined in freedreno_draw.c); their GMEM restore is skipped
++    * for the whole batch, including the draws after the pass's first one.
++    */
++   struct pipe_resource *load_undefined[PIPE_MAX_COLOR_BUFS];
++
+    /* is this a non-draw batch (ie compute/blit which has no pfb state)? */
+    bool nondraw : 1;
+    bool needs_flush : 1;
+diff --git a/src/gallium/drivers/freedreno/freedreno_draw.c b/src/gallium/drivers/freedreno/freedreno_draw.c
+index 1637a5b..e03ab64 100644
+--- a/src/gallium/drivers/freedreno/freedreno_draw.c
++++ b/src/gallium/drivers/freedreno/freedreno_draw.c
+@@ -128,7 +128,20 @@ batch_draw_tracking_for_dirty_bits(struct fd_batch *batch) assert_dt
+ 
+          surf = pfb->cbufs[i].texture;
+ 
+-         if (fd_resource(surf)->valid) {
++         struct fd_resource *rsc = fd_resource(surf);
++
++         if (rsc->load_undefined) {
++            rsc->load_undefined = false;
++            batch->load_undefined[i] = surf;
++         }
++
++         if (batch->load_undefined[i] == surf) {
++            /* HackiOS: the pass marked this attachment MTLLoadActionDontCare; the batch
++             * does not restore its old contents into GMEM. Held for the whole batch: the
++             * driver sets the discard bit on a pass's first draw only, and later draws of
++             * the same batch must not add the restore back.
++             */
++         } else if (rsc->valid) {
+             restore_buffers |= PIPE_CLEAR_COLOR0 << i;
+          } else {
+             batch->invalidated |= PIPE_CLEAR_COLOR0 << i;
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+index 837c143..9b255e9 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -1771,11 +1771,11 @@ fd_invalidate_resource(struct pipe_context *pctx,
+ }
+ 
+ /*
+- * HackiOS (libannibaleair, a Metal pass whose attachment is MTLLoadActionDontCare): the
+- * resource's contents stop mattering to the next batch that draws into it, so that batch does
+- * not read it back into GMEM. Unlike fd_invalidate_resource(), the batch that wrote it last
+- * keeps its resolve: a batch recorded since may still sample what it wrote. The framebuffer
+- * is marked dirty, so the next draw into the resource marks it valid again.
++ * HackiOS (libannibaleair, a Metal pass whose attachment is MTLLoadActionDontCare): the next
++ * draw that binds this resource as a colour attachment does not restore its contents from
++ * memory into GMEM. The flag is consumed by batch_draw_tracking_for_dirty_bits().
++ * rsc->valid stays untouched: emit_resolve_blit() skips the resolve of the batch that last
++ * wrote the resource when valid is false, which dropped multi-pass offscreen widget output.
+  */
+ void
+ fd_resource_contents_undefined(struct pipe_context *pctx, struct pipe_resource *prsc) in_dt
+@@ -1784,7 +1784,7 @@ fd_resource_contents_undefined(struct pipe_context *pctx, struct pipe_resource *
+ 
+    if (prsc->target == PIPE_BUFFER)
+       return;
+-   rsc->valid = false;
++   rsc->load_undefined = true;
+    fd_dirty_resource(fd_context(pctx), prsc, FD_DIRTY_FRAMEBUFFER, true);
+ }
+ 
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.h b/src/gallium/drivers/freedreno/freedreno_resource.h
+index ed79673..79a9e9f 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.h
++++ b/src/gallium/drivers/freedreno/freedreno_resource.h
+@@ -147,6 +147,12 @@ struct fd_resource {
+     */
+    bool sysmem_only : 1;
+ 
++   /* HackiOS: MTLLoadActionDontCare was signalled for this resource. The next framebuffer
++    * tracking that binds it as a colour attachment skips its GMEM restore. Kept apart from
++    * rsc->valid, which also gates the resolve of the batch that wrote the resource last.
++    */
++   bool load_undefined : 1;
++
+    /* LRZ */
+    struct fdl_lrz_layout lrz_layout;
+    bool lrz_valid : 1;

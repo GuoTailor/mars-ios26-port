@@ -2320,3 +2320,81 @@ DPU 7.0，面板由 loader 以 60 Hz 驱动）：
     16 Pro Max 是实际最佳折中，但 20:9 面板上仍非逐像素原生。
   - 既有问题：主屏左上状态栏时钟仍未绘制（旧 V59 截图 `ios26-battery-home-1440x3200.png` 同样缺），
     与本次身份/画布切换无关，本次未处理。
+
+
+## 57. 2026-12-17 Adreno 660 硬件合成：arm64 AIR 库、DontCare 恢复跳过与 GMEM 1.5 MiB（root57 / cl135）
+
+目标：用 k90auto 的无人值守测量方法（`ui-fps.py` 桌面左右滑）核对 A660 直接翻译 Metal
+（AIR→NIR→ir3→Mesa freedreno→`/dev/annibale-gpu`）的 120 Hz 桌面路线。结论：
+
+- **直接翻译 Metal 是当前唯一可行的路线。** iOS 26 的 CoreAnimation/UIKit 只通过 Metal 提交
+  整屏合成；`softpipe` 软件渲染 3.78 M 像素的整屏 pass 远超 8.33 ms 预算；在用户态重写
+  CoreAnimation 合成器或绕过 Metal 不现实；MoltenVK/GLES 等其它 API 仍需落到 freedreno，
+  额外多一层翻译。K90 已证明 AIR→NIR→ir3 这条链可用，mars 的证据是 home/桌面 UI 能完整
+  由 GPU 绘制（截图正常），CPU 编码在 13-14 us/draw（arm64 库），单帧整屏 pass 分解到
+  3.9 ms；真正的差距在 A660 的像素/带宽和 CPU 拷贝/主线程起手，而不是翻译路线。
+- **SM8350 没有 FEAT_PAuth，`libannibaleair.dylib` 必须是普通 arm64。** 部署基线
+  `deployed arm64`（SDK 18.5，md5 `235172c33136601a65d34b7a65c285e5`，13,806,864 B）的
+  draw encode 13-14 us、`tl: mt` flush ~170 us；用 Xcode 26.5 clang 构建的 arm64e 库同一
+  绘制 74-77 us、flush ~950 us（约 6 倍慢），内核 `pac: traps=60293120`，PAC 指令在
+  SM8350 上走异常模拟。改为 `-arch arm64` 后 CPU 编码恢复快速。仓库
+  `.github/workflows/build-userland.yml` 已改 cross.ini 为 arm64，并在覆盖 K90 `air/` 后
+  应用 `patches/air-dontcare-restore-skip.patch`。
+- **DontCare 颜色附件恢复跳过（`patches/air-dontcare-restore-skip.patch`，v2）。**
+  `air_metal_render_draw.inc` 对 pass 第一个 draw 的 `MTLLoadActionDontCare`（attachment≥1，
+  且非 framebuffer fetch）调用 `fd_resource_contents_undefined`；freedreno 侧用资源上的
+  `load_undefined` 标记与 batch 级 `batch->load_undefined[]` 记录，在
+  `batch_draw_tracking_for_dirty_bits` 里跳过整批的 GMEM restore。保持 `rsc->valid` 不变
+  （K90 0009 把 valid 置 false 会让 `emit_resolve_blit` 跳过上一批的 resolve，破坏多 pass
+  离屏 widget 合成）。整屏 pass 的 tile_loads 由 14 us/bin 降到 10 us/bin（旧 98 bins），
+  每 pass 4.6 ms→4.2 ms；root57 桌面滑动 93.3 fps / post 111.3 fps（旧基线 84-87）。
+  尝试过的 v3（按 `color_write_masks`/fbfetch 逐 draw 丢掉尾部 RGBA16Float 附件）追查后
+  放弃：CA 同一个 pass 内的 draw 既有无写 mask 的，也有只写 color1（writeMask 0xf0）或
+  framebuffer fetch color1（fbfetch 0x2/0x3）的，逐 draw 改 framebuffer 宽度会令 freedreno
+  flush batch，把单个 pass 拆成 1 rt（40 bins）与 2 rt（98 bins）两个 pass，实测滑动
+  81 fps（更低），已回退；负结果记录于此。
+- **GMEM 大小根因：内核 `MSM_PARAM_GMEM_SIZE` 曾返回 512 KiB，A660 实际 1.5 MiB
+  （`patches/ci-gmem-size.patch`）。** Linux `a6xx_catalog.c` 对 revn 660
+  （chip id 0x06060001）`.gmem = SZ_1M + SZ_512K`；`adreno_gpu.c` 的
+  `MSM_PARAM_GMEM_SIZE` 返回 `adreno_gpu->gmem`。mars 内核
+  `bsd/dev/star/annibale_adreno.c` 的 `annibale_gpu_parameter` case 0x02 原写
+  `512 * 1024`，freedreno `layout_gmem()` 因此把 1320×2868、2 rt（12 B/px）算成
+  **98 bins**；改为 `0x180000` 后变成 **40 bins**（1 rt 时为 10 bins）。每 pass 时间
+  4502→3901 us（-13%）：draw_ib 26→51 us/bin、tile_loads 10→24 us/bin、tile_stores
+  6→18 us/bin，bin 变小导致固定开销占比下降但单位面积像素/带宽不变，因此 bins 减少
+  并不等比例提速。内核 cl135（`mach.release.bcm2837` 12,973,840 B，md5
+  `10a160b52beea170e575f2e0bdc6e899`，stage-8 kalloc gate PASS）与 payload
+  `payload-ios26cl135.bin`（12,974,752 B，md5 `eb76658e11f8b2939073e260bdf16256`，
+  cmdline 同 cl133 `fb_threads=3`）。
+- **当前测量（root57 = 干净 v2 库 arm64 `43dab38affe725af0f8e7467eb80c86f`，root57-1
+  md5 `98846ad91399807c564c4b346763bd37`；kernel cl135）：**
+  - 桌面滑动（5 轮，`tools/ui-fps.py --scenes desktop --swipe-rounds 5`）：moving 89.2 fps
+    （1b 82.8%、p50/p95 8.33/25.00 ms）、post 113.1 fps（1b 96.4%、p50/p95 8.33/8.33 ms）。
+    `fb_threads=4` 一轮 moving 87.1 / post 108.7，copy p50/p90 1.86/7.52 ms 与 3 线程
+    1.80/7.46 ms 基本相同（线程数不是拷贝尾延迟的原因）。
+  - 逐 swap 时间线（`touch_lat=1`）：`s→ready`（GPU 完成）p50 4.62 / p90 5.61 ms；
+    `ready→done`（CPU 拷贝）p50 1.80 / p90 7.46 ms；`s→done` p50 6.75 / p90 12.52 ms；
+    `s→s` p50 8.32 / p90 10.98 / p99 100.37 ms，49% 的间隔超过 8.33 ms。高拷贝帧
+    （337/931，copy 中位 6.45 ms）的下一帧 swap 在拷贝完成前已到达（`done→next s` 中位
+    -4~-5 ms），GPU 渲染下一帧与 CPU 拷贝重叠争用内存，拷贝从 1.8 涨到 6 ms。
+  - SpringBoard 主线程：`tl: t` 采样 21 次 >25 ms（最大 46 ms），栈含 IconServices、
+    PosterLegibilityKit、UIKitCore、QuartzCore；`tl: a` 超过 10 ms 的 run-loop turn 65 次
+    （最大 53.7 ms）。`first latch` 波动 2-107 ms；post_release 1b 96.4% 说明不起手时已接近
+    120 Hz 节拍，继续逼近 120 需要压缩 GPU/拷贝的尾延迟（结构性方向是 K90 架构评审 §5.2
+    的 DPU 零拷贝上屏：把 IOSurface/GPU 页表交给 DPU 或连续物理内存，去掉 15 MB CPU
+    拷贝；以及减少 CA pass 的带宽/绘制层数）。
+  - 注意电池：iOS 运行态下整屏 120 Hz + GPU 840 MHz 负载约 1.1-1.2 A，PC USB 500 mA
+    供电时实数分钟掉 1-2%，测试前需充电到 Android ≥20-22%（iOS 表显与 Android 差约 1%）。
+- 仓库改动：`patches/air-dontcare-restore-skip.patch`、`patches/ci-gmem-size.patch`、
+  `.github/workflows/build-userland.yml`（arm64 + 应用 AIR/freedreno 补丁）、
+  `.github/workflows/build-xnu.yml`（追加 ci-gmem-size）、`tools/ui-fps.py`、
+  `tools/uistats.py`（日志时间线/拷贝/停滞汇总）、`userland/sbdlink2.c`（SBDLINK 诊断：
+  dlmax/stall/rates，K90 inject_sb26_rate 同法，仅诊断与显示链接率；cfg 在
+  `/private/var/tmp/sbdlink.cfg`）。
+- 回退核验：root60 用无调试打印的干净 v3 库（md5 `6777474175eaaf9634abc1c56eab0e63`）+ cl135
+  实测 moving 81.0 / post 101.4 fps，`s→ready` p50 6.01 / p90 9.02 ms、GPU 提交 498/5 s
+  （拆分后 4.2 ms each），确认逐 draw 改 framebuffer 宽度导致 pass 拆分在 1.5 MiB GMEM 下仍更慢；
+  darwin 已写回最终 root57(v2)。v2 暖重启后 90.6/110.4 fps；解锁后静置 15 s 再测 86.9/110.1 fps
+  （起手 `first latch` p50 44-45 ms 仍受 SpringBoard 主线程 IconServices/PosterLegibilityKit 影响）。
+- 本轮收尾：darwin 已恢复最终 root57(v2) 镜像；设备先回 Android 待机充电（iOS 整屏 120 Hz
+  负载在 PC 500 mA 下净放电，避免低电量无人值守）。

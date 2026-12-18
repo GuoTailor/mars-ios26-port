@@ -2726,3 +2726,59 @@ quiesce 后 CB4 恢复启动态；但桌面滑动帧率只从 cl135 的 89.2/113
   `out-new/libannibaleair.dylib` 更新为 `8956cb81…`，删除 `/tmp` 的 v15–v18 诊断补丁/备份
   与 `star/bsd/kern/kern_exec.c.orig`（内核 cl144 md5 `1ee3e42c1b7e70f6ce5ec7ca932f2df6`
   复核一致）；WSL 删除 `root58-libs`，保留 `root62.apfs`、`root61.apfs`、`tree-build`。
+
+## 62. 2026-12-18 补丁链可复现性修复、热控降档硬下限（cl145）与 root62 复验
+
+- **背景与更正。** §61 结尾把 `root62` 生产态出现的 GPU 卡死（`adreno: gpu: no answer:
+  submission 1678 is the last, the core has done 1675`）归为 `fd6-fbfetch-no-hw-binning.patch`
+  的回归。复查 `log_now.txt`（root62 + cl144，cmdline `adreno_speed=10
+  adreno_speed_floor=10 gpu_pdc=0`）：卡死前 star 基线的热控调频连续降档
+  `840→778→738→676→608 MHz`（`the GPU's speed is now 608 MHz (speed 6 of 10), 1931
+  permille load`），紧接着 Q1675 完成、Q1676-1678 提交后 submission 1678 永不回 fence，
+  ring 停在 3191/8192 words。§48.2 已证明该机型从高档降到 608 MHz 及以下会把 GPU 核心
+  卡死；根因是 `star_gpu_speed_tick()` 的钳位顺序为
+  `want < floor ? floor : (want > limit ? limit : want)`：热控上限 `star_speed_limit`
+  在 floor 之后生效，可以突破 `adreno_speed_floor`。因此 `floor=10` 并非真正钉频，
+  持续满载升温到 70 °C 后仍会被热控降到 608/540 等不稳定档。root62 的改动只是让
+  fbfetch 批次走软件 binning，提高 GPU 负载和温度，触发已知的降档卡死，不是独立的
+  Mesa 回归。
+- **修复（`patches/ci-gpu-floor.patch`）。** `bsd/dev/star/annibale_adreno.c` 的
+  `star_gpu_speed_tick()` 先应用热控上限再应用 floor：floor 成为硬下限（`adreno_speed_floor`
+  钉频时热控只能降到 floor，不能继续下探）。生产 cmdline 在 cl144 基础上改为
+  `adreno_speed=10 adreno_speed_floor=7 gpu_pdc=0`（热控/负载最低停在 676 MHz，已实测
+  稳定；608 MHz 及以下不可用）。
+- **补丁链同步修复（`patches/ci-kernel-sync.patch`）。** 从 `star.tar.gz` + 补丁链重建时
+  在 `ci-dpu-zero-copy.patch` 处失败：Mac 构建树相对补丁链有 17 个已修改源码文件与 3 个
+  新文件（`bsd/dev/star/annibale_gpu_ring.inc`、`iokit/Kernel/MiniFramebufferDpuScale.inc`、
+  `iokit/Kernel/MiniFramebufferSmmu.inc`）未导出；旧 `ci-dpu-zero-copy.patch` /
+  `ci-gpu-memory.patch` / `ci-sbmetal-targets.patch` 内容不完整（缺 `gpu_coherent`、
+  `annibale_touch_lib`、`ownScreen` 低 DMA 扫描缓冲、DpuScale/Smmu 整文件等，且新文件
+  无 `new file mode` 头）。以 `star.tar.gz + ci-xcode…ci-gmem-size` 为基线与 Mac 构建树
+  逐文件比对，生成 `ci-kernel-sync.patch`（17 文件，含 3 个新文件，3291 行，覆盖 DPU
+  零拷贝、GPU 缓冲池与 sbmetal 目标等全部尾部改动；`osfmk/kern/kalloc.c` 与
+  `IOExtensiblePaniclog.h` 为构建期回填/上游恢复，不入补丁）。验证：全新解包 + workflow
+  全序补丁（`ci-kernel-sync.patch` + `ci-gpu-floor.patch`）应用后，与 Mac 构建树全部
+  `bsd/iokit/osfmk/libkern/pexpert/san/makedefs/security` 源文件比对差异数为 0。
+  `.github/workflows/build-xnu.yml` 已改为在 `ci-gmem-size.patch` 后应用
+  `ci-kernel-sync.patch` 与 `ci-gpu-floor.patch`；旧三个补丁文件保留作历史记录，不再
+  直接应用。
+- **构建与产物。** 本地 Mac 增量构建通过（`stage-8 kalloc gate PASS`）：
+  `kernel-cl145.bin` 12,974,192 B，md5 `03143fa76564bfee2df6b09e55e7e749`；
+  `payload-ios26cl145.bin` 12,975,120 B，md5 `5bfe67bac9a7c06fe802f774095c1882`，
+  cmdline = cl144 仅改 `adreno_speed_floor=7`。
+- **实机验证（root62 + cl145 + mars38，冷启动）。**
+  - `root62-1.bin`（md5 `45d3ebb65ef24cbd1d670c3dc903ef77`）与 `root62-2.bin` 经 Android
+    `su dd` 写入 `darwin`（回读 head MD5 `df4b1ad1971b0f756daaa7e6c96c0cb5` 一致）；
+    loader 链 `mars-boot-v4m → mars38.hkub.gz → payload-ios26cl145 + fwimg.bin`。
+  - `milestone: first_frame at 45.064 s (swap 1)`；guest
+    `/annibale/lib/libannibaleair.dylib` md5 `8956cb8176286b12c267890b2506841a`（root62）。
+  - 控制中心：编辑模式冷启动后 3 帧、热控后 3 帧，普通控制中心 2 张，plusL 玻璃
+    卡片全部正常，无纯黑/纯紫矩形；截图 `docs/shots/ios26-root62-cl145-cc-edit-1320x2868.png`、
+    `ios26-root62-cl145-cc-1320x2868.png`、`ios26-root62-cl145-home-1320x2868.png`。
+  - 热控压力：192 s 连续滑动 + 控制中心开合（90 轮，约 24,000+ 次 GPU 提交）。速度日志
+    显示热控上限生效（负载 2192 permille 时只升到 778、1990 时 738、1787 时停在 676）；
+    全程最低 676 MHz，无 `608/540` 投票；`no answer: submission` 0 次、swap 超时 0 次，
+    结束后 app switcher（Calendar）与编辑模式渲染均正常。设备最终留在 iOS 主屏，
+    电量 28% 充电中。
+- **清理。** 临时目录 `Temp/cc145` 里的原始帧/日志在截图入库后删除；保留 root61/root62
+  分片（root61 回退基线、root62 当前）、cl144/cl145 载荷与内核、Mac 构建日志。

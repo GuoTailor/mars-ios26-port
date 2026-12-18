@@ -128,9 +128,8 @@ jobs:
           git apply -v "$GITHUB_WORKSPACE/patches/ci-sandbox.patch"
           git apply -v "$GITHUB_WORKSPACE/patches/ci-wifi.patch"
           git apply -v "$GITHUB_WORKSPACE/patches/ci-gmem-size.patch"
-          git apply -v "$GITHUB_WORKSPACE/patches/ci-dpu-zero-copy.patch"
-          git apply -v "$GITHUB_WORKSPACE/patches/ci-gpu-memory.patch"
-          git apply -v "$GITHUB_WORKSPACE/patches/ci-sbmetal-targets.patch"
+          git apply -v "$GITHUB_WORKSPACE/patches/ci-kernel-sync.patch"
+          git apply -v "$GITHUB_WORKSPACE/patches/ci-gpu-floor.patch"
 
       - name: Provide private headers
         run: |

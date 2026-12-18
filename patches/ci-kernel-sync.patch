@@ -1,0 +1,3291 @@
+diff --git a/bsd/dev/star/annibale_adreno.c b/bsd/dev/star/annibale_adreno.c
+index ce17f07..5974a82 100644
+--- a/bsd/dev/star/annibale_adreno.c
++++ b/bsd/dev/star/annibale_adreno.c
+@@ -3569,11 +3569,24 @@ annibale_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *
+ 	*refused = gpu_va_refused;
+ }
+ 
++/*
++ * User buffers and surfaces (the only ones mapped here): with gpu_coherent=1 cacheable (MAIR
++ * attribute 1) and inner-shareable, as Linux maps IOMMU_CACHE memory and as the vendor's
++ * ADRENO_IOCOHERENT feature (a660) does, so the GPU's reads and writes are coherent with the
++ * processors' caches. Kernel-owned GPU memory keeps PTE_CORE (uncached).
++ */
++static bool gpu_coherent;
++
+ /* One 4K page of ours at an address of the 3D core's; after the last of a buffer's, annibale_gpu_mapped(). */
+ bool
+ annibale_gpu_map(uint64_t address, uint64_t phys, bool read_only)
+ {
+-	return space_map(&core_space, address, phys, PTE_CORE | (read_only ? PTE_READ_ONLY : 0));
++	uint64_t attributes = PTE_CORE | (read_only ? PTE_READ_ONLY : 0);
++
++	if (gpu_coherent) {
++		attributes |= PTE_CACHED | (3ull << 8);
++	}
++	return space_map(&core_space, address, phys, attributes);
+ }
+ 
+ /*
+@@ -3631,6 +3644,8 @@ annibale_gpu_done(uint32_t fence)
+ 	return (int32_t)(*word - fence) >= 0;
+ }
+ 
++#include "annibale_gpu_ring.inc"
++
+ /*
+  * The GPU's completion interrupt (the 3D core's, wired in the device tree as kgsl_3d0_irq:
+  * GIC SPI 0x12c, level-triggered). The interrupt is quieted where it is raised -- the GMU's
+@@ -4050,30 +4065,14 @@ uint32_t
+ annibale_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
+ {
+ 	uint32_t wanted = 26 + 4 * count;
+-	bool free_ring = false;
++	uint32_t start;
+ 
+-	/*
+-	 * Is there room? The ring holds one submission at a time: the next is written only when the
+-	 * last one is done, which the core says by writing its fence into memory of ours (a word
+-	 * of DRAM, safe to read whatever the core is doing). The core's own read pointer is not
+-	 * looked at: when the core has stopped answering, a read of its registers never completes
+-	 * and takes this processor with it -- and the loader, seeing no heartbeat, then resets the
+-	 * phone. That is how a stuck core used to cost the run; a fence that does not come back
+-	 * now costs one submission and a line in the log instead.
+-	 */
+-	for (int i = 0; i < 20000; i++) {
+-		if (gpu_fence == 0 || annibale_gpu_done(gpu_fence)) {
+-			free_ring = true;
+-			break;
+-		}
+-		sleep_us(100);
+-	}
+-	if (!free_ring || wanted > RING_WORDS - 1) {
+-		/* The last submission never came back: say what memory of ours holds, and reset the
++	if (!gpu_ring_room(wanted)) {
++		/* A submission did not come back in time: say what memory of ours holds, and reset the
+ 		 * core if gpu_recover=1; after a reset the ring is empty and this submission is given
+ 		 * as it is. */
+ 		annibale_gpu_report("the last submission did not come back");
+-		if (!gpu_recover || !annibale_gpu_recover()) {
++		if (!gpu_recover || !annibale_gpu_recover() || !gpu_ring_room(wanted)) {
+ 			return 0;
+ 		}
+ 	}
+@@ -4083,6 +4082,7 @@ annibale_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t c
+ 	if (++gpu_fence == 0) {
+ 		gpu_fence = 1;
+ 	}
++	start = ring_at;
+ 	ring_time(gpu_fence, 0);
+ 	ring_command(CP_EVENT_WRITE, 1);
+ 	ring(EVENT_INVALIDATE_DEPTH);
+@@ -4105,6 +4105,7 @@ annibale_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t c
+ 	ring(0);
+ 	ring(gpu_fence);
+ 	ring_send();
++	gpu_ring_added(gpu_fence, start, (ring_at + RING_WORDS - start) % RING_WORDS);
+ 	gpu_submitted_at = mach_absolute_time();       /* the watcher times this submission from here */
+ 	return gpu_fence;
+ }
+@@ -4283,6 +4284,7 @@ annibale_gpu_recover(void)
+ 	 * something is submitted; step 20 then writes the ring's address and size again itself.
+ 	 */
+ 	ring_at = ring_sent = rd(gpu.base + CP_RB_RPTR) % RING_WORDS;
++	gpu_ring_reset();
+ 	wr(gpu.base + CP_RB_WPTR, ring_at);
+ 	wr(gpu.base + RBBM_INT_CLEAR_CMD, rd(gpu.base + RBBM_INT_0_STATUS));    /* so that what is reported next is this core's */
+ 	printf("adreno: gpu: the 3D core's half has been reset: status %#x, interrupts %#x, ring at %u; the GMU sees it busy: "
+@@ -4568,6 +4570,11 @@ annibale_adreno_init(void)
+ 	}
+ 	PE_parse_boot_argn("adreno_pause", &pause_ms, sizeof(pause_ms));
+ 	PE_parse_boot_argn("adreno_fine", &fine, sizeof(fine));
++	{
++		uint32_t coherent = 0;
++
++		gpu_coherent = PE_parse_boot_argn("gpu_coherent", &coherent, sizeof(coherent)) && coherent == 1;
++	}
+ 	if (last_step == 0) {
+ 		return;                                 /* (adreno=0: the GPU is left alone) */
+ 	}
+diff --git a/bsd/dev/star/annibale_gpu_ring.inc b/bsd/dev/star/annibale_gpu_ring.inc
+new file mode 100644
+index 0000000..3620e75
+--- /dev/null
++++ b/bsd/dev/star/annibale_gpu_ring.inc
+@@ -0,0 +1,104 @@
++/*
++ * More than one submission can be in the ring at once.
++ *
++ * The core reads the ring in order and writes its fence, the number of the last submission it
++ * finished, into GPU_FENCE_AT; the fence only ever moves forward. Each submission here is a short
++ * header (ring_time, cache events, one CP_INDIRECT_BUFFER per command buffer, CP_WAIT_FOR_IDLE,
++ * the fence write) of a few dozen words in a ring of 8192, so there is no reason for one to wait
++ * for the last to finish before the next is written.
++ *
++ * Waiting for the last one to finish at the head of every submission meant the processor sat in
++ * submit() for the GPU's whole run of the previous frame (2 to 6 ms measured in the kernel, with
++ * AnnibaleGPU's lock held), and every other GPU request -- a 64 KB buffer a program made, a
++ * surface prepared -- sat behind it on that lock for as long as it lasted. Here a submission is
++ * written at once; only when the new words would cover words of a submission the core has not
++ * finished, or when too many are queued, does it wait for the oldest. The core's read pointer is
++ * still not looked at: it can stop answering, and a read of a register of a stopped core never
++ * completes. The fence word in memory is what says what is done.
++ */
++#define GPU_RING_PENDING        64
++
++static struct {
++	uint32_t fence;
++	uint32_t start;
++	uint32_t words;
++	uint64_t at;
++} gpu_ring_pending[GPU_RING_PENDING];
++static uint32_t gpu_ring_head, gpu_ring_count;
++
++/* With the GPU lock held, after the ring and the core's fence have been put back. */
++static void
++gpu_ring_reset(void)
++{
++	gpu_ring_head = 0;
++	gpu_ring_count = 0;
++}
++
++/* With the GPU lock held: drop from the queue the oldest submissions the core has finished. */
++static void
++gpu_ring_reap(void)
++{
++	while (gpu_ring_count != 0 && annibale_gpu_done(gpu_ring_pending[gpu_ring_head].fence)) {
++		gpu_ring_head = (gpu_ring_head + 1) % GPU_RING_PENDING;
++		gpu_ring_count--;
++	}
++}
++
++/*
++ * With the GPU lock held: may `wanted` words be written at ring_at now? True when the queue is
++ * empty, or the words from the oldest unfinished submission to ring_at plus these fit in the
++ * ring, and there is room in the queue. Otherwise wait for the oldest, as the old one-at-a-time
++ * wait did: 20000 looks of 100 us, then false, for the caller to report a core that has stopped.
++ */
++static bool
++gpu_ring_room(uint32_t wanted)
++{
++	uint32_t waited = 0;
++
++	if (wanted > RING_WORDS - 1) {
++		return false;
++	}
++	for (;;) {
++		uint64_t ns;
++
++		gpu_ring_reap();
++		if (gpu_ring_count != 0) {
++			absolutetime_to_nanoseconds(mach_absolute_time() - gpu_ring_pending[gpu_ring_head].at, &ns);
++			if (ns >= 2ull * NSEC_PER_SEC) {
++				return false;
++			}
++		}
++		if (gpu_ring_count == 0) {
++			return true;
++		}
++		if (gpu_ring_count < GPU_RING_PENDING) {
++			uint32_t start = gpu_ring_pending[gpu_ring_head].start;
++			uint32_t used = (ring_at + RING_WORDS - start) % RING_WORDS;
++
++			if (used + wanted <= RING_WORDS - 1) {
++				return true;
++			}
++		}
++		if (waited >= 20000) {
++			return false;
++		}
++		sleep_us(100);
++		waited++;
++	}
++}
++
++/* With the GPU lock held, after the submission was written and `ring_send()` told the core. */
++static void
++gpu_ring_added(uint32_t fence, uint32_t start, uint32_t words)
++{
++	uint32_t slot = (gpu_ring_head + gpu_ring_count) % GPU_RING_PENDING;
++
++	if (gpu_ring_count == GPU_RING_PENDING) {
++		return;                         /* (gpu_ring_room left a slot for this one) */
++	}
++	gpu_ring_pending[slot].fence = fence;
++	gpu_ring_pending[slot].start = start;
++	gpu_ring_pending[slot].words = words;
++	gpu_ring_pending[slot].at = mach_absolute_time();
++	gpu_ring_count++;
++}
+diff --git a/bsd/dev/star/annibale_input.c b/bsd/dev/star/annibale_input.c
+index ce87c87..0978342 100755
+--- a/bsd/dev/star/annibale_input.c
++++ b/bsd/dev/star/annibale_input.c
+@@ -280,6 +280,41 @@ annibale_tl(const char *format, ...)
+ 	}
+ }
+ 
++static int touch_lat_trace = -1;
++
++static bool
++touch_lat_on(void)
++{
++	if (touch_lat_trace < 0) {
++		touch_lat_trace = 0;
++		PE_parse_boot_argn("touch_lat", &touch_lat_trace, sizeof(touch_lat_trace));
++	}
++	return touch_lat_trace != 0;
++}
++
++static void
++touch_lat_tag(char tag, uint32_t type)
++{
++	if (touch_lat_on()) {
++		uint64_t ns = 0;
++
++		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++		annibale_tl("tl: %c %u at %llu\n", tag, type, (unsigned long long)(ns / 1000));
++	}
++}
++
++static void
++touch_lat_line(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
++{
++	if (touch_lat_on()) {
++		uint64_t ns = 0;
++
++		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++		annibale_tl("tl: p %u %u %u %u at %llu\n", type, finger, x > 65535 ? 65535 : x,
++		    y > 65535 ? 65535 : y, (unsigned long long)(ns / 1000));
++	}
++}
++
+ /* With touch_lock held. */
+ static void
+ touch_post_locked(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
+@@ -306,6 +341,7 @@ annibale_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
+ 	lck_mtx_unlock(&touch_lock);
+ 	wakeup(&touch_queue);
+ 	annibale_cpufreq_boost();
++	touch_lat_line(type, finger, x, y);
+ }
+ 
+ static int
+@@ -337,6 +373,7 @@ touch_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ 	while (touch_head != touch_tail && uio_resid(uio) >= (user_ssize_t)sizeof(t)) {
+ 		t = touch_queue[touch_head++ % TOUCH_QUEUE];
+ 		lck_mtx_unlock(&touch_lock);
++		touch_lat_tag('r', t.type);
+ 		error = uiomove((caddr_t)&t, sizeof(t), uio);
+ 		lck_mtx_lock(&touch_lock);
+ 		if (error) {
+@@ -368,6 +405,8 @@ touch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ 		touch_post_locked(t.type, t.finger, t.x, t.y);
+ 		lck_mtx_unlock(&touch_lock);
+ 		wakeup(&touch_queue);
++		annibale_cpufreq_boost();
++		touch_lat_line(t.type, t.finger, t.x, t.y);
+ 	}
+ 	return error;
+ }
+diff --git a/bsd/dev/star/star_platform_stubs.c b/bsd/dev/star/star_platform_stubs.c
+index 9a9ad28..9b1d451 100644
+--- a/bsd/dev/star/star_platform_stubs.c
++++ b/bsd/dev/star/star_platform_stubs.c
+@@ -12,6 +12,8 @@
+ #include <sys/types.h>
+ #include <sys/sysctl.h>
+ #include <sys/proc.h>
++#include <sys/proc_internal.h>
++#include <sys/proc_private.h>
+ #include <mach/mach_types.h>
+ #include <mach/mach_time.h>
+ #include <kern/clock.h>
+@@ -46,8 +48,6 @@ void annibale_wifi_quiesce(void) { hakiospcie_wifi_quiesce(); }
+ void annibale_haptic_quiesce(void) {}
+ void annibale_torch_quiesce(void) {}
+ bool annibale_iris_return_quiesce(void) { return true; }
+-void star_display_quiesce(void) {}
+-void star_display_poweroff(void) {}
+ void star_iosurface_usage(uint32_t *count, uint64_t *bytes)
+ {
+ 	if (count) { *count = 0; }
+@@ -253,3 +253,96 @@ star_annibale_env_words(void)
+ {
+ 	return annibale_env_conf;
+ }
++
++
++/*
++ * kern.annibale.prof_on / prof_pid / prof: the interrupt-sampled processor profile
++ * (osfmk/arm64/gic_v3_irq.c and psci_smp_prof_report), and kern.annibale.thread_dump:
++ * one line per thread of a pid with its pc and wait state (osfmk/kern/annibale_threads.c).
++ * Ported from the K90 tree's bsd/dev/annibale/annibale_threads.c.
++ */
++extern int psci_smp_prof_report(char *buf, size_t size);
++extern void gic_v3_prof_control(bool on, int only_pid);
++extern void annibale_thread_dump(task_t task, int pid, uint64_t exec_base, const char *exec_image);
++extern uint64_t annibale_task_exec_image(task_t task, char *name, uint32_t namelen);
++
++static int annibale_prof_on, annibale_prof_pid;
++
++SYSCTL_INT(_kern_annibale, OID_AUTO, prof_pid, CTLFLAG_RW | CTLFLAG_LOCKED, &annibale_prof_pid, 0,
++    "the process kern.annibale.prof_on samples, 0 for all");
++
++static int
++annibale_prof_on_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
++    struct sysctl_req *req)
++{
++	int value = annibale_prof_on, changed = 0;
++	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
++
++	if (error == 0 && changed) {
++		annibale_prof_on = value != 0;
++		gic_v3_prof_control(annibale_prof_on, annibale_prof_pid);
++	}
++	return error;
++}
++
++SYSCTL_PROC(_kern_annibale, OID_AUTO, prof_on, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    NULL, 0, annibale_prof_on_sysctl, "I", "1: clear the interrupt-sampled profile and start it, 0: stop");
++
++static int
++annibale_prof_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
++    struct sysctl_req *req)
++{
++	const size_t size = 96 * 1024;
++	char *text = kalloc_data(size, Z_WAITOK);
++	int n, error;
++
++	if (text == NULL) {
++		return ENOMEM;
++	}
++	n = psci_smp_prof_report(text, size);
++	error = SYSCTL_OUT(req, text, (size_t)n + 1 <= size ? (size_t)n + 1 : size);
++	kfree_data(text, size);
++	return error;
++}
++
++SYSCTL_PROC(_kern_annibale, OID_AUTO, prof, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    NULL, 0, annibale_prof_sysctl, "A", "interrupt-sampled profile: samples per pid, then count pid u|k pc lr");
++
++static int
++annibale_thread_dump_pid(int pid)
++{
++	proc_t p = proc_find(pid);
++	task_t task;
++	uint64_t exec_base;
++	char exec_image[64];
++
++	if (p == NULL) {
++		return ESRCH;
++	}
++	task = proc_task(p);
++	exec_base = annibale_task_exec_image(task, exec_image, sizeof(exec_image));
++	annibale_thread_dump(task, pid, exec_base, exec_image);
++	proc_rele(p);
++	return 0;
++}
++
++static int
++annibale_thread_dump_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
++    struct sysctl_req *req)
++{
++	int pid = 0;
++	int error;
++
++	error = sysctl_io_number(req, 0, sizeof(pid), &pid, NULL);
++	if (error != 0 || req->newptr == NULL) {
++		return error;
++	}
++	if (pid <= 0) {
++		return EINVAL;
++	}
++	return annibale_thread_dump_pid(pid);
++}
++
++SYSCTL_PROC(_kern_annibale, OID_AUTO, thread_dump, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    NULL, 0, annibale_thread_dump_sysctl, "I",
++    "write a pid: one line per thread of it (id, state, wait event, priority, user pc)");
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 2330759..a9d99f8 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6981,6 +6981,17 @@ annibale_env_note(const char *name, const char *word)
+ 	}
+ }
+ 
++/* Processes that receive the Metal registration library: SpringBoard, backboardd and
++ * iconservicesagent.  MercuryPosterExtension is still an unmodified arm64e binary and
++ * cannot load the plain arm64 AIR library on SM8350. */
++static bool
++annibale_sbmetal_target(const char *name, size_t namelen)
++{
++	return (namelen == 11 && strncmp(name, "SpringBoard", 11) == 0) ||
++	       (namelen == 10 && strncmp(name, "backboardd", 10) == 0) ||
++	       (namelen == 17 && strncmp(name, "iconservicesagent", 17) == 0);
++}
++
+ static bool
+ exec_inject_env(struct image_params *imgp, char *env, size_t size)
+ {
+@@ -7040,8 +7051,7 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
+ 		star_sbmetal_enabled = v ? 1 : 0;
+ 	}
+ 	if (star_sbmetal_enabled && used + 1 + 50 < size &&
+-	    ((namelen == 11 && strncmp(name, "SpringBoard", 11) == 0) ||
+-	    (namelen == 10 && strncmp(name, "backboardd", 10) == 0))) {
++	    annibale_sbmetal_target(name, namelen)) {
+ 		static const char exp[] =
+ 		    "/annibale/lib/libannibale-sbmetal-experiment.dylib";
+ 		if (any) {
+@@ -7083,17 +7093,27 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
+ 		(void) PE_parse_boot_argn("annibale_touch", &v, sizeof(v));
+ 		annibale_touch_enabled = v ? 1 : 0;
+ 	}
+-	if (annibale_touch_enabled && namelen == 10 && strncmp(name, "backboardd", 10) == 0 &&
+-	    used + 1 + sizeof("/annibale/lib/libannibale-touch.dylib") < size) {
+-		static const char touch[] =
+-		    "/annibale/lib/libannibale-touch.dylib";
+-		if (any) {
+-			env[used++] = ':';
++	if (annibale_touch_enabled && namelen == 10 && strncmp(name, "backboardd", 10) == 0) {
++		static char touch[256];
++		static bool touch_ready;
++
++		if (!touch_ready) {
++			touch_ready = true;
++			if (!PE_parse_boot_argn("annibale_touch_lib", touch, sizeof(touch)) ||
++			    touch[0] != '/') {
++				touch[0] = 0;
++			}
++			if (touch[0] == 0) {
++				strlcpy(touch, "/annibale/lib/libannibale-touch.dylib", sizeof(touch));
++			}
++		}
++		if (used + 1 + strlen(touch) < size) {
++			if (any) {
++				env[used++] = ':';
++			}
++			used += strlcpy(env + used, touch, size - used);
++			any = true;
+ 		}
+-		memcpy(env + used, touch, sizeof(touch) - 1);
+-		used += sizeof(touch) - 1;
+-		env[used] = 0;
+-		any = true;
+ 	}
+ 	return any;
+ }
+@@ -9115,22 +9135,30 @@ process_signature(proc_t p, struct image_params *imgp)
+ 	os_reason_t signature_failure_reason = OS_REASON_NULL;
+ 
+ 	/*
+-	 * ci-sbinject: with sb_inject set, drop CS_RESTRICT from SpringBoard so
+-	 * dyld honours DYLD_INSERT_LIBRARIES (it ignores DYLD_* for restricted
+-	 * platform binaries).
++	 * ci-sbinject: with sb_inject or star_sbmetal set, drop CS_RESTRICT from the
++	 * programs that receive our injected libraries so dyld honours
++	 * DYLD_INSERT_LIBRARIES (it ignores DYLD_* for restricted platform binaries).
+ 	 */
+ 	{
+-		static int sb_inject_relax = -1;
++		static int metal_relax = -1;
+ 
+-		if (sb_inject_relax < 0) {
++		if (metal_relax < 0) {
+ 			char path[256];
++			uint32_t metal = 0;
+ 
+-			sb_inject_relax = PE_parse_boot_argn("sb_inject", path, sizeof(path)) ? 1 : 0;
++			metal_relax = (PE_parse_boot_argn("sb_inject", path, sizeof(path)) ||
++			    (PE_parse_boot_argn("star_sbmetal", &metal, sizeof(metal)) && metal != 0)) ? 1 : 0;
+ 		}
+-		if (sb_inject_relax && strncmp(p->p_comm, "SpringBoard", 11) == 0 &&
++		if (metal_relax && imgp->ip_ndp != NULL &&
++		    annibale_sbmetal_target(imgp->ip_ndp->ni_cnd.cn_nameptr,
++		        imgp->ip_ndp->ni_cnd.cn_namelen) &&
+ 		    (imgp->ip_csflags & (CS_RESTRICT | CS_HARD)) != 0) {
++			char line[160];
++
+ 			imgp->ip_csflags &= ~(CS_RESTRICT | CS_HARD);
+-			loader_log_line("ci-sbinject: SpringBoard csflags: cleared CS_RESTRICT|CS_HARD\n");
++			snprintf(line, sizeof(line), "ci-sbinject: %.*s csflags: cleared CS_RESTRICT|CS_HARD\n",
++			    (int)imgp->ip_ndp->ni_cnd.cn_namelen, imgp->ip_ndp->ni_cnd.cn_nameptr);
++			loader_log_line(line);
+ 		}
+ 	}
+ 	/*
+diff --git a/iokit/Kernel/AnnibaleGPU.cpp b/iokit/Kernel/AnnibaleGPU.cpp
+index 0af9a1c..9732be8 100644
+--- a/iokit/Kernel/AnnibaleGPU.cpp
++++ b/iokit/Kernel/AnnibaleGPU.cpp
+@@ -118,6 +118,11 @@ struct msm_gem_new {
+ 	uint64_t size;
+ 	uint32_t flags, handle;
+ };
++struct annibale_gem_new {
++	struct msm_gem_new request;
++	uint64_t iova;
++};
++static_assert(sizeof(struct annibale_gem_new) == 24, "GEM_NEW with an address");
+ struct msm_gem_info {
+ 	uint32_t handle, info;
+ 	uint64_t value;
+@@ -243,6 +248,10 @@ static struct {
+ 	uint32_t made_by_size[4];               /* ... how many of them under 64 KB, 1 MB, 8 MB, and larger */
+ 	uint64_t locking;                       /* ... and waiting for gGPULock to enter them */
+ 	uint64_t submitting, rooming;           /* time in submit() from its start, and in it waiting for room in the A830's queue */
++	uint32_t hit_by_size[4];                /* kept ones given again, in the size classes of made_by_size */
++	uint32_t miss_size, miss_flags;         /* a gemNew the pool had nothing the size of; the size there, the flags not */
++	uint32_t evict_entrycap, evict_bytecap; /* keep() drops: no free place of GPU_KEPT; over GPU_KEPT_BYTES */
++	uint32_t expire_drop;                   /* pool entries gemNew's scan let go for being kept GPU_KEPT_SECONDS */
+ } gGPUStat;
+ static uint32_t gGPUIrqsSeen;                   /* annibale_gpu_irqs() at the last statistics */
+ 
+@@ -518,6 +527,7 @@ struct gpu_buffer {
+ 	uint32_t                        seed;           /* the surface's when it was last pushed out of the cache, */
+ 	uint64_t                        pushed;         /* ... and when that was */
+ 	bool                            seen;           /* by the program: mapped, and from then on written by it */
++	bool                            pooled;         /* came from gemNew() and is not shared memory */
+ 	uint32_t                        fence;          /* the last submission that names it (0: none has) */
+ };
+ 
+@@ -533,6 +543,7 @@ struct gpu_left {
+ 	MiniIOSurface *                 surface;
+ 	uint64_t                        address, size;
+ 	uint32_t                        fence, flags;
++	bool                            pooled;
+ };
+ #define GPU_LEFT                256     /* given back while the GPU is busy: about a frame of an animation's worth */
+ 
+@@ -554,10 +565,12 @@ struct gpu_kept {
+ 	uint64_t                        address, size, since;
+ 	uint32_t                        flags;
+ };
+-#define GPU_KEPT                48
+-#define GPU_KEPT_BYTES          (160ull << 20)
+-#define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
+-#define GPU_KEEP_FROM           (256u << 10)    /* bytes: smaller ones are not worth it */
++#define GPU_KEPT_SMALL_TARGET   320             /* soft share when full: sizes under 64 KB are most gemNew requests */
++#define GPU_KEPT_MEDIUM_TARGET  128             /* 64 KB to 1 MB */
++#define GPU_KEPT_LARGE_TARGET   48              /* 1 MB to 8 MB */
++#define GPU_KEPT_HUGE_TARGET    16              /* 8 MB and up: few requests, but costly to make again */
++#define GPU_KEPT                (GPU_KEPT_SMALL_TARGET + GPU_KEPT_MEDIUM_TARGET + GPU_KEPT_LARGE_TARGET + GPU_KEPT_HUGE_TARGET)
++struct gpu_garbage;
+ static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
+ static TUNABLE(uint32_t, gGpuCmds, "gpu_cmds", 0);     /* boot-arg gpu_cmds=N: the first N submissions' command words */
+ static TUNABLE(uint32_t, gGpuMaxSubmits, "gpu_max_submits", 0);     /* boot-arg gpu_max_submits=N: a client gets N submissions, then nothing (a test) */
+@@ -579,17 +592,19 @@ class AnnibaleGPUUserClient : public IOUserClient
+ 	uint32_t                fStrangers;             /* requests that named a buffer the client does not have */
+ 	struct gpu_left         fLeft[GPU_LEFT];
+ 	uint32_t                fLeftCount;
+-	struct gpu_kept         fKept[GPU_KEPT];
++	struct gpu_kept *       fKept;                  /* allocated with fBuffers: GPU_KEPT of them would not fit the object itself */
+ 	uint64_t                fKeptBytes;
+ 
+ 	struct gpu_buffer * buffer(uint32_t handle);
+ 	uint32_t lastUse(uint32_t handle);
+ 	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle);
+-	void freeBuffer(struct gpu_buffer * b);
+-	bool keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags);
+-	bool dropKept(struct gpu_kept * k);
+-	void reap(void);
+-	IOReturn gemNew(struct msm_gem_new * request);
++	void freeBuffer(struct gpu_buffer * b, struct gpu_garbage * garbage = NULL);
++	bool keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags,
++	    struct gpu_garbage * garbage = NULL);
++	bool dropKept(struct gpu_kept * k, struct gpu_garbage * garbage = NULL);
++	void reap(struct gpu_garbage * garbage = NULL, uint32_t budget = 0);
++	IOReturn gemClose(uint32_t handle);
++	IOReturn gemNew(struct msm_gem_new * request, uint64_t * iova);
+ 	IOReturn surfaceBuffer(struct annibale_surface * request);
+ 	IOReturn memoryBuffer(struct annibale_memory * request);
+ 	IOReturn gemInfo(struct msm_gem_info * request);
+@@ -630,56 +645,20 @@ AnnibaleGPUUserClient::start(IOService * provider)
+ 		return false;
+ 	}
+ 	fBuffers = IONewZero(struct gpu_buffer, GPU_BUFFERS);
+-	return fBuffers != NULL;
++	if (fBuffers == NULL) {
++		return false;
++	}
++	fKept = IONewZero(struct gpu_kept, GPU_KEPT);
++	if (fKept == NULL) {
++		IODelete(fBuffers, struct gpu_buffer, GPU_BUFFERS);
++		fBuffers = NULL;
++		return false;
++	}
++	return true;
+ }
+ 
+ #include "AnnibaleGPUMemory.inc"
+ 
+-IOReturn
+-AnnibaleGPUUserClient::gemInfo(struct msm_gem_info * request)
+-{
+-	struct gpu_buffer * b;
+-	IOReturn ret = kIOReturnSuccess;
+-
+-	IOLockLock(gGPULock);
+-	b = buffer(request->handle);
+-	if (b == NULL) {
+-		ret = kIOReturnBadArgument;
+-	} else if (request->info == MSM_INFO_GET_OFFSET) {
+-		request->value = (uint64_t) request->handle << 32;      /* nobody maps by it here */
+-	} else if (request->info == MSM_INFO_GET_IOVA) {
+-		/*
+-		 * The address the buffer was given when it was made, and the buffer's until it is
+-		 * given back. Nothing here ever moves a live buffer, so a caller may ask once and
+-		 * keep the answer -- which is what freedreno does (fd_bo_init_common).
+-		 */
+-		request->value = b->address;
+-	} else if (request->info == MSM_INFO_SET_IOVA) {
+-		/*
+-		 * Where a buffer goes is not the program's to choose here: every client is in the
+-		 * one SMMU context 0, so an address one program picked would be a place in every
+-		 * other program's space as well. Linux draws the line in the same place for the
+-		 * two parameters that describe a space -- VA_START and VA_SIZE are refused unless
+-		 * the client has page tables of its own (adreno_gpu.c, adreno_get_param) -- and
+-		 * placing a buffer is the stronger request of the two. Said once, by name, rather
+-		 * than returned as a bare code nobody can look up.
+-		 */
+-		if (!gGPUSaidSetIova) {
+-			gGPUSaidSetIova = true;
+-			IOLog("AnnibaleGPU: a program asked to place buffer %u at %#llx itself: refused. There is one "
+-			    "page table here for every client, so addresses are the kernel's to give and "
+-			    "MSM_INFO_GET_IOVA is how to learn them\n", request->handle, request->value);
+-		}
+-		ret = kIOReturnUnsupported;
+-	} else if (request->info == MSM_INFO_GET_FLAGS) {
+-		request->value = b->flags;
+-	} else if (request->info != MSM_INFO_SET_NAME) {            /* a name for somebody's debugger: not kept */
+-		ret = kIOReturnUnsupported;
+-	}
+-	IOLockUnlock(gGPULock);
+-	return ret;
+-}
+-
+ #include "AnnibaleGPUSubmit.inc"
+ 
+ /* Pixels of the caller's (32 bits each, blue first) copied to the panel: for a test to show what it has drawn. */
+@@ -755,7 +734,7 @@ AnnibaleGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
+ 
+ 	union {
+ 		struct msm_param param;
+-		struct msm_gem_new gemNew;
++		struct annibale_gem_new gemNew;
+ 		struct msm_gem_info gemInfo;
+ 		struct msm_gem_cpu_prep cpuPrep;
+ 		struct msm_gem_submit submit;
+@@ -770,7 +749,6 @@ AnnibaleGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
+ 		struct annibale_worked worked;
+ 	} r;
+ 	size_t size = args->structureInputSize;
+-	struct gpu_buffer * b;
+ 	IOReturn ret = kIOReturnSuccess;
+ 	uint64_t zero = 0, patience, waitBegan;
+ 	uint32_t fence;
+@@ -794,12 +772,9 @@ AnnibaleGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
+ 		}
+ 		return kIOReturnBadArgument;
+ 	}
+-	if (selector != kAnnibaleShow) {
+-		if (gGPULock == NULL) return kIOReturnNotReady;
+-		IOLockLock(gGPULock);
+-		bool available = !gGPUReported && annibale_gpu_ready();
+-		IOLockUnlock(gGPULock);
+-		if (!available) return kIOReturnNotReady;
++	if (selector != kAnnibaleShow &&
++	    (gGPULock == NULL || __atomic_load_n(&gGPUReported, __ATOMIC_RELAXED) || !annibale_gpu_ready())) {
++		return kIOReturnNotReady;
+ 	}
+ 	bzero(&r, sizeof(r));
+ 	memcpy(&r, args->structureInput, size);
+@@ -835,7 +810,7 @@ AnnibaleGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
+ 	case kMsmSubmitQueueClose:
+ 		break;
+ 	case kMsmGemNew:
+-		ret = gemNew(&r.gemNew);
++		ret = gemNew(&r.gemNew.request, size == sizeof(r.gemNew) ? &r.gemNew.iova : NULL);
+ 		break;
+ 	case kMsmGemInfo:
+ 		ret = gemInfo(&r.gemInfo);
+@@ -895,15 +870,7 @@ AnnibaleGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
+ 		}
+ 		break;
+ 	case kDrmGemClose:
+-		IOLockLock(gGPULock);
+-		b = buffer(r.close.handle);
+-		if (b == NULL) {
+-			ret = kIOReturnBadArgument;
+-		} else {
+-			freeBuffer(b);
+-			reap();
+-		}
+-		IOLockUnlock(gGPULock);
++		ret = gemClose(r.close.handle);
+ 		break;
+ 	case kAnnibaleGPUWorked:
+ 		if (annibale_platform_is_annibale()) {
+diff --git a/iokit/Kernel/AnnibaleGPUMemory.inc b/iokit/Kernel/AnnibaleGPUMemory.inc
+index 7d9801a..b926451 100644
+--- a/iokit/Kernel/AnnibaleGPUMemory.inc
++++ b/iokit/Kernel/AnnibaleGPUMemory.inc
+@@ -1,3 +1,62 @@
++#define GPU_GARBAGE_CAP         32
++#define GPU_REAP_SUBMIT_BUDGET  16
++#define GPU_REAP_CLOSE_BUDGET   16
++#define GPU_KEEP_EVICT_MAX      16
++#define GPU_EXPIRE_BUDGET       16
++
++/*
++ * Detached backing descriptors and surfaces whose GPU SMMU mappings are already unmapped and
++ * invalidated: released outside gGPULock so VM page teardown never stalls concurrent callers.
++ */
++struct gpu_garbage {
++	IOMemoryDescriptor *    memory[GPU_GARBAGE_CAP];
++	MiniIOSurface *         surface[GPU_GARBAGE_CAP];
++	uint32_t                memory_count;
++	uint32_t                surface_count;
++};
++
++static void
++gpuGarbageReleaseMemory(struct gpu_garbage * garbage, IOMemoryDescriptor * memory)
++{
++	if (memory == NULL) {
++		return;
++	}
++	if (garbage != NULL && garbage->memory_count < GPU_GARBAGE_CAP) {
++		garbage->memory[garbage->memory_count++] = memory;
++		return;
++	}
++	memory->release();
++}
++
++static void
++gpuGarbageDropSurface(struct gpu_garbage * garbage, MiniIOSurface * surface)
++{
++	if (surface == NULL) {
++		return;
++	}
++	if (garbage != NULL && garbage->surface_count < GPU_GARBAGE_CAP) {
++		garbage->surface[garbage->surface_count++] = surface;
++		return;
++	}
++	MiniIOSurfaceDrop(surface);
++}
++
++static void
++gpuGarbageFlush(struct gpu_garbage * garbage)
++{
++	if (garbage == NULL) {
++		return;
++	}
++	for (uint32_t i = 0; i < garbage->memory_count; i++) {
++		garbage->memory[i]->release();
++	}
++	garbage->memory_count = 0;
++	for (uint32_t i = 0; i < garbage->surface_count; i++) {
++		MiniIOSurfaceDrop(garbage->surface[i]);
++	}
++	garbage->surface_count = 0;
++}
++
+ /* The descriptor and IOVA remain owned until unmap and TLB invalidation succeed.
+  * A failed backend may still DMA into any submitted buffer, even with no returned fence. */
+ static bool
+@@ -20,13 +79,29 @@ gpuReleaseMapping(uint64_t address, uint64_t size)
+  * retains its existing record.
+  */
+ void
+-AnnibaleGPUUserClient::freeBuffer(struct gpu_buffer * b)
++AnnibaleGPUUserClient::freeBuffer(struct gpu_buffer * b, struct gpu_garbage * garbage)
+ {
+ 	uint32_t last = annibale_gpu_ready() ? annibale_gpu_last() : 0;
+ 	bool busy = gGPUReported || !annibale_gpu_ready() || (last != 0 && !annibale_gpu_done(last));
+ 
+ 	if (busy && fLeftCount == GPU_LEFT && !gGPUReported && annibale_gpu_ready()) {
+-		busy = !gpuWait(last, 1000);            /* (nowhere to keep it: this one is waited for) */
++		reap(garbage, GPU_REAP_CLOSE_BUDGET);
++	}
++	/*
++	 * Nowhere to keep it: wait until `last` retires. One of the camera's still-image passes runs
++	 * for seconds, so a wait that runs out here is tried again; gpuWait() reports a core whose
++	 * retired timestamp stood still for GPU_STALL_MS and closes submissions, which ends this loop.
++	 * The wait lets go of the lock, so a reap() meanwhile may make room.
++	 */
++	if (busy && fLeftCount == GPU_LEFT && !gGPUReported && annibale_gpu_ready()) {
++		uint64_t began = mach_absolute_time(), ns;
++
++		do {
++			busy = !gpuWait(last, GPU_PATIENCE_MS);
++		} while (busy && fLeftCount == GPU_LEFT && !gGPUReported && annibale_gpu_ready());
++		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
++		IOLog("AnnibaleGPU: %u buffers given back wait for the GPU; one more waited %llu ms for submission %u: %s\n",
++		    GPU_LEFT, ns / NSEC_PER_MSEC, last, busy ? "not done" : "done");
+ 	}
+ 	if (busy && fLeftCount < GPU_LEFT) {
+ 		struct gpu_left * left = &fLeft[fLeftCount++];
+@@ -37,57 +112,85 @@ AnnibaleGPUUserClient::freeBuffer(struct gpu_buffer * b)
+ 		left->size = b->size;
+ 		left->fence = last;
+ 		left->flags = b->flags;
++		left->pooled = b->pooled;
+ 	} else {
+-		if (!busy && b->surface == NULL && keep(b->memory, b->kernel, b->address, b->size, b->flags)) {
++		if (!busy && b->surface == NULL && b->pooled &&
++		    keep(b->memory, b->kernel, b->address, b->size, b->flags, garbage)) {
+ 			b->memory = NULL;
+ 		} else if (busy || !gpuReleaseMapping(b->address, b->size)) {
+ 			gGPUReported = true;
+ 			IOLog("AnnibaleGPU: retaining %llu bytes until reset after unconfirmed completion or unmap\n", b->size);
+ 			return;
+ 		}
+-		if (b->memory != NULL) {
+-			b->memory->release();
+-		}
+-		if (b->surface != NULL) {
+-			MiniIOSurfaceDrop(b->surface);
+-		}
++		gpuGarbageReleaseMemory(garbage, b->memory);
++		gpuGarbageDropSurface(garbage, b->surface);
+ 	}
+-	b->memory = NULL;
+ 	b->surface = NULL;
++	b->pooled = false;
++	__atomic_store_n(&b->memory, NULL, __ATOMIC_RELEASE);
+ 	fBufferCount--;
+ 	fBufferBytes -= b->size;
+ }
+ 
+-/* The buffers that were given back early and that the GPU is done with now: freed. With the lock held. */
++/*
++ * Reap retired buffers from fLeft under gGPULock, bounding per-call work when `budget` is non-zero
++ * and deferring memory/surface teardown into `garbage` so callers release pages outside gGPULock.
++ */
+ void
+-AnnibaleGPUUserClient::reap(void)
++AnnibaleGPUUserClient::reap(struct gpu_garbage * garbage, uint32_t budget)
+ {
++	uint32_t reaped = 0;
++
+ 	for (uint32_t i = 0; i < fLeftCount;) {
+ 		struct gpu_left * left = &fLeft[i];
+ 
++		if (budget != 0 && (reaped >= budget || (garbage != NULL &&
++		    (garbage->memory_count >= budget || garbage->surface_count >= budget)))) {
++			break;
++		}
+ 		if (gGPUReported || !annibale_gpu_ready() || !annibale_gpu_done(left->fence)) {
+ 			i++;
+ 			continue;
+ 		}
+-		if (left->surface == NULL && keep(left->memory, NULL, left->address, left->size, left->flags)) {
++		if (left->surface == NULL && left->pooled &&
++		    keep(left->memory, NULL, left->address, left->size, left->flags, garbage)) {
+ 			left->memory = NULL;
+ 		} else if (!gpuReleaseMapping(left->address, left->size)) {
+ 			i++;
+ 			continue;
+ 		}
+-		if (left->memory != NULL) {
+-			left->memory->release();
+-		}
+-		if (left->surface != NULL) {
+-			MiniIOSurfaceDrop(left->surface);
+-		}
++		gpuGarbageReleaseMemory(garbage, left->memory);
++		gpuGarbageDropSurface(garbage, left->surface);
+ 		*left = fLeft[--fLeftCount];
++		reaped++;
++	}
++}
++
++IOReturn
++AnnibaleGPUUserClient::gemClose(uint32_t handle)
++{
++	struct gpu_garbage garbage = {};
++	struct gpu_buffer * b;
++	IOReturn ret = kIOReturnSuccess;
++
++	IOLockLock(gGPULock);
++	b = buffer(handle);
++	if (b == NULL) {
++		ret = kIOReturnBadArgument;
++	} else {
++		freeBuffer(b, &garbage);
++		reap(&garbage, GPU_REAP_CLOSE_BUDGET);
+ 	}
++	IOLockUnlock(gGPULock);
++	gpuGarbageFlush(&garbage);
++	return ret;
+ }
+ 
+ IOReturn
+ AnnibaleGPUUserClient::clientClose(void)
+ {
++	struct gpu_garbage garbage = {};
++
+ 	if (fBuffers != NULL) {
+ 		IOLockLock(gGPULock);
+ 		/* what the client had the GPU do last may still be going on, in these buffers */
+@@ -96,17 +199,18 @@ AnnibaleGPUUserClient::clientClose(void)
+ 		}
+ 		for (uint32_t i = 0; i < GPU_BUFFERS; i++) {
+ 			if (fBuffers[i].memory != NULL) {
+-				freeBuffer(&fBuffers[i]);
++				freeBuffer(&fBuffers[i], &garbage);
+ 			}
+ 		}
+-		reap();
++		reap(&garbage, 0);
+ 		for (uint32_t i = 0; i < GPU_KEPT; i++) {
+-			dropKept(&fKept[i]);
++			dropKept(&fKept[i], &garbage);
+ 		}
+ 		if (fLeftCount != 0) {
+ 			IOLog("AnnibaleGPU: the GPU is not done with %u buffers of a program that is gone: they stay its own\n", fLeftCount);
+ 		}
+ 		IOLockUnlock(gGPULock);
++		gpuGarbageFlush(&garbage);
+ 	}
+ 	if (!isInactive()) {
+ 		terminate();
+@@ -117,6 +221,10 @@ AnnibaleGPUUserClient::clientClose(void)
+ void
+ AnnibaleGPUUserClient::free(void)
+ {
++	if (fKept != NULL) {
++		IODelete(fKept, struct gpu_kept, GPU_KEPT);
++		fKept = NULL;
++	}
+ 	if (fBuffers != NULL) {
+ 		IODelete(fBuffers, struct gpu_buffer, GPU_BUFFERS);
+ 		fBuffers = NULL;
+@@ -161,9 +269,75 @@ AnnibaleGPUUserClient::lastUse(uint32_t handle)
+ 	return fence;
+ }
+ 
++/*
++ * What a buffer of this client's is, without the GPU lock (batch 8). Everything asked here is
++ * fixed when the buffer is made and never written again while it lives (address, flags), or is
++ * no state at all (offset, name), so the only thing the read can catch mid-write is the making
++ * itself. Against that, every path that fills a slot writes the memory reference last and with
++ * release ordering, and the read of it here is acquire: a slot either reads as empty or with
++ * every field of its making visible, never half of it. Two residues, both accepted:
++ *
++ * - A close that races the query can read as the old buffer still there (fine: the answer is
++ *   right about the buffer as it was) or, if the slot has since been given out again, as the
++ *   new one. The lock never made that race meaningful either -- it only picked one order --
++ *   and a program that closes a buffer while asking about it gets nothing useful in any order.
++ * - The "not there" note buffer() writes (and its fStrangers count) is a write of shared
++ *   state, so it is not repeated here; a bad handle is still a bad argument, only silent.
++ *
++ * MSM_INFO_SET_IOVA's once-a-run note writes gGPUSaidSetIova, one boolean everyone writes the
++ * same value into: the worst a race does is print the refusal twice.
++ */
++IOReturn
++AnnibaleGPUUserClient::gemInfo(struct msm_gem_info * request)
++{
++	struct gpu_buffer * b;
++	IOReturn ret = kIOReturnSuccess;
++
++	if (request->handle == 0 || request->handle > GPU_BUFFERS) {
++		return kIOReturnBadArgument;
++	}
++	b = &fBuffers[request->handle - 1];
++	if (__atomic_load_n(&b->memory, __ATOMIC_ACQUIRE) == NULL) {
++		return kIOReturnBadArgument;
++	}
++	if (request->info == MSM_INFO_GET_OFFSET) {
++		request->value = (uint64_t) request->handle << 32;      /* nobody maps by it here */
++	} else if (request->info == MSM_INFO_GET_IOVA) {
++		/*
++		 * The address the buffer was given when it was made, and the buffer's until it is
++		 * given back. Nothing here ever moves a live buffer, so a caller may ask once and
++		 * keep the answer -- which is what freedreno does (fd_bo_init_common).
++		 */
++		request->value = b->address;
++	} else if (request->info == MSM_INFO_SET_IOVA) {
++		/*
++		 * Where a buffer goes is not the program's to choose here: every client is in the
++		 * one SMMU context 0, so an address one program picked would be a place in every
++		 * other program's space as well. Linux draws the line in the same place for the
++		 * two parameters that describe a space -- VA_START and VA_SIZE are refused unless
++		 * the client has page tables of its own (adreno_gpu.c, adreno_get_param) -- and
++		 * placing a buffer is the stronger request of the two. Said once, by name, rather
++		 * than returned as a bare code nobody can look up.
++		 */
++		if (!gGPUSaidSetIova) {
++			gGPUSaidSetIova = true;
++			IOLog("AnnibaleGPU: a program asked to place buffer %u at %#llx itself: refused. There is one "
++			    "page table here for every client, so addresses are the kernel's to give and "
++			    "MSM_INFO_GET_IOVA is how to learn them\n", request->handle, request->value);
++		}
++		ret = kIOReturnUnsupported;
++	} else if (request->info == MSM_INFO_GET_FLAGS) {
++		request->value = b->flags;
++	} else if (request->info != MSM_INFO_SET_NAME) {            /* a name for somebody's debugger: not kept */
++		ret = kIOReturnUnsupported;
++	}
++	return ret;
++}
++
+ /*
+  * A handle and addresses of the GPU's for `size` bytes of a memory descriptor, from byte `from`
+- * of it on (wired memory; both in whole pages). With the lock held; NULL: allocation or mapping failed.
++ * of it on (wired memory; both in whole pages). With the lock held; NULL: allocation or mapping
++ * failed.
+  */
+ struct gpu_buffer *
+ AnnibaleGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle)
+@@ -205,22 +379,30 @@ AnnibaleGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uin
+ 		if (!gpuReleaseMapping(b->address, size)) {
+ 			/* The caller releases its reference on failure; this record retains the backing pages. */
+ 			memory->retain();
+-			b->memory = memory;
++			b->kernel = NULL;
+ 			b->surface = NULL;
+ 			b->size = size;
+ 			b->flags = flags;
++			b->seed = 0;
++			b->pushed = 0;
++			b->seen = false;
++			b->pooled = false;
+ 			b->fence = 0;
++			/* the memory reference is the slot's validity, published last for gemInfo's lock-free read */
++			__atomic_store_n(&b->memory, memory, __ATOMIC_RELEASE);
+ 			fBufferCount++;
+ 			fBufferBytes += size;
+ 		}
+ 		IOLog("AnnibaleGPU: a buffer of %llu bytes cannot be entered into the GPU's address space\n", size);
+ 		return NULL;
+ 	}
++	b->kernel = NULL;
+ 	b->size = size;
+ 	b->flags = flags;
+ 	b->seed = 0;
+ 	b->pushed = 0;
+ 	b->seen = false;
++	b->pooled = false;
+ 	b->fence = 0;
+ 	b->surface = NULL;
+ 	fBufferCount++;
+@@ -230,7 +412,7 @@ AnnibaleGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uin
+ 
+ /* With the lock held. */
+ bool
+-AnnibaleGPUUserClient::dropKept(struct gpu_kept * k)
++AnnibaleGPUUserClient::dropKept(struct gpu_kept * k, struct gpu_garbage * garbage)
+ {
+ 	if (k->memory == NULL) {
+ 		return true;
+@@ -238,39 +420,98 @@ AnnibaleGPUUserClient::dropKept(struct gpu_kept * k)
+ 	if (!gpuReleaseMapping(k->address, k->size)) {
+ 		return false;
+ 	}
+-	k->memory->release();
++	gpuGarbageReleaseMemory(garbage, k->memory);
+ 	k->memory = NULL;
+ 	fKeptBytes -= k->size;
+ 	return true;
+ }
+ 
+-/* With the lock held, the GPU done with the buffer: kept if it is worth it (those kept longest make way). */
++#define GPU_KEPT_BYTES          (256ull << 20)
++#define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
++#define GPU_BUCKET_TO           (256u << 10)    /* smaller sizes are made in power-of-two buckets, this one and up exact */
++
++/* The size classes of GPU_KEPT_SMALL/MEDIUM/LARGE/HUGE_TARGET and of the statistics' size counters. */
++static uint32_t
++gpuKeptClass(uint64_t size)
++{
++	return size < (64u << 10) ? 0 : size < (1u << 20) ? 1 : size < (8u << 20) ? 2 : 3;
++}
++static const uint32_t gGPUKeptTarget[4] = {
++	GPU_KEPT_SMALL_TARGET, GPU_KEPT_MEDIUM_TARGET, GPU_KEPT_LARGE_TARGET, GPU_KEPT_HUGE_TARGET
++};
++
++/* With the lock held, the GPU done with the buffer: kept if it is worth it. */
+ bool
+-AnnibaleGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags)
++AnnibaleGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags,
++    struct gpu_garbage * garbage)
+ {
+ 	struct gpu_kept * place = NULL;
+ 
+-	if (gGPUKeep == 0 || size < GPU_KEEP_FROM || size > GPU_KEPT_BYTES / 4 || memory == NULL ||
++	if (gGPUKeep == 0 || size > GPU_KEPT_BYTES / 4 || memory == NULL ||
+ 	    (kernel == NULL && OSDynamicCast(IOBufferMemoryDescriptor, memory) == NULL)) {
+ 		return false;
+ 	}
+-	for (;;) {
++	for (uint32_t evicts = 0;; evicts++) {
+ 		struct gpu_kept * oldest = NULL;
++		struct gpu_kept * oldest_by_class[4] = { NULL, NULL, NULL, NULL };
++		uint32_t count[4] = { 0, 0, 0, 0 };
+ 
+ 		place = NULL;
+ 		for (uint32_t i = 0; i < GPU_KEPT; i++) {
+ 			if (fKept[i].memory == NULL) {
+ 				place = place != NULL ? place : &fKept[i];
+-			} else if (oldest == NULL || fKept[i].since < oldest->since) {
++				continue;
++			}
++			if (oldest == NULL || fKept[i].since < oldest->since) {
+ 				oldest = &fKept[i];
+ 			}
++			uint32_t keptClass = gpuKeptClass(fKept[i].size);
++
++			count[keptClass]++;
++			if (oldest_by_class[keptClass] == NULL || fKept[i].since < oldest_by_class[keptClass]->since) {
++				oldest_by_class[keptClass] = &fKept[i];
++			}
+ 		}
+ 		if (place != NULL && fKeptBytes + size <= GPU_KEPT_BYTES) {
+ 			break;
+ 		}
+-		if (!dropKept(oldest)) {
++		if (garbage != NULL && evicts >= GPU_KEEP_EVICT_MAX) {
++			return false;
++		}
++		struct gpu_kept * victim = NULL;
++
++		/*
++		 * Entry slots are shared in soft proportions when full, and byte-cap pressure protects
++		 * class 3 (>= 8 MiB) from being flushed to zero by smaller allocations. First evict the
++		 * oldest entry from any class above its soft target; if every class is within target,
++		 * entry-cap pressure evicts from the new entry's class and byte-cap pressure for < 8 MiB
++		 * entries restricts eviction to classes 0..2 before falling back to global oldest.
++		 */
++		for (uint32_t keptClass = 0; keptClass < 4; keptClass++) {
++			if (count[keptClass] > gGPUKeptTarget[keptClass] && oldest_by_class[keptClass] != NULL &&
++			    (victim == NULL || oldest_by_class[keptClass]->since < victim->since)) {
++				victim = oldest_by_class[keptClass];
++			}
++		}
++		if (victim == NULL) {
++			if (place == NULL) {
++				victim = oldest_by_class[gpuKeptClass(size)];
++			} else if (gpuKeptClass(size) < 3) {
++				for (uint32_t keptClass = 0; keptClass < 3; keptClass++) {
++					if (oldest_by_class[keptClass] != NULL &&
++					    (victim == NULL || oldest_by_class[keptClass]->since < victim->since)) {
++						victim = oldest_by_class[keptClass];
++					}
++				}
++			}
++		}
++		victim = victim != NULL ? victim : oldest;
++		if (!dropKept(victim, garbage)) {
+ 			return false;
+ 		}
++		/* no free place: the entry cap is what makes room; a free place and the bytes over: the byte cap */
++		gGPUStat.evict_entrycap += place == NULL;
++		gGPUStat.evict_bytecap += place != NULL;
+ 	}
+ 	place->memory = memory;
+ 	place->kernel = kernel != NULL ? kernel : (uint8_t *) OSDynamicCast(IOBufferMemoryDescriptor, memory)->getBytesNoCopy();
+@@ -283,7 +524,7 @@ AnnibaleGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint6
+ }
+ 
+ IOReturn
+-AnnibaleGPUUserClient::gemNew(struct msm_gem_new * request)
++AnnibaleGPUUserClient::gemNew(struct msm_gem_new * request, uint64_t * iova)
+ {
+ 	uint64_t size = round_page_64(request->size), began = mach_absolute_time();
+ 	struct gpu_buffer * b;
+@@ -292,7 +533,32 @@ AnnibaleGPUUserClient::gemNew(struct msm_gem_new * request)
+ 	if (size == 0 || size > GPU_BUFFER_MAX) {
+ 		return kIOReturnBadArgument;
+ 	}
+-	/* one kept of this size and kind, if there is one (the one kept last: likeliest still in the caches' way) */
++	/*
++	 * Small sizes in power-of-two buckets, so that near sizes share one kept buffer: an icon's
++	 * texture of 15 pages and another of 10 are both 64 KB here, where exact sizes would sit in
++	 * the pool side by side, each waiting for its own repetition. The program is never told a
++	 * size -- nothing in the interface hands it back -- so only the making and the matching see
++	 * the bucket, and the spare pages are mapped and unused, as a quarter-larger kept buffer's
++	 * always were. Sizes of GPU_BUCKET_TO and more are left as asked.
++	 */
++	if (size < GPU_BUCKET_TO) {
++		uint64_t bucket = PAGE_SIZE;
++
++		while (bucket < size) {
++			bucket <<= 1;
++		}
++		size = bucket;
++	}
++	/*
++	 * One kept of this kind and of this size or up to a quarter larger, if there is one: the smallest,
++	 * and of those the one kept last (likeliest still in the caches' way). CoreAnimation's blur
++	 * targets change size from frame to frame of an animation, and with exact sizes only the 160 MB
++	 * kept were given again in none of most 30 s windows of kernel-12377-idle1-w1's gestures while
++	 * backboardd made 218 buffers of 8 MB or more. The program sees the size it asked for; the rest
++	 * is mapped and unused.
++	 */
++	struct gpu_garbage garbage = {};
++
+ 	IOLockLock(gGPULock);
+ 	if (gGPUReported || !annibale_gpu_ready()) {
+ 		IOLockUnlock(gGPULock);
+@@ -302,37 +568,58 @@ AnnibaleGPUUserClient::gemNew(struct msm_gem_new * request)
+ 	uint64_t old;
+ 
+ 	nanoseconds_to_absolutetime(GPU_KEPT_SECONDS * NSEC_PER_SEC, &old);
++	bool size_seen = false;         /* the pool has an entry of the size asked, whatever its flags: a miss is for the flags */
++	uint32_t expired = 0;
++
+ 	for (uint32_t i = 0; i < GPU_KEPT; i++) {
+ 		struct gpu_kept * k = &fKept[i];
+ 
+-		if (k->memory != NULL && began - k->since > old && !dropKept(k)) {
+-			IOLockUnlock(gGPULock);
+-			return kIOReturnNotReady;
++		if (k->memory != NULL && began - k->since > old && expired < GPU_EXPIRE_BUDGET) {
++			if (!dropKept(k, &garbage)) {
++				IOLockUnlock(gGPULock);
++				gpuGarbageFlush(&garbage);
++				return kIOReturnNotReady;
++			}
++			gGPUStat.expire_drop++;
++			expired++;
+ 		}
+ 
+-		if (k->memory != NULL && k->size == size && k->flags == request->flags && (found == NULL || k->since > found->since)) {
+-			found = k;
++		if (k->memory != NULL && k->size >= size && k->size - size <= size / 4) {
++			size_seen = true;
++			if (k->flags == request->flags &&
++			    (found == NULL || k->size < found->size || (k->size == found->size && k->since > found->since))) {
++				found = k;
++			}
+ 		}
+ 	}
++	if (found == NULL) {
++		gGPUStat.miss_size += !size_seen;
++		gGPUStat.miss_flags += size_seen;
++	}
+ 	for (uint32_t n = 0; found != NULL && n < GPU_BUFFERS; n++) {
+ 		uint32_t h = (fNextBuffer + n) % GPU_BUFFERS;
+ 
+ 		if (fBuffers[h].memory == NULL) {
+ 			b = &fBuffers[h];
+ 			bzero(b, sizeof(*b));
+-			b->memory = found->memory;
+ 			b->kernel = found->kernel;
+ 			b->address = found->address;
+ 			b->size = found->size;
+ 			b->flags = found->flags;
++			b->pooled = true;
++			/* the memory reference is the slot's validity, published last for gemInfo's lock-free read */
++			__atomic_store_n(&b->memory, found->memory, __ATOMIC_RELEASE);
+ 			fNextBuffer = h + 1;
+ 			fBufferCount++;
+-			fBufferBytes += size;
++			fBufferBytes += found->size;
+ 			request->handle = h + 1;
++			if (iova) *iova = b->address;
+ 			found->memory = NULL;
+-			fKeptBytes -= size;
++			fKeptBytes -= found->size;
+ 			gGPUStat.given_again++;
++			gGPUStat.hit_by_size[gpuKeptClass(b->size)]++;
+ 			IOLockUnlock(gGPULock);
++			gpuGarbageFlush(&garbage);
+ 			if (gGPUKeep == 2) {
+ 				bzero(b->kernel, (size_t) b->size);
+ 			}
+@@ -340,6 +627,7 @@ AnnibaleGPUUserClient::gemNew(struct msm_gem_new * request)
+ 		}
+ 	}
+ 	IOLockUnlock(gGPULock);
++	gpuGarbageFlush(&garbage);
+ 	/* (the memory comes zeroed, and making it write-combined pushes the zeroes out of the cache) */
+ 	memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared |
+ 	    (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
+@@ -357,12 +645,15 @@ AnnibaleGPUUserClient::gemNew(struct msm_gem_new * request)
+ 	gGPUStat.locking += mach_absolute_time() - allocated;
+ 	b = newBuffer(memory, 0, size, request->flags, &request->handle);
+ 	if (b != NULL) {
+-		b->memory = memory;
+ 		b->kernel = (uint8_t *) memory->getBytesNoCopy();
++		b->pooled = true;
++		if (iova) *iova = b->address;
+ 		gGPUStat.made++;
+ 		gGPUStat.making += mach_absolute_time() - began;
+ 		gGPUStat.allocating += allocated - began;
+-		gGPUStat.made_by_size[size < (64u << 10) ? 0 : size < (1u << 20) ? 1 : size < (8u << 20) ? 2 : 3]++;
++		gGPUStat.made_by_size[gpuKeptClass(size)]++;
++		/* the memory reference is the slot's validity, published last for gemInfo's lock-free read */
++		__atomic_store_n(&b->memory, memory, __ATOMIC_RELEASE);
+ 	}
+ 	IOLockUnlock(gGPULock);
+ 	if (b == NULL) {
+@@ -434,9 +725,11 @@ AnnibaleGPUUserClient::surfaceBuffer(struct annibale_surface * request)
+ 		memory->release();
+ 		MiniIOSurfaceDrop(s);
+ 	} else if ((b = newBuffer(s->memory, PAGE_SIZE, size, 0, &request->handle)) != NULL) {
+-		b->memory = memory;
+ 		b->kernel = s->kbase + PAGE_SIZE;
+ 		b->surface = s;
++		b->pooled = false;
++		/* the memory reference is the slot's validity, published last for gemInfo's lock-free read */
++		__atomic_store_n(&b->memory, memory, __ATOMIC_RELEASE);
+ 		gGPUStat.surfaces++;
+ 	}
+ 	gGPUStat.taking += mach_absolute_time() - began;
+@@ -495,8 +788,10 @@ AnnibaleGPUUserClient::memoryBuffer(struct annibale_memory * request)
+ 	}
+ 	IOLockLock(gGPULock);
+ 	if (!gGPUReported && annibale_gpu_ready() && (b = newBuffer(memory, 0, request->size, flags, &request->handle)) != NULL) {
+-		b->memory = memory;
+ 		b->kernel = NULL;
++		b->pooled = false;
++		/* the memory reference is the slot's validity, published last for gemInfo's lock-free read */
++		__atomic_store_n(&b->memory, memory, __ATOMIC_RELEASE);
+ 	}
+ 	IOLockUnlock(gGPULock);
+ 	if (b == NULL) {
+diff --git a/iokit/Kernel/AnnibaleGPUSubmit.inc b/iokit/Kernel/AnnibaleGPUSubmit.inc
+index 10e627c..1c5c59e 100644
+--- a/iokit/Kernel/AnnibaleGPUSubmit.inc
++++ b/iokit/Kernel/AnnibaleGPUSubmit.inc
+@@ -11,6 +11,7 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request)
+ 	IOReturn ret = kIOReturnBadArgument;
+ 	const bool a830 = annibale_platform_is_annibale();
+ 	bool noop = false;                              /* (a test: the fence is given, the commands are not) */
++	struct gpu_garbage garbage = {};
+ 
+ 	if (a830 && ((request->flags & ~MSM_SUBMIT_NO_IMPLICIT) != MSM_PIPE_3D0 ||
+ 	    request->in_syncobjs || request->out_syncobjs || request->nr_in_syncobjs ||
+@@ -131,6 +132,29 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request)
+ 		ret = kIOReturnNotReady;
+ 		goto out;
+ 	}
++	/*
++	 * DPU zero-copy: a full-screen surface the panel is scanning (or has just been pointed at)
++	 * must not be written by the GPU until the panel has switched to the other surface. Wait
++	 * without holding gGPULock: the display's thread needs it to check the GPU and flip.
++	 */
++	for (uint32_t i = 0; i < request->nr_bos; i++) {
++		struct gpu_buffer * b = buffer(bos[i].handle);
++		MiniIOSurface * s;
++
++		if (b == NULL || (s = b->surface) == NULL || !annibale_display_surface_busy(s)) {
++			continue;
++		}
++		s->retain();
++		IOLockUnlock(gGPULock);
++		annibale_display_wait_surface(s);
++		s->release();
++		IOLockLock(gGPULock);
++		if (gGPUReported || !annibale_gpu_ready()) {
++			IOLockUnlock(gGPULock);
++			ret = kIOReturnNotReady;
++			goto out;
++		}
++	}
+ 	/*
+ 	 * The GPU reads memory and writes memory. What this processor's cache holds of an IOSurface
+ 	 * (somebody has written it, or has read it, as the display's driver does, and the GPU is to
+@@ -219,7 +243,7 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request)
+ 			}
+ 		}
+ 	}
+-	reap();
++	reap(&garbage, GPU_REAP_SUBMIT_BUDGET);
+ 	if (fSubmits++ < 4) {
+ 		IOLog("AnnibaleGPU: submission %u: %u command buffers, the first at %#llx, %u words\n", request->fence, count,
+ 		    addresses[0], words[0]);
+@@ -248,11 +272,14 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request)
+ 		absolutetime_to_nanoseconds(gGPUStat.allocating, &allocating);
+ 		absolutetime_to_nanoseconds(gGPUStat.locking, &locking);
+ 		IOLog("AnnibaleGPU: buffers: %u made in %llu us each (%llu getting the memory, %llu waiting for the GPU lock; %u under "
+-		    "64 KB, %u under 1 MB, %u under 8 MB, %u larger), %u kept ones given again (%llu MB kept)\n",
++		    "64 KB, %u under 1 MB, %u under 8 MB, %u larger), %u kept ones given again (%u/%u/%u/%u by size; %llu MB kept; "
++		    "%u miss size, %u miss flags; %u evicted for room, %u for bytes, %u expired)\n",
+ 		    gGPUStat.made, gGPUStat.made ? making / NSEC_PER_USEC / gGPUStat.made : 0,
+ 		    gGPUStat.made ? allocating / NSEC_PER_USEC / gGPUStat.made : 0,
+ 		    gGPUStat.made ? locking / NSEC_PER_USEC / gGPUStat.made : 0, gGPUStat.made_by_size[0], gGPUStat.made_by_size[1],
+-		    gGPUStat.made_by_size[2], gGPUStat.made_by_size[3], gGPUStat.given_again, fKeptBytes >> 20);
++		    gGPUStat.made_by_size[2], gGPUStat.made_by_size[3], gGPUStat.given_again, gGPUStat.hit_by_size[0], gGPUStat.hit_by_size[1],
++		    gGPUStat.hit_by_size[2], gGPUStat.hit_by_size[3], fKeptBytes >> 20, gGPUStat.miss_size, gGPUStat.miss_flags,
++		    gGPUStat.evict_entrycap, gGPUStat.evict_bytecap, gGPUStat.expire_drop);
+ 		/* Three messages, one record each: what a window's submissions cost here, what the GPU did
+ 		 * with them, and what they named. */
+ 		IOLog("AnnibaleGPU: %u submissions in %llu ms: %llu us each in the kernel, %llu of them waiting for room in the queue; "
+@@ -294,6 +321,7 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request)
+ 		bzero(&gGPUStat, sizeof(gGPUStat));
+ 	}
+ 	IOLockUnlock(gGPULock);
++	gpuGarbageFlush(&garbage);
+ 	ret = request->fence != 0 ? kIOReturnSuccess : kIOReturnTimeout;
+ out:
+ 	{
+diff --git a/iokit/Kernel/MiniFramebufferDCS.inc b/iokit/Kernel/MiniFramebufferDCS.inc
+index f81f1fc..cf45f3c 100644
+--- a/iokit/Kernel/MiniFramebufferDCS.inc
++++ b/iokit/Kernel/MiniFramebufferDCS.inc
+@@ -45,6 +45,7 @@
+ #define DCS_DEFAULT             4u              /* fb_dcs without the boot-arg */
+ 
+ static TUNABLE(uint32_t, gDcs, "fb_dcs", DCS_DEFAULT);
++static TUNABLE(uint32_t, gPanelHz, "fb_panel_hz", 0);
+ 
+ #define DCS_DSI0_PHYS           0x0ae94000UL
+ #define DCS_DSI_SIZE            0x1000UL
+@@ -359,6 +360,66 @@ dcs_write_checked(uint32_t value)
+ 	return dcs.state != DCS_FAILED;
+ }
+ 
++
++/*
++ * Panel timing switch: DCS sequence of timing@0 (120 Hz) in the K2_0A_MP device tree
++ * (qcom,mdss-dsi-timing-switch-command), packed as one FIFO command stream (header
++ * words from Qualcomm's dsi_ctrl_copy_and_pad_cmd: [data0, data1, type, flags] for
++ * short packets, [length, 0, 0x39, flags] + payload for long ones; last only on the
++ * final packet, as dsi_panel_tx_cmd_set sends them).
++ */
++static const uint32_t dcs_timing_120[] = {
++	0x00150860u,                    /* 15 .. 02 60 08 */
++	0x40390003u, 0xff5a5af0u,       /* 39 .. 03 F0 5A 5A */
++	0x40390003u, 0xff5a5afcu,       /* 39 .. 03 FC 5A 5A */
++	0x001555b0u,                    /* 15 .. 02 B0 55 */
++	0x00150ed1u,                    /* 15 .. 02 D1 0E */
++	0x001507f7u,                    /* 15 .. 02 F7 07 */
++	0x40390003u, 0xffa5a5fcu,       /* 39 .. 03 FC A5 A5 */
++	0xc0390003u, 0xffa5a5f0u,       /* 39 01 .. 03 F0 A5 A5 (last) */
++};
++
++/* With dcs.lock held. */
++static bool
++dcs_panel_switch(uint32_t hz)
++{
++	struct dcs_regs b, a;
++	const char * why;
++	uint32_t frames;
++	uint64_t began, us;
++
++	if (hz != 120) {
++		IOLog("MiniIOMobileFramebuffer: dcs: panel timing %u Hz is not known (only 120)\n", hz);
++		return false;
++	}
++	dcs_snap(&b);
++	began = mach_absolute_time();
++	why = dcs_send(dcs_timing_120, sizeof(dcs_timing_120) / sizeof(dcs_timing_120[0]),
++	    sizeof(dcs_timing_120));
++	absolutetime_to_nanoseconds(mach_absolute_time() - began, &us);
++	us /= NSEC_PER_USEC;
++	dcs_snap(&a);
++	if (why == NULL) {
++		why = dcs_problem(&b, &a);
++	}
++	if (why != NULL) {
++		IOLog("MiniIOMobileFramebuffer: dcs: panel timing switch to 120 FAILED: %s; status %08x fifo %08x timeout %08x "
++		    "int %08x ack %08x\n", why, a.status, a.fifo, a.timeout, a.ints, a.ack);
++		dcs_fail(why);
++		return false;
++	}
++	frames = dcs_frames();
++	IOSleep(100);
++	frames = dcs_frames() - frames;
++	IOLog("MiniIOMobileFramebuffer: dcs: panel timing switch to 120 sent in %llu us; intf1 frames +%u in 100 ms\n", us,
++	    frames);
++	if (frames == 0) {
++		dcs_fail("INTF1's frames stopped after the timing switch");
++		return false;
++	}
++	return true;
++}
++
+ /* fb_dcs 1 and up, once: the controller as the loader left it; NULL when it is the one these packets are for. */
+ static const char *
+ dcs_look(void)
+@@ -437,6 +498,9 @@ dcs_test(void)
+ 		}
+ 		dcs_write(saved_v, true);
+ 	}
++	if (gDcs >= 4 && gPanelHz != 0 && dcs.state != DCS_FAILED) {
++		(void) dcs_panel_switch(gPanelHz);
++	}
+ 	IOLog("MiniIOMobileFramebuffer: dcs: %s\n", gDcs >= 4 ? "brightness goes to the panel" : "tests done, nothing more sent");
+ }
+ 
+diff --git a/iokit/Kernel/MiniFramebufferDpuScale.inc b/iokit/Kernel/MiniFramebufferDpuScale.inc
+new file mode 100644
+index 0000000..25764ce
+--- /dev/null
++++ b/iokit/Kernel/MiniFramebufferDpuScale.inc
+@@ -0,0 +1,463 @@
++/*
++ * DPU 7.0 (SM8350) QSEED3LITE hardware scaling of a single full-screen layer: boot-arg
++ * fb_dpu_scale=1 (default 0).
++ *
++ * The presenter copies the 1320x2868 BGRA surface into the A/B scanout buffers without any
++ * per-pixel work, and vig0/vig1 (lm0/lm1, 720+720 columns of the 1440x3200 panel) scale it in
++ * hardware: QSEED3LITE at SSPP + 0xa00 (mainline dpu_7_0_sm8350.h, _VIG_SBLK / dpu_hw_util.c).
++ * Any other layer count, rectangle or format falls back to the CPU path and restores the boot
++ * 1:1 register snapshot.
++ *
++ * Included by MiniFramebufferFlip.inc after MiniFramebufferDCS.inc.
++ */
++extern "C" void loader_live_screen(uint64_t physical, uint32_t width, uint32_t height, uint32_t stride);
++static const uint8_t * dpu_smmu_restore_source(int shown, const uint8_t * fallback);
++static void dpu_smmu_stop_zero_copy(void);
++
++static TUNABLE(uint32_t, gDpuScale, "fb_dpu_scale", 0);
++
++#define FLIP_SSPP_SRC_UNPACK_PATTERN    0x034u
++#define FLIP_SSPP_SW_PIX_EXT_C0_LR      0x100u
++#define FLIP_SSPP_SW_PIX_EXT_C0_TB      0x104u
++#define FLIP_SSPP_SW_PIX_EXT_C0_REQ     0x108u
++#define FLIP_SSPP_SW_PIX_EXT_C1C2_LR    0x110u
++#define FLIP_SSPP_SW_PIX_EXT_C1C2_TB    0x114u
++#define FLIP_SSPP_SW_PIX_EXT_C1C2_REQ   0x118u
++#define FLIP_SSPP_SW_PIX_EXT_C3_LR      0x120u
++#define FLIP_SSPP_SW_PIX_EXT_C3_TB      0x124u
++#define FLIP_SSPP_SW_PIX_EXT_C3_REQ     0x128u
++
++#define FLIP_QSEED3_OFFSET              0xa00u
++#define FLIP_QSEED3_OP_MODE             0x04u
++#define FLIP_QSEED3_PHASE_STEP_Y_H      0x10u
++#define FLIP_QSEED3_PHASE_STEP_Y_V      0x14u
++#define FLIP_QSEED3_PHASE_STEP_UV_H     0x18u
++#define FLIP_QSEED3_PHASE_STEP_UV_V     0x1cu
++#define FLIP_QSEED3_PRELOAD             0x20u
++#define FLIP_QSEED3_SRC_SIZE_Y_RGB_A    0x40u
++#define FLIP_QSEED3_SRC_SIZE_UV         0x44u
++#define FLIP_QSEED3_DST_SIZE            0x48u
++#define FLIP_QSEED3_PHASE_INIT_Y_H      0x90u
++#define FLIP_QSEED3_PHASE_INIT_Y_V      0x94u
++#define FLIP_QSEED3_PHASE_INIT_UV_H     0x98u
++#define FLIP_QSEED3_PHASE_INIT_UV_V     0x9cu
++
++#define FLIP_SRC_FORMAT_DX_BIT          (1u << 14)
++#define FLIP_QSEED3_PHASE_SHIFT         21u
++#define FLIP_QSEED3_PHASE_UNIT          (1u << FLIP_QSEED3_PHASE_SHIFT)
++#define FLIP_QSEED3_PHASE_INIT_MASK     0x1fffffu
++#define FLIP_QSEED3_PHASE_STEP_MASK     0xffffffu
++#define FLIP_QSEED3_OP_ENABLE           (1u << 0)
++#define FLIP_QSEED3_OP_ALPHA_EN         (1u << 10)
++#define FLIP_QSEED3_OP_8BIT             (1u << 14)
++#define FLIP_QSEED3_OP_FILTER_BIL       (3u << 16)
++#define FLIP_QSEED3_OP_ALPHA_BIL        (1u << 29)
++#define FLIP_QSEED3_OP_BLEND_CFG        (1u << 31)
++#define FLIP_QSEED3_PRELOAD_QSEED4      ((4u << 0) | (2u << 8) | (4u << 16) | (2u << 24))
++#define FLIP_FOURCC_BGRA                0x42475241u     /* 'BGRA' */
++
++struct dpu_pipe_saved {
++	uint32_t src_size, src_xy, out_size, out_xy, ystride0;
++	uint32_t src_format, unpack_pattern, op_mode;
++	uint32_t pe_lr[3], pe_tb[3], pe_req[3];
++	uint32_t q_op_mode, q_step_yh, q_step_yv, q_step_uvh, q_step_uvv;
++	uint32_t q_preload, q_src_y, q_src_uv, q_dst;
++	uint32_t q_init_yh, q_init_yv, q_init_uvh, q_init_uvv;
++};
++
++struct dpu_scale_plan_t {
++	uint32_t src_x[2], src_w[2], dst_x[2], dst_w[2];
++	uint32_t src_h, dst_h, stride;
++	uint32_t src_format, unpack_pattern;
++	uint32_t phase_step_h, phase_step_v;
++	uint32_t init_phase_x[2], init_phase_y;
++	uint32_t preload, qseed_op_mode;
++	bool     scale_enable;
++};
++
++static struct {
++	bool                    capable;
++	bool                    active;
++	uint32_t                dst_w[2], dst_h;
++	uint32_t                src_w, src_h, stride, fmt;
++	struct dpu_pipe_saved   boot[2];
++	uint64_t                frames;
++} dpuScale;
++
++static void
++dpu_pipe_save(unsigned p, struct dpu_pipe_saved * s)
++{
++	uint32_t b = FLIP_MDP + flipPipe[p].base;
++	uint32_t q = b + FLIP_QSEED3_OFFSET;
++
++	s->src_size = flip_rd(b + FLIP_SSPP_SRC_SIZE);
++	s->src_xy = flip_rd(b + FLIP_SSPP_SRC_XY);
++	s->out_size = flip_rd(b + FLIP_SSPP_OUT_SIZE);
++	s->out_xy = flip_rd(b + FLIP_SSPP_OUT_XY);
++	s->ystride0 = flip_rd(b + FLIP_SSPP_YSTRIDE0);
++	s->src_format = flip_rd(b + FLIP_SSPP_SRC_FORMAT);
++	s->unpack_pattern = flip_rd(b + FLIP_SSPP_SRC_UNPACK_PATTERN);
++	s->op_mode = flip_rd(b + FLIP_SSPP_OP_MODE);
++	s->pe_lr[0] = flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C0_LR);
++	s->pe_tb[0] = flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C0_TB);
++	s->pe_req[0] = flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C0_REQ);
++	s->pe_lr[1] = flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C1C2_LR);
++	s->pe_tb[1] = flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C1C2_TB);
++	s->pe_req[1] = flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C1C2_REQ);
++	s->pe_lr[2] = flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C3_LR);
++	s->pe_tb[2] = flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C3_TB);
++	s->pe_req[2] = flip_rd(b + FLIP_SSPP_SW_PIX_EXT_C3_REQ);
++	s->q_op_mode = flip_rd(q + FLIP_QSEED3_OP_MODE);
++	s->q_step_yh = flip_rd(q + FLIP_QSEED3_PHASE_STEP_Y_H);
++	s->q_step_yv = flip_rd(q + FLIP_QSEED3_PHASE_STEP_Y_V);
++	s->q_step_uvh = flip_rd(q + FLIP_QSEED3_PHASE_STEP_UV_H);
++	s->q_step_uvv = flip_rd(q + FLIP_QSEED3_PHASE_STEP_UV_V);
++	s->q_preload = flip_rd(q + FLIP_QSEED3_PRELOAD);
++	s->q_src_y = flip_rd(q + FLIP_QSEED3_SRC_SIZE_Y_RGB_A);
++	s->q_src_uv = flip_rd(q + FLIP_QSEED3_SRC_SIZE_UV);
++	s->q_dst = flip_rd(q + FLIP_QSEED3_DST_SIZE);
++	s->q_init_yh = flip_rd(q + FLIP_QSEED3_PHASE_INIT_Y_H);
++	s->q_init_yv = flip_rd(q + FLIP_QSEED3_PHASE_INIT_Y_V);
++	s->q_init_uvh = flip_rd(q + FLIP_QSEED3_PHASE_INIT_UV_H);
++	s->q_init_uvv = flip_rd(q + FLIP_QSEED3_PHASE_INIT_UV_V);
++}
++
++static void
++dpu_pipe_restore(unsigned p, const struct dpu_pipe_saved * s)
++{
++	uint32_t b = FLIP_MDP + flipPipe[p].base;
++	uint32_t q = b + FLIP_QSEED3_OFFSET;
++
++	flip_wr(b + FLIP_SSPP_SRC_SIZE, s->src_size);
++	flip_wr(b + FLIP_SSPP_SRC_XY, s->src_xy);
++	flip_wr(b + FLIP_SSPP_OUT_SIZE, s->out_size);
++	flip_wr(b + FLIP_SSPP_OUT_XY, s->out_xy);
++	flip_wr(b + FLIP_SSPP_YSTRIDE0, s->ystride0);
++	flip_wr(b + FLIP_SSPP_SRC_FORMAT, s->src_format);
++	flip_wr(b + FLIP_SSPP_SRC_UNPACK_PATTERN, s->unpack_pattern);
++	flip_wr(b + FLIP_SSPP_OP_MODE, s->op_mode);
++	flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C0_LR, s->pe_lr[0]);
++	flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C0_TB, s->pe_tb[0]);
++	flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C0_REQ, s->pe_req[0]);
++	flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C1C2_LR, s->pe_lr[1]);
++	flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C1C2_TB, s->pe_tb[1]);
++	flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C1C2_REQ, s->pe_req[1]);
++	flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C3_LR, s->pe_lr[2]);
++	flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C3_TB, s->pe_tb[2]);
++	flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C3_REQ, s->pe_req[2]);
++	flip_wr(q + FLIP_QSEED3_PHASE_INIT_Y_H, s->q_init_yh);
++	flip_wr(q + FLIP_QSEED3_PHASE_INIT_Y_V, s->q_init_yv);
++	flip_wr(q + FLIP_QSEED3_PHASE_INIT_UV_H, s->q_init_uvh);
++	flip_wr(q + FLIP_QSEED3_PHASE_INIT_UV_V, s->q_init_uvv);
++	flip_wr(q + FLIP_QSEED3_PHASE_STEP_Y_H, s->q_step_yh);
++	flip_wr(q + FLIP_QSEED3_PHASE_STEP_Y_V, s->q_step_yv);
++	flip_wr(q + FLIP_QSEED3_PHASE_STEP_UV_H, s->q_step_uvh);
++	flip_wr(q + FLIP_QSEED3_PHASE_STEP_UV_V, s->q_step_uvv);
++	flip_wr(q + FLIP_QSEED3_PRELOAD, s->q_preload);
++	flip_wr(q + FLIP_QSEED3_SRC_SIZE_Y_RGB_A, s->q_src_y);
++	flip_wr(q + FLIP_QSEED3_SRC_SIZE_UV, s->q_src_uv);
++	flip_wr(q + FLIP_QSEED3_DST_SIZE, s->q_dst);
++	flip_wr(q + FLIP_QSEED3_OP_MODE, s->q_op_mode);
++}
++
++static bool
++dpu_scale_plan(uint32_t src_w, uint32_t src_h, uint32_t dst_w0, uint32_t dst_w1, uint32_t dst_h,
++    uint32_t stride, uint32_t fmt, uint32_t boot_format, uint32_t boot_unpack, struct dpu_scale_plan_t * out)
++{
++	uint32_t dst_w = dst_w0 + dst_w1;
++	uint32_t step_h, step_v, split_x;
++	int64_t init_x0, init_y, seam_pos, init_x1;
++
++	if (fmt != FLIP_FOURCC_BGRA || dst_w0 == 0 || dst_w1 == 0 || dst_h == 0) {
++		return false;
++	}
++	if (src_w == 0 || src_h == 0 || src_w > dst_w * 4u || dst_w > src_w * 4u ||
++	    src_h > dst_h * 4u || dst_h > src_h * 4u) {
++		return false;
++	}
++	if (stride < src_w * 4u || (stride & 3u) != 0) {
++		return false;
++	}
++
++	step_h = (uint32_t) (((uint64_t) src_w << FLIP_QSEED3_PHASE_SHIFT) / dst_w);
++	step_v = (uint32_t) (((uint64_t) src_h << FLIP_QSEED3_PHASE_SHIFT) / dst_h);
++	init_x0 = ((int64_t) step_h - (int64_t) FLIP_QSEED3_PHASE_UNIT) / 2;
++	init_y = ((int64_t) step_v - (int64_t) FLIP_QSEED3_PHASE_UNIT) / 2;
++	if (init_x0 < 0) {
++		init_x0 = 0;
++	}
++	/* The source position of the first destination pixel of pipe 1, split at the seam. */
++	seam_pos = init_x0 + (int64_t) dst_w0 * (int64_t) step_h;
++	split_x = (uint32_t) (seam_pos >> FLIP_QSEED3_PHASE_SHIFT);
++	init_x1 = seam_pos - ((int64_t) split_x << FLIP_QSEED3_PHASE_SHIFT);
++
++	if (split_x == 0 || split_x >= src_w) {
++		return false;
++	}
++
++	out->src_x[0] = 0;
++	out->src_w[0] = split_x + 2u;
++	if (out->src_w[0] > src_w) {
++		out->src_w[0] = src_w;
++	}
++	out->src_x[1] = split_x;
++	out->src_w[1] = src_w - split_x;
++	out->dst_x[0] = 0;
++	out->dst_w[0] = dst_w0;
++	out->dst_x[1] = dst_w0;
++	out->dst_w[1] = dst_w1;
++	out->src_h = src_h;
++	out->dst_h = dst_h;
++	out->stride = stride;
++	out->src_format = boot_format & ~FLIP_SRC_FORMAT_DX_BIT;
++	out->unpack_pattern = boot_unpack;
++	out->phase_step_h = step_h & FLIP_QSEED3_PHASE_STEP_MASK;
++	out->phase_step_v = step_v & FLIP_QSEED3_PHASE_STEP_MASK;
++	out->init_phase_x[0] = (uint32_t) init_x0 & FLIP_QSEED3_PHASE_INIT_MASK;
++	out->init_phase_x[1] = (uint32_t) init_x1 & FLIP_QSEED3_PHASE_INIT_MASK;
++	out->init_phase_y = (uint32_t) init_y & FLIP_QSEED3_PHASE_INIT_MASK;
++	out->preload = FLIP_QSEED3_PRELOAD_QSEED4;
++	out->scale_enable = (src_w != dst_w || src_h != dst_h);
++	out->qseed_op_mode = FLIP_QSEED3_OP_ALPHA_EN | FLIP_QSEED3_OP_ALPHA_BIL | FLIP_QSEED3_OP_8BIT;
++	if (out->scale_enable) {
++		out->qseed_op_mode |= FLIP_QSEED3_OP_ENABLE | FLIP_QSEED3_OP_FILTER_BIL | FLIP_QSEED3_OP_BLEND_CFG;
++	}
++	return true;
++}
++
++static void
++dpu_scale_init(void)
++{
++	uint32_t w0, h0, w1, h1;
++
++	dpuScale.capable = false;
++	dpuScale.active = false;
++	dpuScale.frames = 0;
++	if (gDpuScale == 0 || flip.pipes != 0x3u || flip.offset[0] != 0 || flip.offset[1] != 0) {
++		return;
++	}
++	dpu_pipe_save(0, &dpuScale.boot[0]);
++	dpu_pipe_save(1, &dpuScale.boot[1]);
++	w0 = dpuScale.boot[0].out_size & 0xffffu;
++	h0 = dpuScale.boot[0].out_size >> 16;
++	w1 = dpuScale.boot[1].out_size & 0xffffu;
++	h1 = dpuScale.boot[1].out_size >> 16;
++	if (w0 == 0 || w1 == 0 || h0 == 0 || h0 != h1 ||
++	    dpuScale.boot[0].out_xy != 0 || dpuScale.boot[1].out_xy != w0) {
++		return;
++	}
++	dpuScale.dst_w[0] = w0;
++	dpuScale.dst_w[1] = w1;
++	dpuScale.dst_h = h0;
++	dpuScale.capable = true;
++	IOLog("MiniIOMobileFramebuffer: flip: DPU QSEED3LITE scaling ready (%u+%ux%u, buffer %u MiB, boot fmt %08x "
++	    "unpack %08x)\n", w0, w1, h0, flip.bytes >> 20, dpuScale.boot[0].src_format,
++	    dpuScale.boot[0].unpack_pattern);
++}
++
++static bool
++flip_config_scale(uint32_t src_w, uint32_t src_h, uint32_t stride, uint32_t fmt)
++{
++	struct dpu_scale_plan_t plan;
++
++	if (gDpuScale == 0 || !flip.ready || !dpuScale.capable) {
++		return false;
++	}
++	if ((uint64_t) src_h * (uint64_t) stride > (uint64_t) flip.bytes) {
++		return false;
++	}
++	if (dpuScale.active && dpuScale.src_w == src_w && dpuScale.src_h == src_h &&
++	    dpuScale.stride == stride && dpuScale.fmt == fmt) {
++		return true;
++	}
++	if (!dpu_scale_plan(src_w, src_h, dpuScale.dst_w[0], dpuScale.dst_w[1], dpuScale.dst_h,
++	    stride, fmt, dpuScale.boot[0].src_format, dpuScale.boot[0].unpack_pattern, &plan)) {
++		return false;
++	}
++	for (unsigned p = 0; p < 2; p++) {
++		uint32_t b = FLIP_MDP + flipPipe[p].base;
++		uint32_t q = b + FLIP_QSEED3_OFFSET;
++		uint32_t src_sz = (plan.src_h << 16) | plan.src_w[p];
++		uint32_t dst_sz = (plan.dst_h << 16) | plan.dst_w[p];
++
++		flip_wr(b + FLIP_SSPP_SRC_SIZE, src_sz);
++		flip_wr(b + FLIP_SSPP_SRC_XY, plan.src_x[p]);
++		flip_wr(b + FLIP_SSPP_OUT_SIZE, dst_sz);
++		flip_wr(b + FLIP_SSPP_OUT_XY, plan.dst_x[p]);
++		flip_wr(b + FLIP_SSPP_YSTRIDE0, plan.stride);
++		flip_wr(b + FLIP_SSPP_SRC_FORMAT, plan.src_format);
++		flip_wr(b + FLIP_SSPP_SRC_UNPACK_PATTERN, plan.unpack_pattern);
++		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C0_LR, 0);
++		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C0_TB, 0);
++		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C0_REQ, src_sz);
++		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C1C2_LR, 0);
++		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C1C2_TB, 0);
++		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C1C2_REQ, src_sz);
++		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C3_LR, 0);
++		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C3_TB, 0);
++		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C3_REQ, src_sz);
++		if (plan.scale_enable) {
++			flip_wr(q + FLIP_QSEED3_PHASE_INIT_Y_H, plan.init_phase_x[p]);
++			flip_wr(q + FLIP_QSEED3_PHASE_INIT_Y_V, plan.init_phase_y);
++			flip_wr(q + FLIP_QSEED3_PHASE_INIT_UV_H, plan.init_phase_x[p]);
++			flip_wr(q + FLIP_QSEED3_PHASE_INIT_UV_V, plan.init_phase_y);
++			flip_wr(q + FLIP_QSEED3_PHASE_STEP_Y_H, plan.phase_step_h);
++			flip_wr(q + FLIP_QSEED3_PHASE_STEP_Y_V, plan.phase_step_v);
++			flip_wr(q + FLIP_QSEED3_PHASE_STEP_UV_H, plan.phase_step_h);
++			flip_wr(q + FLIP_QSEED3_PHASE_STEP_UV_V, plan.phase_step_v);
++			flip_wr(q + FLIP_QSEED3_PRELOAD, plan.preload);
++			flip_wr(q + FLIP_QSEED3_SRC_SIZE_Y_RGB_A, src_sz);
++			flip_wr(q + FLIP_QSEED3_SRC_SIZE_UV, src_sz);
++			flip_wr(q + FLIP_QSEED3_DST_SIZE, dst_sz);
++		}
++		flip_wr(q + FLIP_QSEED3_OP_MODE, plan.qseed_op_mode);
++	}
++	dpuScale.active = true;
++	dpuScale.src_w = src_w;
++	dpuScale.src_h = src_h;
++	dpuScale.stride = stride;
++	dpuScale.fmt = fmt;
++	return true;
++}
++
++static void
++flip_restore_boot_scale(void)
++{
++	if (!dpuScale.active) {
++		return;
++	}
++	dpu_pipe_restore(0, &dpuScale.boot[0]);
++	dpu_pipe_restore(1, &dpuScale.boot[1]);
++	dpuScale.active = false;
++	dpu_smmu_stop_zero_copy();
++	dpuScale.src_w = dpuScale.src_h = dpuScale.stride = dpuScale.fmt = 0;
++}
++
++static void
++dpu_scale_report_scanout(uint64_t pa)
++{
++	if (dpuScale.active) {
++		loader_live_screen(pa, dpuScale.src_w, dpuScale.src_h, dpuScale.stride);
++	}
++}
++
++static bool
++flip_dpu_scale_fallback(void)
++{
++	if (!dpuScale.active) {
++		return false;
++	}
++	flip_restore_boot_scale();
++	return true;
++}
++
++static bool
++flip_dpu_scale_prepare(uint8_t * dst_buf, const uint8_t * pixels, uint32_t surf_w, uint32_t surf_h,
++    uint32_t stride, uint32_t fmt, int32_t sx, int32_t sy, int32_t sw, int32_t sh,
++    int32_t px0, int32_t py0, int32_t px1, int32_t py1, uint32_t panel_w, uint32_t panel_h,
++    uint32_t * copy_stride_out, bool * whole_surf_out)
++{
++	bool whole_surf;
++	uint32_t copy_stride;
++
++	if (gDpuScale == 0 || !flip.ready || !dpuScale.capable || dst_buf == NULL || pixels == NULL) {
++		return false;
++	}
++	if (px0 != 0 || py0 != 0 || px1 != (int32_t) panel_w || py1 != (int32_t) panel_h) {
++		return false;
++	}
++	if (sw <= 0 || sh <= 0 || sx < 0 || sy < 0 ||
++	    (uint32_t) (sx + sw) > surf_w || (uint32_t) (sy + sh) > surf_h) {
++		return false;
++	}
++	copy_stride = (uint32_t) sw * 4u;
++	whole_surf = (sx == 0 && sy == 0 && (uint32_t) sw == surf_w && (uint32_t) sh == surf_h &&
++	    stride == copy_stride);
++	if (!flip_config_scale((uint32_t) sw, (uint32_t) sh, copy_stride, fmt)) {
++		return false;
++	}
++	*copy_stride_out = copy_stride;
++	*whole_surf_out = whole_surf;
++	return true;
++}
++
++static void
++dpu_scale_copy_rows(uint8_t * dst_buf, const uint8_t * pixels, uint32_t stride, uint32_t copy_stride,
++    int32_t sx, int32_t sy, int32_t r0, int32_t r1, bool whole_surf)
++{
++	if (r1 <= r0) {
++		return;
++	}
++	if (whole_surf) {
++		memcpy(dst_buf + (size_t) r0 * stride, pixels + (size_t) r0 * stride,
++		    (size_t) (r1 - r0) * stride);
++	} else {
++		for (int32_t y = r0; y < r1; y++) {
++			memcpy(dst_buf + (size_t) y * copy_stride,
++			    pixels + (size_t) (sy + y) * stride + (size_t) sx * 4u, copy_stride);
++		}
++	}
++}
++
++static void
++flip_dpu_scale_finish(void)
++{
++	flip.band0 = 0;
++	flip.band1 = (int32_t) flip.rows;
++	flip.drew = true;
++	dpuScale.frames++;
++}
++
++static bool
++flip_dpu_scale_restore(bool poweroff)
++{
++	uint32_t panel_w, panel_h, dst_stride;
++
++	if (!dpuScale.active) {
++		return false;
++	}
++	if (poweroff) {
++		flip_restore_boot_scale();
++		if (flip.ownScreen) {
++			flip.pa[0] = flip.bootPa;
++			flip.va[0] = flip.bootVa;
++		}
++		bzero(flip.va[0], flip.bytes);
++		bzero(flip.va[1], flip.bytes);
++		return true;
++	}
++	panel_w = dpuScale.dst_w[0] + dpuScale.dst_w[1];
++	panel_h = dpuScale.dst_h;
++	dst_stride = dpuScale.boot[0].ystride0;
++	{
++		const uint8_t * src_buf = dpu_smmu_restore_source(flip.shown, flip.va[flip.shown]);
++		uint8_t * tmp_buf = flip.va[flip.shown ^ 1];
++
++		if (src_buf != NULL && tmp_buf != NULL && dst_stride >= panel_w * 4u &&
++		    (uint64_t) panel_h * dst_stride <= flip.bytes) {
++			for (uint32_t y = 0; y < panel_h; y++) {
++				uint32_t sy = (uint32_t) ((uint64_t) y * dpuScale.src_h / panel_h);
++				const uint32_t * srow = (const uint32_t *) (src_buf + (size_t) sy * dpuScale.stride);
++				uint32_t * drow = (uint32_t *) (tmp_buf + (size_t) y * dst_stride);
++
++				for (uint32_t x = 0; x < panel_w; x++) {
++					uint32_t sx = (uint32_t) ((uint64_t) x * dpuScale.src_w / panel_w);
++
++					drow[x] = srow[sx];
++				}
++			}
++			if (flip.ownScreen) {
++				memcpy(flip.bootVa, tmp_buf, flip.bytes);
++			} else if (flip.shown == 0) {
++				memcpy(flip.va[0], tmp_buf, flip.bytes);
++			}
++		}
++	}
++	flip_restore_boot_scale();
++	if (flip.ownScreen) {
++		flip.pa[0] = flip.bootPa;
++		flip.va[0] = flip.bootVa;
++	}
++	loader_live_screen(flip.pa[0], panel_w, panel_h, dst_stride);
++	return true;
++}
+diff --git a/iokit/Kernel/MiniFramebufferFlip.inc b/iokit/Kernel/MiniFramebufferFlip.inc
+index 26c004a..7883b5b 100644
+--- a/iokit/Kernel/MiniFramebufferFlip.inc
++++ b/iokit/Kernel/MiniFramebufferFlip.inc
+@@ -70,8 +70,11 @@ static struct {
+ 	vm_offset_t     mdss;
+ 	uint32_t        ctl, pipes, flush, intf;
+ 	uint32_t        offset[FLIP_PIPES];     /* where each pipe reads, from the start of a buffer */
+-	uint64_t        pa[2];                  /* A, the boot framebuffer, and B */
++	uint64_t        pa[2];                  /* the two buffers frames flip between */
+ 	uint8_t *       va[2];
++	uint64_t        bootPa;                 /* the boot framebuffer: the loader's console draws there */
++	uint8_t *       bootVa;
++	bool            ownScreen;              /* frames live in our own buffer and B, not the boot framebuffer */
+ 	uint32_t        bytes, rows;
+ 	int             shown;                  /* the buffer the pipes were last pointed at */
+ 	bool            ready, needStart, pending, drew;
+@@ -246,6 +249,15 @@ flip_taken(uint32_t limit_us, bool may_sleep)
+ 	return false;
+ }
+ 
++/* Wait for the flip just presented to be taken by the panel; the latch stays for the next show. */
++static void
++flip_wait_latch(void)
++{
++	if (flip.pending && !flip.taken_valid) {
++		flip_taken(40000, true);
++	}
++}
++
+ /* The latch observed by flip_target, consumed once by the presenter. A timeout has no reading. */
+ static bool
+ flip_latch(uint32_t *swap, uint64_t *at, uint32_t *frame)
+@@ -261,6 +273,11 @@ flip_latch(uint32_t *swap, uint64_t *at, uint32_t *frame)
+ 	return true;
+ }
+ 
++static void dpu_scale_report_scanout(uint64_t pa);
++static uint32_t dpu_smmu_scan_addr(int which, unsigned p, uint64_t phys);
++static void dpu_smmu_report_scanout(int which, uint64_t pa);
++static void dpu_smmu_pointed(int which);
++
+ /* The pipes onto buffer WHICH, taken at the next refresh. */
+ static void
+ flip_point(int which)
+@@ -268,7 +285,7 @@ flip_point(int which)
+ 	__builtin_arm_dsb(0xf);         /* (the frame's writes out of the write buffers before the display reads them) */
+ 	for (unsigned p = 0; p < FLIP_PIPES; p++) {
+ 		if (flip.pipes & (1u << p)) {
+-			flip_wr(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR, (uint32_t) (flip.pa[which] + flip.offset[p]));
++			flip_wr(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR, dpu_smmu_scan_addr(which, p, flip.pa[which] + flip.offset[p]));
+ 		}
+ 	}
+ 	flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH, flip.flush);
+@@ -276,10 +293,14 @@ flip_point(int which)
+ 		flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_START, 1);
+ 	}
+ 	flip.shown = which;
++	dpu_smmu_pointed(which);
++	dpu_smmu_report_scanout(which, flip.pa[which]);
+ }
+ 
+ #include "MiniFramebufferDim.inc"
+ #include "MiniFramebufferDCS.inc"
++#include "MiniFramebufferDpuScale.inc"
++#include "MiniFramebufferSmmu.inc"
+ 
+ static void
+ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
+@@ -307,7 +328,20 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
+ 	if (gFlip < 2 || fb < FLIP_SPLASH_PHYS || b + bytes > FLIP_SPLASH_PHYS + FLIP_SPLASH_SIZE) {
+ 		return;
+ 	}
+-	/* the pipes that read A, or B where a kernel before this one left them */
++	/*
++	 * The loader keeps a low DMA pool for devices that take only 32-bit addresses
++	 * (lowdma=<address> lowdma_mb=128). The scanout buffers live in it so the boot
++	 * framebuffer, which the bootloader's console keeps writing and scrolling, is
++	 * not scanned out; the first 4 MB stay for the sound and Wi-Fi pieces.
++	 */
++	uint64_t own = 0, low = 0;
++	const uint32_t own_offset = 0x400000;
++
++	if (gDpuScale != 0 && PE_parse_boot_argn("lowdma", &low, sizeof(low)) && low != 0 &&
++	    low + own_offset + bytes <= 0x100000000ULL) {
++		own = low + own_offset;
++	}
++	/* the pipes that read A, B, or the low DMA buffer a kernel before this one left them on */
+ 	uint32_t fetch = 0;
+ 	for (unsigned n = 0; n < 6; n++) {
+ 		fetch |= flip_rd(FLIP_CTL(n) + FLIP_CTL_FETCH_ACTIVE);
+@@ -315,16 +349,23 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
+ 	for (unsigned p = 0; p < FLIP_PIPES; p++) {
+ 		uint32_t base = FLIP_MDP + flipPipe[p].base;
+ 		uint32_t at;
++		uint64_t from = 0;
+ 
+ 		if (!(fetch & (1u << flipPipe[p].fetch))) {
+ 			continue;
+ 		}
+ 		at = flip_rd(base + FLIP_SSPP_SRC0_ADDR);
+-		if (flip_rd(base + FLIP_SSPP_SRC_SIZE) != 0 && at != 0 &&
+-		    ((at >= fb && at < fb + bytes) || (at >= b && at < b + bytes))) {
++		if (at >= fb && at < fb + bytes) {
++			from = fb;
++		} else if (at >= b && at < b + bytes) {
++			from = b;
++		} else if (own != 0 && at >= own && at < own + bytes) {
++			from = own;
++		}
++		if (flip_rd(base + FLIP_SSPP_SRC_SIZE) != 0 && at != 0 && from != 0) {
+ 			flip.pipes |= 1u << p;
+ 			flip.flush |= flipPipe[p].flush;
+-			flip.offset[p] = (uint32_t) (at - (at >= b ? b : fb));
++			flip.offset[p] = (uint32_t) (at - from);
+ 		}
+ 	}
+ 	for (flip.ctl = 0; flip.ctl < 6 && !(flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_INTF_ACTIVE) & 0x6); flip.ctl++) {
+@@ -344,7 +385,16 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
+ 	flip.flush |= FLIP_CTL_FLUSH_CTL;
+ 	flip.pa[0] = fb;
+ 	flip.pa[1] = b;
++	flip.bootPa = fb;
+ 	flip.va[0] = fbBase;
++	if (gDpuScale != 0) {
++		uint8_t * mapped = (uint8_t *) ml_io_map_wcomb((vm_offset_t) fb, bytes);
++
++		if (mapped != NULL) {
++			flip.va[0] = mapped;
++		}
++	}
++	flip.bootVa = flip.va[0];
+ 	flip.va[1] = (uint8_t *) ml_io_map_wcomb((vm_offset_t) b, bytes);
+ 	flip.bytes = bytes;
+ 	flip.rows = rows;
+@@ -363,7 +413,33 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
+ 			    flip.dfpsLen, (unsigned long long) from);
+ 		}
+ 	}
+-	/* A on screen, as the loader had it; does a flush alone get taken, or does each refresh need a start? */
++	if (gDpuScale != 0 && flip.va[0] != NULL) {
++		/*
++		 * The bootloader keeps its console on the boot framebuffer and scrolls it while the host
++		 * talks fastboot. Frames go into a buffer of our own (and B, which is past the console's
++		 * frame); the boot framebuffer is only written back when the kernel gives the machine back.
++		 */
++		if (own != 0) {
++			uint8_t * mapped = (uint8_t *) ml_io_map_wcomb((vm_offset_t) own, bytes);
++
++			if (mapped != NULL) {
++				memcpy(mapped, flip.bootVa, bytes);
++				__builtin_arm_dsb(0xf);
++				flip.pa[0] = own;
++				flip.va[0] = mapped;
++				flip.ownScreen = true;
++				IOLog("MiniIOMobileFramebuffer: flip: own scanout buffer %#llx (low DMA pool %#llx) and %#llx; boot framebuffer %#llx left to the loader%s",
++				    own, low, (unsigned long long) b, (unsigned long long) fb, "\n");
++			}
++		}
++		if (!flip.ownScreen) {
++			IOLog("MiniIOMobileFramebuffer: flip: no low DMA buffer of %u bytes; frames stay in the boot framebuffer%s",
++			    bytes, "\n");
++		}
++	}
++	dpu_scale_init();
++	dpu_smmu_init();
++	/* first buffer on screen; does a flush alone get taken, or does each refresh need a start? */
+ 	flip_point(0);
+ 	if (!flip_taken(50000, true)) {
+ 		flip.needStart = true;
+@@ -380,7 +456,7 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
+ 	flip.band1 = INT32_MIN;
+ 	flip.ready = true;
+ 	IOLog("MiniIOMobileFramebuffer: flip: ctl%u, pipes %#x (flush %#x%s); frames flip between %#llx and %#llx\n",
+-	    flip.ctl, flip.pipes, flip.flush, flip.needStart ? ", a start each" : "", fb, b);
++	    flip.ctl, flip.pipes, flip.flush, flip.needStart ? ", a start each" : "", flip.pa[0], flip.pa[1]);
+ }
+ 
+ /* Where the next frame is drawn: the buffer off screen, once the last flip has been taken. */
+@@ -390,7 +466,7 @@ flip_target(uint8_t * base)
+ 	if (!flip.ready) {
+ 		return base;
+ 	}
+-	if (flip.pending && !flip_taken(40000, true)) {
++	if (flip.pending && !flip.taken_valid && !flip_taken(40000, true)) {
+ 		flip.late++;
+ 		if (flip.late <= 8 || flip.late % 256 == 0) {
+ 			IOLog("MiniIOMobileFramebuffer: flip: flush not taken within 40 ms (%llu)\n", flip.late);
+@@ -407,6 +483,11 @@ flip_band(int32_t * by0, int32_t * by1, int32_t py0, int32_t py1)
+ 	if (!flip.ready) {
+ 		return;
+ 	}
++	if (dpuScale.active) {
++		flip_restore_boot_scale();
++		flip.stale0 = 0;
++		flip.stale1 = (int32_t) flip.rows;
++	}
+ 	flip.band0 = *by0 < flip.band0 ? *by0 : flip.band0;
+ 	flip.band1 = *by1 > flip.band1 ? *by1 : flip.band1;
+ 	*by0 = flip.stale0 < *by0 ? (flip.stale0 > py0 ? flip.stale0 : py0) : *by0;
+@@ -462,14 +543,23 @@ flip_dfps_restore(void)
+ extern "C" void
+ MiniIOMobileFramebufferQuiesce(void)
+ {
++	bool scaled;
++
+ 	dim_quiesce();
+-	if (!flip.ready || flip.shown == 0) {
++	if (!flip.ready) {
+ 		return;
+ 	}
+ 	flip_taken(40000, false);
+-	memcpy(flip.va[0], flip.va[1], flip.bytes);
++	scaled = flip_dpu_scale_restore(false);
++	if (!scaled && flip.shown == 0) {
++		return;
++	}
++	if (!scaled) {
++		memcpy(flip.va[0], flip.va[1], flip.bytes);
++	}
+ 	flip_point(0);
+ 	flip_taken(40000, false);
++	dpu_smmu_quiesce();
+ 	flip_dfps_restore();
+ 	flip.ready = false;
+ }
+@@ -480,10 +570,13 @@ MiniIOMobileFramebufferPowerOff(void)
+ 	dim_poweroff();
+ 	if (flip.ready) {
+ 		flip_taken(40000, false);
+-		bzero(flip.va[0], flip.bytes);
+-		bzero(flip.va[1], flip.bytes);
++		if (!flip_dpu_scale_restore(true)) {
++			bzero(flip.va[0], flip.bytes);
++			bzero(flip.va[1], flip.bytes);
++		}
+ 		flip_point(0);
+ 		flip_taken(40000, false);
++		dpu_smmu_quiesce();
+ 		flip_dfps_restore();
+ 		flip.ready = false;
+ 	} else {
+@@ -499,6 +592,19 @@ MiniIOMobileFramebufferPowerOff(void)
+ 	}
+ }
+ 
++/* loader_return()'s entry points: the display back on the boot framebuffer before the loader runs again. */
++extern "C" void
++star_display_quiesce(void)
++{
++	MiniIOMobileFramebufferQuiesce();
++}
++
++extern "C" void
++star_display_poweroff(void)
++{
++	MiniIOMobileFramebufferPowerOff();
++}
++
+ /*
+  * A picture from inside the kernel (the GPU driver's first ones): rows of 32-bit pixels, put at
+  * the top left corner of the panel as they are and cut to its size, in the buffer on screen.
+diff --git a/iokit/Kernel/MiniFramebufferPacing.inc b/iokit/Kernel/MiniFramebufferPacing.inc
+index b995e3e..0fa698a 100644
+--- a/iokit/Kernel/MiniFramebufferPacing.inc
++++ b/iokit/Kernel/MiniFramebufferPacing.inc
+@@ -85,6 +85,51 @@ static uint32_t fStatSettleReused = 0;
+ static uint32_t shownDrawn[SWAP_LAYERS] = { 0 };
+ static uint64_t lastFrame = 0;
+ 
++/* SwapEnd: the swap is handed to the thread that puts frames on the panel, as soon as that has no other waiting. */
++void
++IOMobileFramebuffer::present(const uint8_t * swap)
++{
++	AbsoluteTime deadline;
++
++	uint64_t now = mach_absolute_time(), period, pause;
++
++	/* (a frame that is late on the panel was late here already, or it was not: for telling whose it is) */
++	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz() * 5 / 4, &period);
++	nanoseconds_to_absolutetime(FRAME_PAUSE * NSEC_PER_MSEC, &pause);
++	clock_interval_to_deadline(SWAP_HELD_MS, kMillisecondScale, &deadline);
++	if (gTouchLat) {
++		char who[24] = "?";
++
++		proc_selfname(who, sizeof(who));
++		annibale_tl("tl: s %u %d %llu %s at %llu\n", swapWord(swap, SWAP_ID),
++		    proc_pid(current_proc()), (unsigned long long)thread_tid(current_thread()), who, micros(now));
++	}
++	IOLockLock(fSwapLock);
++	fStatSwapsLate += fSwapTime != 0 && now - fSwapTime > period && now - fSwapTime < pause;
++	fSwapTime = now;
++	fStatHeld += fSwapsWaiting >= swapQueue();
++	while (fSwapsWaiting >= swapQueue()) {
++		if (IOLockSleepDeadline(fSwapLock, &fSwapsWaiting, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
++		    fSwapsWaiting >= swapQueue()) {
++			fStatLost++;                    /* (the GPU has stopped answering: the frame before is waiting for it) */
++			IOLockUnlock(fSwapLock);
++			return;
++		}
++	}
++	unsigned slot = (fSwapFirst + fSwapsWaiting) % SWAP_QUEUE;
++
++	memcpy(fSwap[slot], swap, SWAP_SIZE);
++	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
++		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
++
++		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
++	}
++	fSwapsWaiting++;
++	IOLockWakeup(fSwapLock, fSwap, true);
++	IOLockUnlock(fSwapLock);
++}
++
++
+ void
+ IOMobileFramebuffer::presenterMain(void * self, wait_result_t result __unused)
+ {
+@@ -150,6 +195,12 @@ IOMobileFramebuffer::presenter(void)
+ 			fDrewNearest = false;
+ 			show(swap, surfaces);
+ 			lastFrame = mach_absolute_time();
++			if (flip.pending && !flip.taken_valid) {
++				flip_wait_latch();
++				if (flip.taken_valid) {
++					dpu_smmu_latched();
++				}
++			}
+ 		}
+ 		/* (a frame that drew nothing leaves the rows of the one before, so an unsettled panel stays so) */
+ 		unsettled = gFilter == 2 && !fFilterFrame && (unsettled || fDrewNearest);
+diff --git a/iokit/Kernel/MiniFramebufferRows.inc b/iokit/Kernel/MiniFramebufferRows.inc
+index 71f74b2..89ee87e 100644
+--- a/iokit/Kernel/MiniFramebufferRows.inc
++++ b/iokit/Kernel/MiniFramebufferRows.inc
+@@ -23,11 +23,14 @@ sample_at(int64_t i, int64_t in, int64_t out)
+  */
+ struct RowJob {
+ 	const uint8_t * pixels;
++	uint8_t *       dstBase;
+ 	uint32_t        stride;
+ 	int32_t         sx, sy, sw, sh, px0, py0, px1, py1, cx0, cx1;
+ 	int32_t         by0, by1;       /* the panel rows this frame draws (dirtyBand), within py0..py1 */
+ 	uint32_t        bufferSeq;      /* fRowSeq when the target panel buffer was last updated */
+ 	bool            filter, unscaled, allDirty, hashPhase, hashKnown;
++	bool            dpuScaleCopy, dpuScaleWhole;
++	uint32_t        copyStride;
+ 	int32_t         hashFirst[8], hashLast[8];
+ };
+ 
+@@ -135,6 +138,108 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
+ 	}
+ }
+ 
++/* Copy rows of the surface into the A/B scanout buffer for the DPU's QSEED3LITE to scale:
++ * only the rows changed since the target slot was last written. */
++void
++IOMobileFramebuffer::copyDpuRows(const RowJob * job, int32_t y0, int32_t y1)
++{
++	while (y0 < y1) {
++		while (y0 < y1 && !job->allDirty && fRowChanged[y0] <= job->bufferSeq) {
++			y0++;
++		}
++		int32_t first = y0;
++
++		if (job->allDirty) {
++			y0 = y1;
++		} else {
++			while (y0 < y1 && fRowChanged[y0] > job->bufferSeq) {
++				y0++;
++			}
++		}
++		dpu_scale_copy_rows(job->dstBase, job->pixels, job->stride, job->copyStride, job->sx, job->sy, first, y0,
++		    job->dpuScaleWhole);
++	}
++}
++
++/*
++ * A single full-screen layer through the DPU scaler. False: not applicable (the caller draws it on
++ * the CPU instead), after putting the boot 1:1 configuration back if the scaler was in use.
++ */
++bool
++IOMobileFramebuffer::drawDpuScaled(MiniIOSurface * s, int32_t sx, int32_t sy, int32_t sw, int32_t sh,
++    int32_t px0, int32_t py0, int32_t px1, int32_t py1, bool singleLayer)
++{
++	uint32_t copyStride = 0;
++	bool wholeSurf = false;
++	RowJob job;
++
++	if (!singleLayer || !flip_dpu_scale_prepare(fBase, s->pixels(), s->info.width, s->info.height,
++	    s->info.bytesPerRow, s->info.pixelFormat, sx, sy, sw, sh, px0, py0, px1, py1, fPanelWidth,
++	    fPanelHeight, &copyStride, &wholeSurf)) {
++		if (flip_dpu_scale_fallback()) {
++			loader_live_screen(fShotBase != NULL && fShotPhys != 0 ? fShotPhys : vinfo.v_physaddr,
++			    fPanelWidth, fPanelHeight, fRowBytes);
++			fRowHashRows = 0;
++		}
++		return false;
++	}
++	unsigned targetBuf = flip.ready ? (unsigned) (flip.shown ^ 1) : 0;
++	bool fullSurf = sx == 0 && sy == 0 && sw == (int32_t) s->info.width && sh == (int32_t) s->info.height &&
++	    s->info.bytesPerRow >= copyStride && (s->info.bytesPerRow & 3u) == 0;
++
++	if (fullSurf &&
++	    flip_config_scale((uint32_t) sw, (uint32_t) sh, s->info.bytesPerRow, s->info.pixelFormat)) {
++		if (dpu_smmu_prepare(s, (int) targetBuf, (uint32_t) sw, (uint32_t) sh, s->info.bytesPerRow)) {
++			fRowHashRows = 0;
++			flip_dpu_scale_finish();
++			return true;
++		}
++		flip_config_scale((uint32_t) sw, (uint32_t) sh, copyStride, s->info.pixelFormat);
++	}
++	dpu_smmu_fallback((int) targetBuf);
++	memset(&job, 0, sizeof(job));
++	job.dstBase = fBase;
++	job.pixels = s->pixels();
++	job.stride = s->info.bytesPerRow;
++	job.sx = sx;
++	job.sy = sy;
++	job.sw = sw;
++	job.sh = sh;
++	job.px1 = sw;
++	job.py1 = sh;
++	job.bufferSeq = fBufferSeq[targetBuf];
++	job.dpuScaleCopy = true;
++	job.dpuScaleWhole = wholeSurf;
++	job.copyStride = copyStride;
++	if (!dirtyBand(&job)) {
++		fStatUnchanged++;
++		return true;
++	}
++	job.by0 = 0;
++	job.by1 = sh;
++	if (fThreads <= 1 || fHelpersStarted + 1 < fThreads) {
++		copyDpuRows(&job, 0, sh);
++	} else {
++		int32_t rows = sh;
++
++		IOLockLock(fHelperLock);
++		fHelperJob = &job;
++		fHelpersBusy = fThreads - 1;
++		fHelperGeneration++;
++		IOLockWakeup(fHelperLock, &fHelperGeneration, false);
++		IOLockUnlock(fHelperLock);
++		copyDpuRows(&job, 0, rows / (int32_t) fThreads);
++		IOLockLock(fHelperLock);
++		while (fHelpersBusy != 0) {
++			IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
++		}
++		IOLockUnlock(fHelperLock);
++	}
++	fBufferSeq[targetBuf] = fRowSeq;
++	flip_dpu_scale_finish();
++	return true;
++}
++
+ /* A helper of the scaling (fb_threads): waits for rows to do, does them, says so. */
+ void
+ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
+@@ -165,8 +270,12 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
+ 			rows = job->by1 - job->by0;
+ 			y0 = job->by0 + (int32_t) ((int64_t) rows * (index + 1) / fb->fThreads);
+ 			y1 = job->by0 + (int32_t) ((int64_t) rows * (index + 2) / fb->fThreads);
+-			blend = fb->fHelperBlend[index];
+-			fb->drawRows(job, y0, y1, blend);
++			if (job->dpuScaleCopy) {
++				fb->copyDpuRows(job, y0, y1);
++			} else {
++				blend = fb->fHelperBlend[index];
++				fb->drawRows(job, y0, y1, blend);
++			}
+ 		}
+ 		IOLockLock(fb->fHelperLock);
+ 		fb->fHelpersBusy--;
+@@ -360,6 +469,6 @@ IOMobileFramebuffer::dirtyBand(RowJob * job)
+ 	job->by1 = job->py0 + (int32_t) ((int64_t) (last + 2) * span / job->sh) + 2;
+ 	job->by0 = job->by0 < job->py0 ? job->py0 : job->by0;
+ 	job->by1 = job->by1 > job->py1 ? job->py1 : job->by1;
+-	job->allDirty = !known;
++	job->allDirty = !known || fAllChangedSeq > job->bufferSeq;
+ 	return true;
+ }
+diff --git a/iokit/Kernel/MiniFramebufferSmmu.inc b/iokit/Kernel/MiniFramebufferSmmu.inc
+new file mode 100644
+index 0000000..96abf07
+--- /dev/null
++++ b/iokit/Kernel/MiniFramebufferSmmu.inc
+@@ -0,0 +1,689 @@
++/*
++ * DPU zero-copy through apps_smmu: the display stream (SID 0x820, mask 0x402, context bank 4)
++ * translates a 3-level 39-bit Stage-1 table; a full-screen BGRA surface's physically contiguous
++ * pixels are mapped into one of two 2 MB aligned slots and the VIG pipes scan them directly.
++ * The bootloader left that context bank with translation off; the A/B buffers and the boot
++ * framebuffer are identity mapped (non-cacheable) so every existing physical scanout path keeps
++ * working while translation is on.
++ */
++#include <vm/memory_types.h>
++#include <vm/vm_kern_xnu.h>
++#include <kern/kalloc.h>
++
++extern "C" uint64_t kvtophys(vm_offset_t va);
++
++extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++
++static TUNABLE(uint32_t, gDpuZeroCopy, "fb_dpu_zerocopy", 1);
++
++#define DPU_SMMU_PHYS           0x15000000UL
++#define DPU_SMMU_SIZE           0x100000UL
++#define DPU_SMMU_SID            0x820u
++#define DPU_SMMU_MASK           0x402u
++
++#define DPU_SMMU_SMR(n)         (0x800u + 4u * (n))
++#define DPU_SMMU_S2CR(n)        (0xc00u + 4u * (n))
++
++#define DPU_CB_SCTLR            0x000u
++#define DPU_CB_TCR2             0x010u
++#define DPU_CB_TTBR0            0x020u
++#define DPU_CB_TTBR1            0x028u
++#define DPU_CB_TCR              0x030u
++#define DPU_CB_MAIR0            0x038u
++#define DPU_CB_MAIR1            0x03cu
++#define DPU_CB_FSR              0x058u
++#define DPU_CB_FAR              0x060u
++#define DPU_CB_FSYNR0           0x068u
++#define DPU_CB_TLBIASID         0x610u
++#define DPU_CB_TLBSYNC          0x7f0u
++#define DPU_CB_TLBSTATUS        0x7f4u
++#define DPU_SGFSR               0x048u
++#define DPU_CB_SID              0x1400u
++
++#define DPU_CB_TCR2_VALUE       0x00038011u
++#define DPU_CB_TCR_VALUE        0x00803519u
++#define DPU_CB_MAIR0_VALUE      0xf404ff44u
++#define DPU_CB_FSR_ALL          0xc00001feu
++#define DPU_CB_SCTLR_VALUE      0x1127u
++#define DPU_CB_FSR_FAULT        0xc00001feu
++
++#define DPU_PTE_TABLE           3ULL
++#define DPU_PTE_ADDR_MASK       0x0000fffffffff000ULL
++#define DPU_PTE_NORMAL_NC       (3ULL | (1ULL << 6) | (0ULL << 2) | (3ULL << 8) | (1ULL << 10) | (1ULL << 11))
++#define DPU_PTE_NORMAL_WB       (3ULL | (1ULL << 6) | (1ULL << 2) | (3ULL << 8) | (1ULL << 10) | (1ULL << 11))
++
++#define DPU_SMMU_TABLE_PAGES    96u
++#define DPU_SMMU_MAX_L2         4u
++#define DPU_SMMU_MAX_L3         64u
++#define DPU_SMMU_SLOT_IOVA      0x30000000ULL
++#define DPU_SMMU_MAX_SLOT       (20ULL << 20)
++
++struct dpu_smmu_slot {
++	MiniIOSurface * surf;
++	uint64_t        phys;           /* physical address of kpixels (contiguous) */
++	uint64_t        size;
++	uint32_t        offset;
++	uint32_t        stride;
++	bool            active;         /* DPU is (or will be) pointed into this slot */
++};
++
++static struct {
++	bool                    enabled;
++	vm_offset_t             mmio;
++	uint32_t                page, pages, contexts, matches, cb, cb_off;
++	uint32_t                cbar, cba2r;
++	uint32_t                boot_sctlr, boot_tcr2, boot_ttbr0, boot_ttbr0_hi;
++	uint32_t                boot_ttbr1, boot_ttbr1_hi, boot_tcr;
++	uint32_t                boot_mair0, boot_mair1, boot_fsr;
++	vm_offset_t             tables;
++	uint64_t                root_pa;
++	uint32_t                table_next;
++	struct { uint32_t idx; uint64_t pa; uint64_t * va; } l2[DPU_SMMU_MAX_L2];
++	unsigned                l2_count;
++	struct { uint32_t key; uint64_t pa; uint64_t * va; } l3[DPU_SMMU_MAX_L3];
++	unsigned                l3_count;
++	uint64_t                slot_size;
++	uint64_t                slot_iova[2];
++	struct dpu_smmu_slot    slot[2];
++	uint64_t                frames, maps, hits, fallbacks, faults;
++	bool                    said_nocontig, said_fault;
++	IOLock *                wait_lock;
++	MiniIOSurface *         scanning, * pending;
++	uint64_t                wait_gen, waits, wait_us, wait_timeouts, wait_same;
++} dpuSmmu;
++
++static inline uint32_t
++dpu_smmu_rd(uint32_t off)
++{
++	return *(volatile uint32_t *) (dpuSmmu.mmio + off);
++}
++
++static inline void
++dpu_smmu_wr(uint32_t off, uint32_t val)
++{
++	*(volatile uint32_t *) (dpuSmmu.mmio + off) = val;
++	__builtin_arm_dsb(0xf);
++}
++
++static void
++dpu_smmu_clean(const void * addr, size_t len)
++{
++	uintptr_t p = (uintptr_t) addr & ~(uintptr_t) 63;
++	uintptr_t end = ((uintptr_t) addr + len + 63) & ~(uintptr_t) 63;
++
++	__builtin_arm_dsb(0xf);
++	for (; p < end; p += 64) {
++		__asm__ volatile ("dc civac, %0" : : "r"(p) : "memory");
++	}
++	__builtin_arm_dsb(0xf);
++}
++
++static bool
++dpu_smmu_tlb_sync(void)
++{
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TLBIASID, dpuSmmu.cb);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TLBSYNC, 0);
++	for (uint32_t i = 0; i < 20000; i++) {
++		if ((dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_TLBSTATUS) & 1u) == 0) {
++			return true;
++		}
++		if (i == 2000) {
++			delay(1);
++		}
++	}
++	return false;
++}
++
++static uint64_t *
++dpu_smmu_alloc_table(uint64_t *pa_out)
++{
++	vm_offset_t va;
++	uint64_t pa;
++
++	if (dpuSmmu.table_next >= DPU_SMMU_TABLE_PAGES) {
++		return NULL;
++	}
++	va = dpuSmmu.tables + (vm_offset_t) dpuSmmu.table_next * 4096u;
++	pa = kvtophys(va);
++	if (pa == 0 || (pa & 0xfffu) != 0) {
++		return NULL;
++	}
++	dpuSmmu.table_next++;
++	*pa_out = pa;
++	return (uint64_t *) va;
++}
++
++static uint64_t *
++dpu_smmu_l2_for(uint32_t idx1, uint64_t *pa_out)
++{
++	for (unsigned i = 0; i < dpuSmmu.l2_count; i++) {
++		if (dpuSmmu.l2[i].idx == idx1) {
++			*pa_out = dpuSmmu.l2[i].pa;
++			return dpuSmmu.l2[i].va;
++		}
++	}
++	if (dpuSmmu.l2_count >= DPU_SMMU_MAX_L2) {
++		return NULL;
++	}
++	uint64_t pa;
++	uint64_t *va = dpu_smmu_alloc_table(&pa);
++
++	if (va == NULL) {
++		return NULL;
++	}
++	((uint64_t *) dpuSmmu.tables)[idx1 & 0x1ffu] = (pa & DPU_PTE_ADDR_MASK) | DPU_PTE_TABLE;
++	dpuSmmu.l2[dpuSmmu.l2_count].idx = idx1;
++	dpuSmmu.l2[dpuSmmu.l2_count].pa = pa;
++	dpuSmmu.l2[dpuSmmu.l2_count].va = va;
++	dpuSmmu.l2_count++;
++	*pa_out = pa;
++	return va;
++}
++
++static uint64_t *
++dpu_smmu_l3_for(uint64_t iova, bool create)
++{
++	uint32_t key = (uint32_t) (iova >> 21);
++	uint32_t idx1 = (uint32_t) (iova >> 30) & 0x1ffu;
++	uint32_t idx2 = (uint32_t) (iova >> 21) & 0x1ffu;
++
++	for (unsigned i = 0; i < dpuSmmu.l3_count; i++) {
++		if (dpuSmmu.l3[i].key == key) {
++			return dpuSmmu.l3[i].va;
++		}
++	}
++	if (!create || dpuSmmu.l3_count >= DPU_SMMU_MAX_L3) {
++		return NULL;
++	}
++	uint64_t l2_pa, l3_pa;
++	uint64_t *l2 = dpu_smmu_l2_for(idx1, &l2_pa);
++
++	if (l2 == NULL) {
++		return NULL;
++	}
++	uint64_t *l3 = dpu_smmu_alloc_table(&l3_pa);
++
++	if (l3 == NULL) {
++		return NULL;
++	}
++	l2[idx2] = (l3_pa & DPU_PTE_ADDR_MASK) | DPU_PTE_TABLE;
++	dpuSmmu.l3[dpuSmmu.l3_count].key = key;
++	dpuSmmu.l3[dpuSmmu.l3_count].pa = l3_pa;
++	dpuSmmu.l3[dpuSmmu.l3_count].va = l3;
++	dpuSmmu.l3_count++;
++	return l3;
++}
++
++static bool
++dpu_smmu_map_pages(uint64_t iova, uint64_t phys, uint64_t size, uint64_t attrs)
++{
++	for (uint64_t off = 0; off < size; off += 4096u) {
++		uint64_t *l3 = dpu_smmu_l3_for(iova + off, true);
++
++		if (l3 == NULL) {
++			return false;
++		}
++		l3[((iova + off) >> 12) & 0x1ffu] = ((phys + off) & DPU_PTE_ADDR_MASK) | attrs;
++	}
++	return true;
++}
++
++static void
++dpu_smmu_clean_slot(uint64_t iova, uint64_t size)
++{
++	uint64_t first = iova >> 21;
++	uint64_t last = (iova + size + 0x1fffffULL - 1) >> 21;
++
++	for (uint64_t key = first; key <= last; key++) {
++		for (unsigned i = 0; i < dpuSmmu.l3_count; i++) {
++			if (dpuSmmu.l3[i].key == (uint32_t) key) {
++				uint64_t base = key << 21;
++				uint64_t lo = iova > base ? iova : base;
++				uint64_t hi = iova + size < base + 0x200000ULL ? iova + size : base + 0x200000ULL;
++				uint32_t leaf0 = (uint32_t) ((lo >> 12) & 0x1ffu);
++				uint32_t leaf1 = (uint32_t) (((hi - 1) >> 12) & 0x1ffu);
++
++				dpu_smmu_clean(dpuSmmu.l3[i].va + leaf0, (size_t) (leaf1 - leaf0 + 1) * 8u);
++				break;
++			}
++		}
++	}
++}
++
++static bool
++dpu_smmu_identity(uint64_t pa, uint64_t size)
++{
++	uint64_t slot0 = dpuSmmu.slot_iova[0];
++	uint64_t slot1 = dpuSmmu.slot_iova[1] + dpuSmmu.slot_size;
++
++	if (size == 0 || (pa & 0xfffu) != 0 || pa + size > 0x100000000ULL) {
++		return false;
++	}
++	if (pa < slot1 && slot0 < pa + size) {
++		return false;
++	}
++	return dpu_smmu_map_pages(pa, pa, (size + 0xfffu) & ~0xfffu, DPU_PTE_NORMAL_NC);
++}
++
++static void
++dpu_smmu_restore_boot(void)
++{
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_SCTLR, 0);
++	dpu_smmu_tlb_sync();
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TCR2, dpuSmmu.boot_tcr2);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TTBR0, dpuSmmu.boot_ttbr0);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TTBR0 + 4u, dpuSmmu.boot_ttbr0_hi);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TTBR1, dpuSmmu.boot_ttbr1);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TTBR1 + 4u, dpuSmmu.boot_ttbr1_hi);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TCR, dpuSmmu.boot_tcr);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_MAIR0, dpuSmmu.boot_mair0);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_MAIR1, dpuSmmu.boot_mair1);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_FSR, dpuSmmu.boot_fsr);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_SCTLR, dpuSmmu.boot_sctlr);
++}
++
++static void
++dpu_smmu_init(void)
++{
++	int match = -1;
++	uint32_t cb = 0;
++
++	if (dpuSmmu.enabled || gDpuScale == 0 || gDpuZeroCopy == 0 || !dpuScale.capable) {
++		return;
++	}
++	if (flip.pa[0] == 0 || flip.pa[1] == 0 || flip.bootPa == 0 || flip.bytes < 4096) {
++		return;
++	}
++	uint32_t queue = 1;
++	if (PE_parse_boot_argn("fb_queue", &queue, sizeof(queue)) && queue > 1) {
++		IOLog("MFSMMU: fb_queue=%u: zero-copy needs one swap in flight, off\n", queue);
++		return;
++	}
++	if (dpuSmmu.wait_lock == NULL) {
++		dpuSmmu.wait_lock = IOLockAlloc();
++		if (dpuSmmu.wait_lock == NULL) {
++			IOLog("MFSMMU: no lock for swap waiting, zero-copy off\n");
++			return;
++		}
++	}
++	dpuSmmu.mmio = ml_io_map_unmappable(DPU_SMMU_PHYS, DPU_SMMU_SIZE, VM_WIMG_IO);
++	if (dpuSmmu.mmio == 0) {
++		IOLog("MFSMMU: map %#lx failed, zero-copy off\n", (unsigned long) DPU_SMMU_PHYS);
++		return;
++	}
++	uint32_t scr0 = dpu_smmu_rd(0), idr0 = dpu_smmu_rd(0x20), idr1 = dpu_smmu_rd(0x24);
++
++	dpuSmmu.matches = idr0 & 0xffu;
++	dpuSmmu.contexts = idr1 & 0xffu;
++	dpuSmmu.page = (idr1 >> 31) ? 0x10000u : 0x1000u;
++	dpuSmmu.pages = 2u << ((idr1 >> 28) & 7u);
++	if (dpuSmmu.page != 0x1000 || dpuSmmu.pages != 128 || dpuSmmu.contexts == 0 || dpuSmmu.matches == 0) {
++		IOLog("MFSMMU: geometry scr %#x idr0 %#x idr1 %#x unsupported, zero-copy off\n", scr0, idr0, idr1);
++		return;
++	}
++	for (uint32_t i = 0; i < dpuSmmu.matches; i++) {
++		uint32_t smr = dpu_smmu_rd(DPU_SMMU_SMR(i));
++		if (!(smr & 0x80000000u)) {
++			continue;
++		}
++		uint32_t s2cr = dpu_smmu_rd(DPU_SMMU_S2CR(i));
++		if ((smr & 0x7fffu) == DPU_SMMU_SID && ((smr >> 16) & 0x7fffu) == DPU_SMMU_MASK &&
++		    ((s2cr >> 16) & 3u) == 0 && (s2cr & 0xffu) < dpuSmmu.contexts) {
++			match = (int) i;
++			cb = s2cr & 0xffu;
++			break;
++		}
++	}
++	if (match < 0) {
++		IOLog("MFSMMU: no display SMR (SID %#x mask %#x) in translate mode, zero-copy off\n", DPU_SMMU_SID,
++		    DPU_SMMU_MASK);
++		return;
++	}
++	dpuSmmu.cb = cb;
++	dpuSmmu.cb_off = (dpuSmmu.pages + cb) * dpuSmmu.page;
++	dpuSmmu.cbar = dpu_smmu_rd(dpuSmmu.page + 4u * cb);
++	dpuSmmu.cba2r = dpu_smmu_rd(dpuSmmu.page + 0x800u + 4u * cb);
++	if ((dpuSmmu.cbar & 0x30000u) != 0x10000u || (dpuSmmu.cba2r & 1u) == 0) {
++		IOLog("MFSMMU: CB %u CBAR %#x CBA2R %#x not stage-1 64-bit, zero-copy off\n", cb, dpuSmmu.cbar,
++		    dpuSmmu.cba2r);
++		return;
++	}
++	dpuSmmu.boot_sctlr = dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_SCTLR);
++	dpuSmmu.boot_tcr2 = dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_TCR2);
++	dpuSmmu.boot_ttbr0 = dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_TTBR0);
++	dpuSmmu.boot_ttbr0_hi = dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_TTBR0 + 4u);
++	dpuSmmu.boot_ttbr1 = dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_TTBR1);
++	dpuSmmu.boot_ttbr1_hi = dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_TTBR1 + 4u);
++	dpuSmmu.boot_tcr = dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_TCR);
++	dpuSmmu.boot_mair0 = dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_MAIR0);
++	dpuSmmu.boot_mair1 = dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_MAIR1);
++	dpuSmmu.boot_fsr = dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_FSR);
++	IOLog("MFSMMU: scr %#x idr0 %#x idr1 %#x SMR[%d] SID %#x mask %#x CB %u CBAR %#x CBA2R %#x boot SCTLR %#x FSR %#x\n",
++	    scr0, idr0, idr1, match, DPU_SMMU_SID, DPU_SMMU_MASK, cb, dpuSmmu.cbar, dpuSmmu.cba2r,
++	    dpuSmmu.boot_sctlr, dpuSmmu.boot_fsr);
++	dpuSmmu.slot_size = (flip.bytes + 0x1fffffULL) & ~0x1fffffULL;
++	if (dpuSmmu.slot_size < (16ULL << 20)) {
++		dpuSmmu.slot_size = 16ULL << 20;
++	}
++	if (dpuSmmu.slot_size > DPU_SMMU_MAX_SLOT) {
++		IOLog("MFSMMU: slot size %#llx too large, zero-copy off\n", (unsigned long long) dpuSmmu.slot_size);
++		return;
++	}
++	dpuSmmu.slot_iova[0] = DPU_SMMU_SLOT_IOVA;
++	dpuSmmu.slot_iova[1] = DPU_SMMU_SLOT_IOVA + dpuSmmu.slot_size;
++	if (kmem_alloc(kernel_map, &dpuSmmu.tables, (vm_size_t) DPU_SMMU_TABLE_PAGES * 4096u,
++	    (kma_flags_t) (KMA_KOBJECT | KMA_ZERO | KMA_DATA), VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		IOLog("MFSMMU: no table memory, zero-copy off\n");
++		return;
++	}
++	dpuSmmu.root_pa = kvtophys(dpuSmmu.tables);
++	if (dpuSmmu.root_pa == 0 || (dpuSmmu.root_pa & 0xfffu) != 0) {
++		IOLog("MFSMMU: table root %#llx bad, zero-copy off\n", (unsigned long long) dpuSmmu.root_pa);
++		return;
++	}
++	bool ok = true;
++	uint64_t id_size = (flip.bytes + 0xfffULL) & ~0xfffULL;
++
++	ok = ok && dpu_smmu_identity(flip.pa[0], id_size);
++	if (flip.pa[1] != flip.pa[0]) {
++		ok = ok && dpu_smmu_identity(flip.pa[1], id_size);
++	}
++	if (flip.bootPa != flip.pa[0] && flip.bootPa != flip.pa[1]) {
++		ok = ok && dpu_smmu_identity(flip.bootPa, id_size);
++	}
++	for (unsigned s = 0; s < 2 && ok; s++) {
++		for (uint64_t off = 0; off < dpuSmmu.slot_size; off += 0x200000ULL) {
++			ok = dpu_smmu_l3_for(dpuSmmu.slot_iova[s] + off, true) != NULL;
++			if (!ok) {
++				break;
++			}
++		}
++	}
++	if (!ok) {
++		IOLog("MFSMMU: page tables (%u pages) insufficient for identity + slots, zero-copy off\n",
++		    dpuSmmu.table_next);
++		return;
++	}
++	dpu_smmu_clean((const void *) dpuSmmu.tables, (size_t) dpuSmmu.table_next * 4096u);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_SCTLR, 0);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TCR2, DPU_CB_TCR2_VALUE);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TCR, DPU_CB_TCR_VALUE);
++	uint64_t ttbr0 = (dpuSmmu.root_pa & DPU_PTE_ADDR_MASK) | ((uint64_t) cb << 48);
++
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TTBR0, (uint32_t) ttbr0);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TTBR0 + 4u, (uint32_t) (ttbr0 >> 32));
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TTBR1, 0);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_TTBR1 + 4u, 0);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_MAIR0, DPU_CB_MAIR0_VALUE);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_MAIR1, 0);
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_FSR, DPU_CB_FSR_ALL);
++	bool synced = dpu_smmu_tlb_sync();
++
++	if (!synced) {
++		IOLog("MFSMMU: TLB sync before enable failed\n");
++		dpu_smmu_restore_boot();
++		return;
++	}
++	dpu_smmu_wr(dpuSmmu.cb_off + DPU_CB_SCTLR, DPU_CB_SCTLR_VALUE);
++	uint32_t sctlr = dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_SCTLR);
++	uint32_t ttbr0_lo = dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_TTBR0);
++	uint32_t fsr = dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_FSR);
++
++	if ((sctlr & 1u) == 0 || ttbr0_lo != (uint32_t) ttbr0) {
++		IOLog("MFSMMU: CB %u enable rejected: SCTLR %#x TTBR0 %#x want %#x\n", cb, sctlr, ttbr0_lo,
++		    (uint32_t) ttbr0);
++		dpu_smmu_restore_boot();
++		return;
++	}
++	dpuSmmu.enabled = true;
++	IOLog("MFSMMU: zero-copy ready: CB %u SCTLR %#x TTBR0 %#llx tables %u pages, slots %#llx/%#llx size %#llx, identity %#llx %#llx %#llx, FSR %#x\n",
++	    cb, sctlr, (unsigned long long) ttbr0, dpuSmmu.table_next, (unsigned long long) dpuSmmu.slot_iova[0],
++	    (unsigned long long) dpuSmmu.slot_iova[1], (unsigned long long) dpuSmmu.slot_size,
++	    (unsigned long long) flip.pa[0], (unsigned long long) flip.pa[1], (unsigned long long) flip.bootPa, fsr);
++}
++
++static bool
++dpu_smmu_prepare(MiniIOSurface * s, int which, uint32_t sw, uint32_t sh, uint32_t stride)
++{
++	if (!dpuSmmu.enabled || which < 0 || which > 1 || s == NULL || s->client != NULL ||
++	    s->memory == NULL) {
++		return false;
++	}
++	if (sw != s->info.width || sh != s->info.height || stride != s->info.bytesPerRow ||
++	    stride < sw * 4u || (stride & 3u) != 0) {
++		return false;
++	}
++	uint64_t alloc = s->info.allocSize;
++	uint64_t offset = s->info.offset;
++
++	if (alloc == 0 || alloc > dpuSmmu.slot_size || offset + (uint64_t) sh * stride > alloc) {
++		return false;
++	}
++	IOByteCount seg_len = 0;
++	uint64_t pa = s->memory->getPhysicalSegment(PAGE_SIZE, &seg_len, kIOMemoryMapperNone);
++
++	if (pa == 0 || (pa & 0xfffu) != 0 || seg_len < alloc || (pa >> 36) != 0) {
++		dpuSmmu.fallbacks++;
++		if (!dpuSmmu.said_nocontig) {
++			dpuSmmu.said_nocontig = true;
++			IOLog("MFSMMU: surface %u pixels not physically contiguous (%#llx run %llu of %llu), zero-copy falls back\n",
++			    s->sid, (unsigned long long) pa, (unsigned long long) seg_len, (unsigned long long) alloc);
++		}
++		return false;
++	}
++	struct dpu_smmu_slot * sl = &dpuSmmu.slot[which];
++
++	if (sl->surf == s && sl->phys == pa && sl->size == alloc && sl->offset == (uint32_t) offset &&
++	    sl->stride == stride) {
++		sl->active = true;
++		dpuSmmu.frames++;
++		dpuSmmu.hits++;
++		if ((dpuSmmu.frames & 0x1ffu) == 1) {
++			IOLog("MFSMMU: zero-copy %llu frames (%llu maps, %llu hits, %llu fallbacks, %llu waits %llu us, %llu same, %llu to) surf %u slot %d iova %#llx\n",
++			    dpuSmmu.frames, dpuSmmu.maps, dpuSmmu.hits, dpuSmmu.fallbacks, dpuSmmu.waits,
++			    dpuSmmu.wait_us, dpuSmmu.wait_same, dpuSmmu.wait_timeouts, s->sid, which,
++			    (unsigned long long) (dpuSmmu.slot_iova[which] + offset));
++		}
++		return true;
++	}
++	s->retain();
++	if (!dpu_smmu_map_pages(dpuSmmu.slot_iova[which], pa, (alloc + 0xfffu) & ~0xfffu, DPU_PTE_NORMAL_WB)) {
++		s->release();
++		sl->active = false;
++		return false;
++	}
++	dpu_smmu_clean_slot(dpuSmmu.slot_iova[which], (alloc + 0xfffu) & ~0xfffu);
++	bool synced = dpu_smmu_tlb_sync();
++
++	if (!synced) {
++		IOLog("MFSMMU: TLB sync after mapping surface %u failed\n", s->sid);
++		s->release();
++		sl->active = false;
++		return false;
++	}
++	MiniIOSurface * old = sl->surf;
++
++	sl->surf = s;
++	sl->phys = pa;
++	sl->size = alloc;
++	sl->offset = (uint32_t) offset;
++	sl->stride = stride;
++	sl->active = true;
++	if (old != NULL) {
++		old->release();
++	}
++	dpuSmmu.maps++;
++	dpuSmmu.frames++;
++	if (dpuSmmu.frames == 1 || (dpuSmmu.frames & 0x1ffu) == 1) {
++		IOLog("MFSMMU: zero-copy %llu frames (%llu maps, %llu hits, %llu fallbacks, %llu waits %llu us, %llu same, %llu to) surf %u phys %#llx slot %d iova %#llx\n",
++		    dpuSmmu.frames, dpuSmmu.maps, dpuSmmu.hits, dpuSmmu.fallbacks, dpuSmmu.waits,
++		    dpuSmmu.wait_us, dpuSmmu.wait_same, dpuSmmu.wait_timeouts, s->sid, (unsigned long long) pa,
++		    which, (unsigned long long) (dpuSmmu.slot_iova[which] + offset));
++	}
++	if ((dpuSmmu.frames & 0x1ffu) == 0 && (dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_FSR) & DPU_CB_FSR_FAULT) != 0) {
++		dpuSmmu.faults++;
++		if (!dpuSmmu.said_fault) {
++			dpuSmmu.said_fault = true;
++			IOLog("MFSMMU: CB %u fault FSR %#x FAR %#llx FSYNR0 %#x global %#x\n", dpuSmmu.cb,
++			    dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_FSR),
++			    (unsigned long long) ((uint64_t) dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_FAR + 4u) << 32 |
++			    dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_FAR)),
++			    dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_FSYNR0), dpu_smmu_rd(DPU_SGFSR));
++		}
++	}
++	return true;
++}
++
++static void
++dpu_smmu_fallback(int which)
++{
++	if (!dpuSmmu.enabled || which < 0 || which > 1) {
++		return;
++	}
++	if (dpuSmmu.slot[which].active) {
++		dpuSmmu.slot[which].active = false;
++		dpuSmmu.fallbacks++;
++	}
++}
++
++static void
++dpu_smmu_pointed(int which)
++{
++	if (dpuSmmu.wait_lock == NULL) {
++		return;
++	}
++	MiniIOSurface * s = NULL;
++
++	if (which >= 0 && which <= 1 && dpuSmmu.slot[which].active) {
++		s = dpuSmmu.slot[which].surf;
++	}
++	IOLockLock(dpuSmmu.wait_lock);
++	dpuSmmu.pending = s;
++	IOLockUnlock(dpuSmmu.wait_lock);
++}
++
++static void
++dpu_smmu_latched(void)
++{
++	if (dpuSmmu.wait_lock == NULL) {
++		return;
++	}
++	IOLockLock(dpuSmmu.wait_lock);
++	dpuSmmu.scanning = dpuSmmu.pending;
++	dpuSmmu.pending = NULL;
++	dpuSmmu.wait_gen++;
++	IOLockWakeup(dpuSmmu.wait_lock, &dpuSmmu.wait_gen, true);
++	IOLockUnlock(dpuSmmu.wait_lock);
++}
++
++bool
++annibale_display_surface_busy(MiniIOSurface * s)
++{
++	bool busy = false;
++
++	if (s == NULL || dpuSmmu.wait_lock == NULL) {
++		return false;
++	}
++	IOLockLock(dpuSmmu.wait_lock);
++	busy = dpuSmmu.enabled && (dpuSmmu.scanning == s || dpuSmmu.pending == s);
++	IOLockUnlock(dpuSmmu.wait_lock);
++	return busy;
++}
++
++void
++annibale_display_wait_surface(MiniIOSurface * s)
++{
++	uint64_t began, now, ns;
++	bool waited = false;
++
++	if (s == NULL || dpuSmmu.wait_lock == NULL) {
++		return;
++	}
++	began = mach_absolute_time();
++	AbsoluteTime deadline;
++
++	clock_interval_to_deadline(40, kMillisecondScale, &deadline);
++	IOLockLock(dpuSmmu.wait_lock);
++	while (dpuSmmu.enabled && (dpuSmmu.scanning == s || dpuSmmu.pending == s)) {
++		wait_result_t wr;
++
++		waited = true;
++		wr = IOLockSleepDeadline(dpuSmmu.wait_lock, &dpuSmmu.wait_gen, deadline, THREAD_UNINT);
++		if (wr == THREAD_TIMED_OUT && dpuSmmu.enabled &&
++		    (dpuSmmu.scanning == s || dpuSmmu.pending == s)) {
++			dpuSmmu.wait_timeouts++;
++			break;
++		}
++	}
++	IOLockUnlock(dpuSmmu.wait_lock);
++	if (waited) {
++		now = mach_absolute_time();
++		absolutetime_to_nanoseconds(now - began, &ns);
++		IOLockLock(dpuSmmu.wait_lock);
++		dpuSmmu.waits++;
++		dpuSmmu.wait_us += ns / 1000;
++		IOLockUnlock(dpuSmmu.wait_lock);
++	}
++}
++
++static void
++dpu_smmu_stop_zero_copy(void)
++{
++	dpuSmmu.slot[0].active = false;
++	dpuSmmu.slot[1].active = false;
++}
++
++static uint32_t
++dpu_smmu_scan_addr(int which, unsigned p, uint64_t phys)
++{
++	if (dpuSmmu.enabled && which >= 0 && which <= 1 && dpuSmmu.slot[which].active) {
++		return (uint32_t) (dpuSmmu.slot_iova[which] + dpuSmmu.slot[which].offset + flip.offset[p]);
++	}
++	return (uint32_t) phys;
++}
++
++static void
++dpu_smmu_report_scanout(int which, uint64_t pa)
++{
++	if (dpuSmmu.enabled && which >= 0 && which <= 1 && dpuSmmu.slot[which].active &&
++	    dpuSmmu.slot[which].surf != NULL) {
++		dpu_scale_report_scanout(dpuSmmu.slot[which].phys + dpuSmmu.slot[which].offset);
++	} else {
++		dpu_scale_report_scanout(pa);
++	}
++}
++
++static const uint8_t *
++dpu_smmu_restore_source(int shown, const uint8_t * fallback)
++{
++	if (dpuSmmu.enabled && shown >= 0 && shown <= 1 && dpuSmmu.slot[shown].active &&
++	    dpuSmmu.slot[shown].surf != NULL) {
++		return dpuSmmu.slot[shown].surf->pixels();
++	}
++	return fallback;
++}
++
++static void
++dpu_smmu_quiesce(void)
++{
++	dpu_smmu_stop_zero_copy();
++	if (!dpuSmmu.enabled) {
++		return;
++	}
++	dpu_smmu_restore_boot();
++	if (dpuSmmu.wait_lock != NULL) {
++		IOLockLock(dpuSmmu.wait_lock);
++		dpuSmmu.enabled = false;
++		dpuSmmu.scanning = dpuSmmu.pending = NULL;
++		dpuSmmu.wait_gen++;
++		IOLockWakeup(dpuSmmu.wait_lock, &dpuSmmu.wait_gen, true);
++		IOLockUnlock(dpuSmmu.wait_lock);
++	} else {
++		dpuSmmu.enabled = false;
++	}
++	dpuSmmu.slot[0].surf = NULL;
++	dpuSmmu.slot[1].surf = NULL;
++	IOLog("MFSMMU: quiesced: %llu zero-copy frames (%llu maps, %llu hits, %llu fallbacks, %llu fault samples), CB %u back to SCTLR %#x\n",
++	    dpuSmmu.frames, dpuSmmu.maps, dpuSmmu.hits, dpuSmmu.fallbacks, dpuSmmu.faults, dpuSmmu.cb,
++	    dpu_smmu_rd(dpuSmmu.cb_off + DPU_CB_SCTLR));
++}
+diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+index 60117a4..3e04d72 100644
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -386,6 +386,8 @@ public:
+ 	void settle(const uint8_t * swap, MiniIOSurface ** surfaces);
+ 	void reportFrameTimes(void);
+ 	void drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
++	bool drawDpuScaled(MiniIOSurface * s, int32_t sx, int32_t sy, int32_t sw, int32_t sh, int32_t px0, int32_t py0, int32_t px1, int32_t py1, bool singleLayer);
++	void copyDpuRows(const struct RowJob * job, int32_t y0, int32_t y1);
+ 	void drawRows(const struct RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow);
+ 	void hashRows(struct RowJob * job, unsigned share, unsigned shares);
+ 	bool dirtyBand(struct RowJob * job);
+@@ -725,6 +727,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
+ 	if (px1 <= px0 || py1 <= py0) {
+ 		return;
+ 	}
++	if (drawDpuScaled(s, sx, sy, sw, sh, px0, py0, px1, py1, fSingleLayer)) return;
+ 	/* (blending, a row of the picture mixed from two: room for it, for every one who draws rows) */
+ 	if (filter && fBlendRowSize < (uint32_t) sw) {
+ 		if (fBlendRow != NULL) {
+@@ -763,6 +766,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
+ 	job.py1 = py1;
+ 	job.cx0 = cx0;
+ 	job.cx1 = cx1;
++	job.bufferSeq = fBufferSeq[flip.ready ? (flip.shown ^ 1) : 0];
+ 	job.filter = filter;
+ 	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && px0 >= 0 && (uint32_t) px1 <= fPanelWidth;
+ 	if (!dirtyBand(&job)) {
+@@ -849,50 +853,6 @@ IOMobileFramebuffer::reportFrameTimes(void)
+ 	fFramePauses = fFrameLongest = 0;
+ }
+ 
+-/* SwapEnd: the swap is handed to the thread that puts frames on the panel, as soon as that has no other waiting. */
+-void
+-IOMobileFramebuffer::present(const uint8_t * swap)
+-{
+-	AbsoluteTime deadline;
+-
+-	uint64_t now = mach_absolute_time(), period, pause;
+-
+-	/* (a frame that is late on the panel was late here already, or it was not: for telling whose it is) */
+-	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz() * 5 / 4, &period);
+-	nanoseconds_to_absolutetime(FRAME_PAUSE * NSEC_PER_MSEC, &pause);
+-	clock_interval_to_deadline(SWAP_HELD_MS, kMillisecondScale, &deadline);
+-	if (gTouchLat) {
+-		char who[24] = "?";
+-
+-		proc_selfname(who, sizeof(who));
+-		annibale_tl("tl: s %u %d %llu %s at %llu\n", swapWord(swap, SWAP_ID),
+-		    proc_pid(current_proc()), (unsigned long long)thread_tid(current_thread()), who, micros(now));
+-	}
+-	IOLockLock(fSwapLock);
+-	fStatSwapsLate += fSwapTime != 0 && now - fSwapTime > period && now - fSwapTime < pause;
+-	fSwapTime = now;
+-	fStatHeld += fSwapsWaiting >= swapQueue();
+-	while (fSwapsWaiting >= swapQueue()) {
+-		if (IOLockSleepDeadline(fSwapLock, &fSwapsWaiting, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
+-		    fSwapsWaiting >= swapQueue()) {
+-			fStatLost++;                    /* (the GPU has stopped answering: the frame before is waiting for it) */
+-			IOLockUnlock(fSwapLock);
+-			return;
+-		}
+-	}
+-	unsigned slot = (fSwapFirst + fSwapsWaiting) % SWAP_QUEUE;
+-
+-	memcpy(fSwap[slot], swap, SWAP_SIZE);
+-	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+-		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
+-
+-		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
+-	}
+-	fSwapsWaiting++;
+-	IOLockWakeup(fSwapLock, fSwap, true);
+-	IOLockUnlock(fSwapLock);
+-}
+-
+ /* A swap's surfaces onto the panel, once the GPU is done with them. */
+ void
+ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+@@ -976,8 +936,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		fLastFrameRefresh = has_latch ? latch_frame : 0;
+ 	}
+ 	if (gTouchLat && has_latch) {
+-		annibale_tl("tl: l %u at %llu frame %u source ctl_flush\n", latch_swap,
+-		    (unsigned long long)micros(latched), latch_frame);
++		annibale_tl("tl: l %u at %llu frame %u source ctl_flush sid %u buf %d\n", latch_swap,
++		    (unsigned long long)micros(latched), latch_frame, swapWord(swap, SWAP_SURFACE(0)), flip.shown);
+ 	}
+ 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+ 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
+diff --git a/iokit/Kernel/MiniIOSurface.cpp b/iokit/Kernel/MiniIOSurface.cpp
+index a08ba62..2c72817 100644
+--- a/iokit/Kernel/MiniIOSurface.cpp
++++ b/iokit/Kernel/MiniIOSurface.cpp
+@@ -211,6 +211,18 @@ surfaceMemory(vm_size_t bytes)
+ 			bzero(memory->getBytesNoCopy(), gSurfaceClear ? bytes : PAGE_SIZE);
+ 		}
+ 	}
++	if (memory == NULL && bytes >= (4u << 20)) {
++		memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++		    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous | kIOMemoryHostPhysicallyContiguous,
++		    bytes, PAGE_SIZE);
++		if (memory == NULL) {
++			static unsigned said;
++			if (said++ < 4) {
++				IOLog("MiniIOSurface: no physically contiguous memory for %llu bytes, using pages\n",
++				    (unsigned long long) bytes);
++			}
++		}
++	}
+ 	if (memory == NULL) {
+ 		memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, bytes,
+ 		    PAGE_SIZE);
+diff --git a/iokit/Kernel/MiniIOSurface.h b/iokit/Kernel/MiniIOSurface.h
+index 577c93c..dd6559e 100644
+--- a/iokit/Kernel/MiniIOSurface.h
++++ b/iokit/Kernel/MiniIOSurface.h
+@@ -112,6 +112,10 @@ void            MiniIOSurfaceCost(uint32_t * made, uint64_t * making, uint32_t *
+ void            MiniIOSurfaceClearKept(void);
+ /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (AnnibaleGPU.cpp). */
+ bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
++/* The display's DPU zero-copy (MiniFramebufferSmmu.inc): is this surface scanned or about to be by the
++ * panel, and wait until the GPU may draw into it again. */
++bool            annibale_display_surface_busy(MiniIOSurface * surface);
++void            annibale_display_wait_surface(MiniIOSurface * surface);
+ MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
+ void            MiniIOSurfaceDrop(MiniIOSurface * surface);
+ /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */

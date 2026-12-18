@@ -1,0 +1,22 @@
+diff --git a/bsd/dev/star/annibale_adreno.c b/bsd/dev/star/annibale_adreno.c
+--- a/bsd/dev/star/annibale_adreno.c
++++ b/bsd/dev/star/annibale_adreno.c
+@@ -4030,7 +4030,17 @@
+ 	} else {
+ 		star_speed_light_since = 0;
+ 	}
+-	want = want < floor ? floor : (want > star_speed_limit ? star_speed_limit : want);
++	/*
++	 * The floor is a floor: the temperature ceiling may lower the speed, but never past the
++	 * speed the caller pinned (adreno_speed_floor). Downshifts to 608 MHz and below wedge the core
++	 * on this phone, so thermal throttling stops at the requested floor.
++	 */
++	if (want > star_speed_limit) {
++		want = star_speed_limit;
++	}
++	if (want < floor) {
++		want = floor;
++	}
+ 	if (want == star_speed_now) {
+ 		return;
+ 	}

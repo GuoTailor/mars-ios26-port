@@ -1,0 +1,23 @@
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc b/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
+@@ -376,6 +376,19 @@
+    const struct fd_gmem_stateobj *gmem = batch->gmem_state;
+ 
+    if ((gmem->maxpw * gmem->maxph) > 32)
++      return false;
++
++   /* Do not use hardware binning for a GMEM batch that reads the
++    * framebuffer (framebuffer fetch).  On Adreno 660 with the visibility
++    * stream on, the first bin in which such a draw survives visibility
++    * culling renders flat garbage over the draw rect (black, or the
++    * material colour), while later bins render it correctly.  Forcing all
++    * draws to run per bin (IGNORE_VISIBILITY) or dropping the visibility
++    * stream fixes it; barriers, cache flushes and descriptor reordering do
++    * not.  Render these batches with software binning, where every draw
++    * runs in every bin under the bin scissor.
++    */
++   if (batch->gmem_reason & FD_GMEM_FB_READ)
+       return false;
+ 
+    return fd_binning_enabled && ((gmem->nbins_x * gmem->nbins_y) >= 2) &&

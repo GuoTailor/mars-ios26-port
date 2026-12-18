@@ -2658,3 +2658,71 @@ quiesce 后 CB4 恢复启动态；但桌面滑动帧率只从 cl135 的 89.2/113
   sbdlink2.dylib。宿主删除 root58/root59/root60 中间镜像及分片（E: 24,289,042,432 B，WSL
   23 GiB）、本批临时目录 1.4 GB、`tools/__pycache__` 与 cl143 中间核/载荷（26 MB）；保留 root61
   （apfs 与分片）、root57 基线分片及 tree-build。
+
+
+## 61. 2026-12-18 Control Center 编辑模式 plusL 玻璃卡片闪烁：fbfetch 批次停用硬件 binning（root62）
+
+- **现象与复现。** iOS 26 控制中心进入编辑模式后，plusL 玻璃卡片（铃铛、亮度、音量、复制、
+  计算器、相机等）出现纯黑或纯紫矩形块并逐帧变化（闪烁）；主屏、普通控制中心与其余界面正常。
+  复现：下拉控制中心，点左上角编辑，连续截屏 3 帧，故障块随帧变化。
+- **根因定位（诊断库 v15–v17 系列，`/private/var/tmp/fbfc.cfg` 运行时开关）。**
+  - 1320×2868 整屏 pass 带 2 个附件（c0 BGRA8 TILE6_2、c1 RGBA16F），GMEM 1.5 MiB 切
+    40 bins（288×368，S 顺序蛇形，`tpp_x=2`）；plusL 玻璃卡片由 framebuffer fetch（AIR
+    `[[color(n)]]` → NIR `load_output` → `txf_ms_fb` → bindless fb-read 描述符读 GMEM）绘制。
+  - 故障矩形恒等于「元素 bbox ∩ 该 draw 在 S 顺序中最早可见的 bin」：铃铛 (576,798,69,243)
+    = bbox∩bin(2,2)，亮度 (864,798,54,306)=bin(3,2)，音量 (1152,798,39,306)=bin(4,2)，
+    计算器 (402,1344,174,128)=bin(1,3)，相机 (675,1344,189,128)=bin(2,3)，复制卡片
+    (948,1344,204,128)=bin(3,3) 纯紫 (168,50,168)，媒体右上角 (1152,252,39,116)=bin(4,0)；
+    同一 bin 内可有多个独立元素（如 bin(4,3) 的两个小图标）同时出错，而每个元素在后续 bin
+    正常。图标本体由后续 draw 正确绘制，出错的是玻璃卡片底色整块为常量色，证明是该 fbfetch
+    draw 在 visibility stream 跳过后的首次执行异常，而非被整 draw 跳过。
+  - 开关矩阵（同一会话，glitchcheck 统计纯黑/纯紫矩形）：`nobin=1`（所有批次关闭硬件
+    binning）干净；`noviscull=1`（保留硬件 binning pass，但所有 draw 设 `IGNORE_VISIBILITY`）
+    干净；`nofb_bin=1`（仅对 `batch->gmem_reason & FD_GMEM_FB_READ` 的批次关闭硬件 binning）
+    干净。不修复项：`fbar`/`fbar2`/`qbar`（fbfetch 前 CCU flush/UCHE invalidate/WFM）、
+    `blitbar`/`blitcache`/`clrbar`（tile restore / 每 bin 前清缓存与等待）、`uncond`（无条件
+    restore/clear IB）、`leakdesc`（描述符 BO 不释放）、`spupd`/`sporder`（SP_UPDATE_CNTL
+    与描述符顺序）、`prim=1`（`FLUSH_PER_OVERLAP_AND_OVERWRITE`）、`dirty=1`
+    （`CP_SET_DRAW_STATE` dirty）。挂死/冻结项：`novis=1`、`fbignore=1`（仅 fbfetch draw
+    IGNORE 造成混合 visibility 模式）、`nopatch=1`（fb-read 描述符清零）、`statewait=1`
+    均导致 GPU 提交 OUTSTANDING 挂死；`dirty=1` 冻结 UI。
+  - **根因：Adreno 660 上 GMEM framebuffer fetch 与硬件 binning 的 VSD visibility-stream
+    draw skip 交互异常**；只有该 draw 首次真正执行的那个 bin 输出错误。
+- **修复。** 新增 `patches/fd6-fbfetch-no-hw-binning.patch`（md5
+  `ed9da24665bc6d08d429e7f3111307f5`）：`fd6_gmem.cc` 的 `use_hw_binning()` 对
+  `batch->gmem_reason & FD_GMEM_FB_READ` 返回 false，让含 framebuffer fetch 的 GMEM 批次走
+  软件 binning（每个 bin 在 bin scissor 内执行全部 draw，无 visibility stream），其余批次保留
+  硬件 binning。`.github/workflows/build-userland.yml` 在
+  `air-dontcare-restore-skip.patch` 之后应用该补丁。改动只涉及渲染路径选择，无 UI 交换、
+  无硬编码着色器回退。
+- **构建与写入（CI 配方）。** Mesa 26.2.5 + K90 pin `3b33f375` 的 `ul/tools/mesa` 补丁与
+  `air` 拷贝 + `patches/air-dontcare-restore-skip.patch` + `patches/fd6-fbfetch-no-hw-binning.patch`，
+  Mac 本地构建 `libannibaleair.dylib` 13,677,344 B，md5
+  `8956cb8176286b12c267890b2506841a`（strip -x / install_name_tool / codesign）。
+  `tree-build/annibale/lib/libannibaleair.dylib` 由 root61 的
+  `18d3b25a30a8ddfc8be32d06e496b137` 更新为 `8956cb81…`；`mkapfs_lowmem.py -z` 生成
+  `root62.apfs` 8,297,316,352 B（2,025,712 块、256 空闲，md5
+  `02c43dfc0d0502abc9dc99a9df3bc3e7`），拆为 `root62-1.bin`（4,026,531,840 B，md5
+  `45d3ebb65ef24cbd1d670c3dc903ef77`）与 `root62-2.bin`（4,270,784,512 B，前 126×4 MiB md5
+  `df4b1ad1971b0f756daaa7e6c96c0cb5`）。Android 电量 22–23% 时用 `write_root62.sh` 写入
+  `sda35`（start 444422144、size 50331648），回读 part1/part2 头 MD5 一致
+  （`OK: darwin holds the current root image`）。
+- **实机验证。** 诊断内核 + 注入 lib（无 AIR dontcare 版 `b1a0d6222c09bd80cfdd6910ae63f848`
+  与含 AIR dontcare 版 `c0f4be8dadcbf1316bc3173341a56e10`）各 1–3 轮×4 帧编辑模式全部干净；
+  生产 `payload-ios26cl144.bin` + root62 冷启动：guest `/annibale/lib/libannibaleair.dylib`
+  md5 `8956cb81…`，不注入测试库、无 `fbfc.cfg`，两轮进入编辑模式共 8 帧全部无纯黑/纯紫
+  矩形，普通控制中心与主屏正常；日志 `FD660` 进程为 SpringBoard/backboardd/iconservicesagent，
+  无 `GPU is not ready`/`refused`/`made no screen`，无 `No system apps remain`。截图：
+  `docs/shots/ios26-root62-cc-edit-1320x2868.png`（md5
+  `645e49fa4c7e1bb418834c40fca9c57e`）、`docs/shots/ios26-root62-home-1320x2868.png`
+  （md5 `aabade11fa3d69d878eddee55bfb5c07`）。设备最终留在 root62 + cl144 的 iOS 主屏。
+- **清理。** guest 恢复原始 `/private/var/tmp/sbdlink2.dylib`（71,360 B，md5
+  `6aec6eff328e54c36465ca3e436a893c`），删除 `libannibaleair-test.dylib`、`fbfc.cfg`、
+  `ablate.log`、`env_*.txt`、`cpubench*`、`gest*`、`mgtest`、`mark`、`noop*`、`rkill`、`t1`、
+  `test-hello.deb` 等探针；SpringBoard 持久偏好删除诊断用 `SBAutoLockTime=-1`（恢复
+  mobile:mobile 600）。宿主删除临时目录 `ios26-gpu`（9.4 GB、1,097 文件，含 root62 暂存镜像、
+  测试库与原始日志）及 `write_root62.sh`；保留 `root62-1/2.bin`、root61/root57 基线分片。
+  Mac `out-new` 清除 23 个 lib 变体（`libannibaleair-v*.dylib`/`-nodc`），
+  `out-new/libannibaleair.dylib` 更新为 `8956cb81…`，删除 `/tmp` 的 v15–v18 诊断补丁/备份
+  与 `star/bsd/kern/kern_exec.c.orig`（内核 cl144 md5 `1ee3e42c1b7e70f6ce5ec7ca932f2df6`
+  复核一致）；WSL 删除 `root58-libs`，保留 `root62.apfs`、`root61.apfs`、`tree-build`。

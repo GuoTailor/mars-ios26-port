@@ -119,6 +119,8 @@ jobs:
           cp -r ul/tools/mesa/air mesa-26.2.5/src/compiler/air
           gpatch -s --fuzz=0 --batch --no-backup-if-mismatch -d mesa-26.2.5 -p1 \
             < "$PWD/patches/air-dontcare-restore-skip.patch"
+          gpatch -s --fuzz=0 --batch --no-backup-if-mismatch -d mesa-26.2.5 -p1 \
+            < "$PWD/patches/fd6-fbfetch-no-hw-binning.patch"
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           CLANG="$(xcrun --find clang)"; CLANGXX="$(xcrun --find clang++)"
           AR="$(xcrun --find ar)"; RANLIB="$(xcrun --find ranlib)"; STRIP="$(xcrun --find strip)"

@@ -965,6 +965,26 @@ apfs_pool_start(void)
 
 /* ------------------------------------------------------------------ mount */
 
+/*
+ * The space of the one container iOS expects: the system and data volumes share it, so every volume reports the
+ * same total and free bytes. Here darwin's system side (the bytes before the data window) plus the writable data
+ * container; free is that container's. Before the data volume is mounted, the partition's own sides are used.
+ */
+void
+apfs_rw_container_space(uint64_t *total_bytes, uint64_t *avail_bytes)
+{
+	uint64_t system_bytes, data_bytes, container_bytes, free_bytes;
+
+	hakios_ufs_var_space(&system_bytes, &data_bytes);
+	if (apfs_rw_container_used_space(&container_bytes, &free_bytes)) {
+		*total_bytes = system_bytes + container_bytes;
+		*avail_bytes = free_bytes;
+	} else {
+		*total_bytes = system_bytes + data_bytes;
+		*avail_bytes = data_bytes;
+	}
+}
+
 static void
 apfs_free_mount(struct apfs_mount *am)
 {
@@ -999,7 +1019,7 @@ apfs_mount_common(mount_t mp, vnode_t devvp, vfs_context_t ctx, uint32_t contain
 	struct apfs_dev dev;
 	struct vfsstatfs *sp;
 	uint32_t devblock = 0;
-	uint64_t devblocks = 0, nx_size = 0;
+	uint64_t devblocks = 0, nx_size = 0, space, avail;
 	int error;
 
 	if (VNOP_IOCTL(devvp, DKIOCGETBLOCKSIZE, (caddr_t)&devblock, 0, ctx) != 0 ||
@@ -1178,10 +1198,14 @@ apfs_mount_common(mount_t mp, vnode_t devvp, vfs_context_t ctx, uint32_t contain
 	sp = vfs_statfs(mp);
 	sp->f_bsize = am->am_nx.block_size;
 	sp->f_iosize = am->am_nx.block_size;
-	sp->f_blocks = am->am_nx.block_count;
-	sp->f_bfree = 0;
-	sp->f_bavail = 0;
-	sp->f_bused = am->am_vol.alloc_count;
+	apfs_rw_container_space(&space, &avail);
+	if (space == 0) {
+		space = am->am_nx.block_count * am->am_nx.block_size;
+		avail = 0;
+	}
+	sp->f_blocks = space / am->am_nx.block_size;
+	sp->f_bfree = sp->f_bavail = avail / am->am_nx.block_size;
+	sp->f_bused = sp->f_blocks - MIN(sp->f_blocks, sp->f_bfree);
 	sp->f_files = am->am_vol.num_files + am->am_vol.num_dirs;
 	sp->f_ffree = 0;
 	/* (several volumes of one device are told apart by which container and volume) */
@@ -1403,14 +1427,20 @@ apfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 	}
 	struct apfs_mount *am = APFS_MP(mp);
 	uint64_t files = am->am_vol.num_files + am->am_vol.num_dirs;
+	uint64_t space, avail, bs = am->am_nx.block_size;
 
+	apfs_rw_container_space(&space, &avail);
+	if (space == 0) {
+		space = am->am_nx.block_count * bs;
+		avail = 0;
+	}
 	VFSATTR_RETURN(fsap, f_objcount, files);
-	VFSATTR_RETURN(fsap, f_bsize, am->am_nx.block_size);
-	VFSATTR_RETURN(fsap, f_iosize, am->am_nx.block_size);
-	VFSATTR_RETURN(fsap, f_blocks, am->am_nx.block_count);
-	VFSATTR_RETURN(fsap, f_bfree, 0);
-	VFSATTR_RETURN(fsap, f_bavail, 0);
-	VFSATTR_RETURN(fsap, f_bused, am->am_vol.alloc_count);
+	VFSATTR_RETURN(fsap, f_bsize, (uint32_t)bs);
+	VFSATTR_RETURN(fsap, f_iosize, (size_t)bs);
+	VFSATTR_RETURN(fsap, f_blocks, space / bs);
+	VFSATTR_RETURN(fsap, f_bfree, avail / bs);
+	VFSATTR_RETURN(fsap, f_bavail, avail / bs);
+	VFSATTR_RETURN(fsap, f_bused, (space - MIN(space, avail)) / bs);
 	VFSATTR_RETURN(fsap, f_files, files);
 	VFSATTR_RETURN(fsap, f_ffree, 0);
 

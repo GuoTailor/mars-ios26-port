@@ -84,9 +84,9 @@ extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 /*
  * The data volume of iOS (an APFS container, written by fs/apfs): darwin's blocks from UFS_VAR_FIRST to its
  * end, given out as /dev/ufs_darwin_data and /dev/rufs_darwin_data with ufs_write=1 -- past var_store's two slots
- * (blocks 2097152..3145727), from 12 GiB: 8 GiB of a partition of 20. Its writes go through this kernel's own driver
- * into that window and nowhere else (ufshc_set_write_window), or, when that driver is not in, through the loader as
- * /dev/rufs_darwin's do.
+ * (blocks 2097152..3145727), from 12 GiB of the partition (8 GiB of 20 before it was grown to 128 GB). Its writes
+ * go through this kernel's own driver into that window and nowhere else (ufshc_set_write_window), or, when that
+ * driver is not in, through the loader as /dev/rufs_darwin's do.
  */
 #define UFS_VAR_FIRST      3145728ULL
 
@@ -801,6 +801,23 @@ static uint64_t
 ufs_var_bytes(void)
 {
 	return ufs_part_bytes((uint32_t)ufs_write_part) - UFS_VAR_FIRST * 4096;
+}
+
+/*
+ * The two sides of darwin for the APFS volumes' shared container space (fs/apfs/apfs_rw.c): the bytes before the
+ * data volume (the system image's side) and the data volume's window. Zero when the board has no partition or
+ * UFS is not up yet.
+ */
+void
+hakios_ufs_var_space(uint64_t *system_bytes, uint64_t *data_bytes)
+{
+	if (UFS_OWN && ufs_ready && ufs_write_part >= 0) {
+		*system_bytes = UFS_VAR_FIRST * 4096;
+		*data_bytes = ufs_var_bytes();
+	} else {
+		*system_bytes = 0;
+		*data_bytes = 0;
+	}
 }
 
 /* Whole blocks: through this kernel's own driver when it is in, else through the loader (flushed, read back) */

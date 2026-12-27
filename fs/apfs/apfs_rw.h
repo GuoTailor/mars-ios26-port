@@ -25,6 +25,19 @@ void apfs_rw_sync_all(void);
 /* The VQ_* low-space flags of the data volume (the writable space the read-only root shares with it) */
 uint32_t apfs_rw_space_flags(void);
 
+/* drivers/board/ufs.c: darwin's system side and data window, for the volumes' shared space */
+extern void hakios_ufs_var_space(uint64_t *system_bytes, uint64_t *data_bytes);
+
+/*
+ * The space of the one container iOS expects: the system and data volumes share it, so every volume reports the
+ * same total and free bytes. Here darwin's system side (the bytes before the data window) plus the writable data
+ * container; free is that container's. Before the data volume is mounted, the partition's own sides are used.
+ */
+void apfs_rw_container_space(uint64_t *total_bytes, uint64_t *avail_bytes);
+
+/* The mounted data volume's container bytes and free bytes (apfs_rw.c); false when none is mounted */
+bool apfs_rw_container_used_space(uint64_t *container_bytes, uint64_t *free_bytes);
+
 extern const struct vnodeopv_desc apfs_rw_vnodeop_opv_desc;
 
 #endif /* _MISCFS_APFS_APFS_RW_H_ */

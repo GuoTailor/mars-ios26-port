@@ -831,7 +831,10 @@ michael_failed(struct lx_radio *radio)
 	radio->left_until = now + 60000000000ull;
 	lx_tell("lx: MICHAEL'S CHECK FAILED TWICE WITHIN 60 S (TKIP's countermeasures): the network is left, and none is joined "
 	    "for 60 s\n");
+	lx_os_lock();
 	radio->joined = false;
+	lx_os_wakeup((const void *)&radio->joined);
+	lx_os_unlock();
 	radio->last_error = ECONNRESET;
 	lx_os_net_link(0);
 	if (station_use(radio)) {
@@ -961,7 +964,10 @@ management_received(struct lx_radio *radio, const uint8_t *f, unsigned length)
 		    "received %llu s before\n", f[0] == 0xc0 ? "DEAUTHENTICATES" : "DISASSOCIATES", status, seconds_since(radio->joined_at),
 		    seconds_since(radio->sent_at), seconds_since(radio->received_at));
 		if (radio->joined) {
+			lx_os_lock();
 			radio->joined = false;
+			lx_os_wakeup((const void *)&radio->joined);
+			lx_os_unlock();
 			radio->last_error = ECONNRESET;
 			lx_os_net_link(0);
 			lx_os_station_lost(ECONNRESET);
@@ -1620,7 +1626,10 @@ station_leave(struct lx_radio *radio)
 	 * is cleared and the station freed) */
 	station_close(radio);
 	if (radio->joined) {
+		lx_os_lock();
 		radio->joined = false;
+		lx_os_wakeup((const void *)&radio->joined);
+		lx_os_unlock();
 		lx_os_net_link(0);
 	}
 	if (radio->sta != NULL && state >= IEEE80211_STA_AUTH && radio->answer != ANSWER_GONE) {
@@ -2116,10 +2125,17 @@ lx_station_send(const unsigned char *frame, unsigned long length)
 	int error;
 
 	/*
+	 * (the bulk transmitter only: it sleeps while the radio's buffer pool is down to what the
+	 * receive path and the control traffic need held back; the station itself stays valid under it)
+	 */
+	if (radio == NULL || !lx_tx_ready(&radio->joined)) {
+		return (ENETDOWN);
+	}
+	/*
 	 * (counted as the receive path's frames are, so that station_leave() and station_down() do not free the station, the
 	 * interface or the key under it; the driver's tx takes only its spinlocks, so the leaving's bounded wait is not held up)
 	 */
-	if (radio == NULL || !station_use(radio)) {
+	if (!station_use(radio)) {
 		return (ENETDOWN);
 	}
 	if (!radio->joined) {

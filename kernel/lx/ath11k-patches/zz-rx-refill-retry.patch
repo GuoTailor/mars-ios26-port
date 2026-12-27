@@ -1,0 +1,100 @@
+--- a/dp.h
++++ b/dp.h
+@@ -72,6 +72,7 @@
+ 
+ struct dp_rxdma_ring {
+ 	struct dp_srng refill_buf_ring;
++	int refill_pending; /* outstanding replacements, protected by srng->lock */
+ 	struct idr bufs_idr;
+ 	/* Protects bufs_idr */
+ 	spinlock_t idr_lock;
+--- a/dp_rx.c
++++ b/dp_rx.c
+@@ -355,6 +355,8 @@
+ }
+ 
+ /* Returns number of Rx buffers replenished */
++#define DP_RX_REFILL_RETRY_MAX	64
++
+ int ath11k_dp_rxbufs_replenish(struct ath11k_base *ab, int mac_id,
+ 			       struct dp_rxdma_ring *rx_ring,
+ 			       int req_entries,
+@@ -366,6 +368,9 @@
+ 	int num_free;
+ 	int num_remain;
+ 	int buf_id;
++	int pending;
++	int want;
++	int done;
+ 	u32 cookie;
+ 	dma_addr_t paddr;
+ 
+@@ -378,10 +383,25 @@
+ 	ath11k_hal_srng_access_begin(ab, srng);
+ 
+ 	num_free = ath11k_hal_srng_src_num_free(ab, srng, true);
+-	if (!req_entries && (num_free > (rx_ring->bufs_max * 3) / 4))
+-		req_entries = num_free;
++	/* WCN6855 has no host2rxdma interrupt: keep what an allocation shortfall
++	 * could not put back, for the bus thread to retry once buffers return.
++	 * A retry (req_entries == 0) is bounded, so the transmit side and the
++	 * control traffic can still get buffers while the ring fills again. */
++	pending = READ_ONCE(rx_ring->refill_pending);
++	if (!req_entries) {
++		if (num_free > (rx_ring->bufs_max * 3) / 4 && pending < num_free)
++			pending = num_free;
++		want = pending;
++		if (pending > 0 && want > DP_RX_REFILL_RETRY_MAX)
++			want = DP_RX_REFILL_RETRY_MAX;
++	} else {
++		pending += req_entries;
++		if (pending > rx_ring->bufs_max)
++			pending = rx_ring->bufs_max;
++		want = pending;
++	}
+ 
+-	req_entries = min(num_free, req_entries);
++	req_entries = min(num_free, want);
+ 	num_remain = req_entries;
+ 
+ 	while (num_remain > 0) {
+@@ -424,11 +444,14 @@
+ 		ath11k_hal_rx_buf_addr_info_set(desc, paddr, cookie, mgr);
+ 	}
+ 
++	done = req_entries - num_remain;
++	WRITE_ONCE(rx_ring->refill_pending, pending - done);
++
+ 	ath11k_hal_srng_access_end(ab, srng);
+ 
+ 	spin_unlock_bh(&srng->lock);
+ 
+-	return req_entries - num_remain;
++	return done;
+ 
+ fail_idr_remove:
+ 	spin_lock_bh(&rx_ring->idr_lock);
+@@ -440,11 +463,14 @@
+ fail_free_skb:
+ 	dev_kfree_skb_any(skb);
+ 
++	done = req_entries - num_remain;
++	WRITE_ONCE(rx_ring->refill_pending, pending - done);
++
+ 	ath11k_hal_srng_access_end(ab, srng);
+ 
+ 	spin_unlock_bh(&srng->lock);
+ 
+-	return req_entries - num_remain;
++	return done;
+ }
+ 
+ static int ath11k_dp_rxdma_buf_ring_free(struct ath11k *ar,
+@@ -501,6 +527,7 @@
+ 		ath11k_hal_srng_get_entrysize(ar->ab, ringtype);
+ 
+ 	rx_ring->bufs_max = num_entries;
++	WRITE_ONCE(rx_ring->refill_pending, 0);
+ 	ath11k_dp_rxbufs_replenish(ar->ab, dp->mac_id, rx_ring, num_entries,
+ 				   ar->ab->hw_params.hal_params->rx_buf_rbm);
+ 	return 0;

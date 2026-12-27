@@ -990,7 +990,42 @@ static struct {
 	uint32_t size, rings;			/* bytes: the whole piece, and its first part for rings */
 	uint32_t rings_used, slot_count;
 	uint32_t free_slots[POOL_SLOTS_MAX], free_count;
+	uint32_t empty;				/* allocations that found no slot (for the log) */
 } pool;
+
+/*
+ * Slots held back from the station's bulk transmitter for the receive path's replacements
+ * and the radio's control traffic: WCN6855 has no host2rxdma interrupt, so a receiver starved
+ * of buffers does not ask for more by itself.
+ */
+#define LX_TX_RESERVE	256u
+static const void *tx_waiting;
+
+static void
+pool_release_locked(uint32_t slot)
+{
+	pool.free_slots[pool.free_count++] = slot;
+	if (tx_waiting != NULL && pool.free_count == LX_TX_RESERVE + 1) {
+		lx_os_wakeup(tx_waiting);
+	}
+}
+
+/* Only the station's bulk TX thread may wait here: it sleeps while the pool is down to the reserve. */
+bool
+lx_tx_ready(const volatile bool *joined)
+{
+	bool ready;
+
+	lx_os_lock();
+	while (*joined && pool.free_count <= LX_TX_RESERVE) {
+		tx_waiting = (const void *)joined;
+		lx_os_sleep(tx_waiting, 0);
+		tx_waiting = NULL;
+	}
+	ready = *joined;
+	lx_os_unlock();
+	return (ready);
+}
 
 int
 lx_pool_init(void)
@@ -1140,9 +1175,13 @@ linuxkpi_dev_alloc_skb(size_t size, gfp_t gfp)
 	}
 	lx_os_lock();
 	if (pool.free_count == 0) {
+		bool first = pool.empty++ == 0;
+
 		lx_os_unlock();
 		lkpi_kfree(raw);
-		printf("lx: no buffer left\n");
+		if (first) {
+			lx_tell("lx: no buffer left for the radio (%u slots)\n", pool.slot_count);
+		}
 		return (NULL);
 	}
 	slot = pool.free_slots[--pool.free_count];
@@ -1167,7 +1206,7 @@ linuxkpi_kfree_skb(struct sk_buff *skb)
 	}
 	if (in_pool(skb->head, 1) && skb->head >= pool.memory + pool.rings) {
 		lx_os_lock();
-		pool.free_slots[pool.free_count++] = (uint32_t)((skb->head - (pool.memory + pool.rings)) / POOL_SLOT);
+		pool_release_locked((uint32_t)((skb->head - (pool.memory + pool.rings)) / POOL_SLOT));
 		lx_os_unlock();
 	}
 	lkpi_kfree(skb->m);

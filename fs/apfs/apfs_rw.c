@@ -488,6 +488,25 @@ apfs_rw_space_flags(void)
 	return flags;
 }
 
+bool
+apfs_rw_container_used_space(uint64_t *container_bytes, uint64_t *free_bytes)
+{
+	struct apfs_rwmount *rm;
+	bool mounted = false;
+
+	lck_mtx_lock(&apfs_rw_list_lock);
+	rm = apfs_rw_mounts;
+	if (rm != NULL) {
+		rw_lock_shared(rm);
+		*container_bytes = rm->rm_w.block_count * 4096;
+		*free_bytes = apfs_w_space(&rm->rm_w) * 4096;
+		rw_unlock_shared(rm);
+		mounted = true;
+	}
+	lck_mtx_unlock(&apfs_rw_list_lock);
+	return (mounted);
+}
+
 /*
  * May an operation change the volume now, with BLOCKS of data besides? Called with the lock held exclusive, returns
  * with it so; when the transaction must be committed first (to give back what it freed, or because it has grown),
@@ -2613,6 +2632,7 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	struct vfsstatfs *sp;
 	struct timespec now;
 	uint32_t devblock = 0;
+	uint64_t space, avail;
 	int error;
 
 	if ((error = VNOP_OPEN(devvp, FREAD | FWRITE, ctx)) != 0) {
@@ -2677,17 +2697,18 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	sp = vfs_statfs(mp);
 	sp->f_bsize = 4096;
 	sp->f_iosize = 131072;
-	sp->f_blocks = rm->rm_w.block_count;
-	sp->f_bfree = sp->f_bavail = apfs_w_space(&rm->rm_w);
-	sp->f_bused = sp->f_blocks - sp->f_bfree;
-	sp->f_files = sp->f_blocks;
-	sp->f_ffree = sp->f_bfree;
+	sp->f_files = rm->rm_w.block_count;
 	snprintf(sp->f_mntfromname, MAXPATHLEN, "%s,rw", path);
 
 	lck_mtx_lock(&apfs_rw_list_lock);
 	rm->rm_next = apfs_rw_mounts;
 	apfs_rw_mounts = rm;
 	lck_mtx_unlock(&apfs_rw_list_lock);
+	apfs_rw_container_space(&space, &avail);
+	sp->f_blocks = space / 4096;
+	sp->f_bfree = sp->f_bavail = avail / 4096;
+	sp->f_bused = sp->f_blocks - MIN(sp->f_blocks, sp->f_bfree);
+	sp->f_ffree = sp->f_bfree;
 	{
 		thread_t th;
 
@@ -2818,18 +2839,18 @@ apfs_rw_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ct
 {
 	struct apfs_rwmount *rm = RM(mp);
 	struct apfs_superblock *vsb;
-	uint64_t free, files, dirs;
+	uint64_t space, avail, files, dirs;
 	uuid_t uuid;
 	char name[256];
 
 	rw_lock_shared(rm);
 	vsb = VSBW(rm);
-	free = apfs_w_space(&rm->rm_w);
 	files = vsb->apfs_num_files + vsb->apfs_num_symlinks + vsb->apfs_num_other_fsobjects;
 	dirs = vsb->apfs_num_directories;
 	memcpy(uuid, vsb->apfs_vol_uuid, sizeof(uuid));
 	strlcpy(name, apfs_wvol_name(&rm->rm_v), sizeof(name));
 	rw_unlock_shared(rm);
+	apfs_rw_container_space(&space, &avail);
 
 	VFSATTR_RETURN(fsap, f_objcount, files + dirs);
 	VFSATTR_RETURN(fsap, f_filecount, files);
@@ -2837,12 +2858,12 @@ apfs_rw_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ct
 	VFSATTR_RETURN(fsap, f_maxobjcount, rm->rm_w.block_count);
 	VFSATTR_RETURN(fsap, f_bsize, 4096);
 	VFSATTR_RETURN(fsap, f_iosize, 131072);
-	VFSATTR_RETURN(fsap, f_blocks, rm->rm_w.block_count);
-	VFSATTR_RETURN(fsap, f_bfree, free);
-	VFSATTR_RETURN(fsap, f_bavail, free);
-	VFSATTR_RETURN(fsap, f_bused, rm->rm_w.block_count - MIN(free, rm->rm_w.block_count));
-	VFSATTR_RETURN(fsap, f_files, rm->rm_w.block_count);
-	VFSATTR_RETURN(fsap, f_ffree, free);
+	VFSATTR_RETURN(fsap, f_blocks, space / 4096);
+	VFSATTR_RETURN(fsap, f_bfree, avail / 4096);
+	VFSATTR_RETURN(fsap, f_bavail, avail / 4096);
+	VFSATTR_RETURN(fsap, f_bused, (space - MIN(space, avail)) / 4096);
+	VFSATTR_RETURN(fsap, f_files, space / 4096);
+	VFSATTR_RETURN(fsap, f_ffree, avail / 4096);
 	if (VFSATTR_IS_ACTIVE(fsap, f_capabilities)) {
 		vol_capabilities_attr_t *cap = &fsap->f_capabilities;
 

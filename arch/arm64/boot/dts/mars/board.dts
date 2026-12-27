@@ -148,13 +148,14 @@
 		flip-region = <0x02400000>;
 	};
 
-	// Darwin's own partition on the phone's storage: the one partition the kernel may write with ufs_write=1,
-	// and only from write-first on (past the 8.15 GiB system image written from the host). The GPT as
-	// sgdisk --info=35 /dev/block/sda gives it on mars (4096-byte sectors).
+	// Darwin's own partition on the phone's storage (128 GB at the end of the unit): the one partition the
+	// kernel may write with ufs_write=1, and only from write-first on (past the 8.15 GiB system image written
+	// from the host). The data volume is its blocks from UFS_VAR_FIRST on (drivers/board/ufs.c). The GPT's
+	// partition 35, as it was grown by 64 GiB from the former userdata end.
 	storage {
 		type-guid = "1B81E7E6-F50D-419B-A739-2AEEF8DA3335";
 		unique-guid = "069C4332-A917-466B-80A1-1D0A87E20294";
-		first-lba = <55552768>;
+		first-lba = <30594224>;
 		last-lba = <61844223>;
 		write-first = <2042368>;
 	};

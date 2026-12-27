@@ -35,6 +35,8 @@
 
 #include "core.h"
 #include "ce.h"
+#include "dp.h"
+#include "dp_rx.h"
 #include "debug.h"
 #include "hal.h"
 #include "hif.h"
@@ -325,6 +327,14 @@ errors_say(struct ath11k_base *ab)
 }
 
 static void
+rx_refill_retry(struct ath11k_base *ab, unsigned radio, struct dp_rxdma_ring *rx)
+{
+	if (READ_ONCE(rx->refill_pending) > 0) {
+		ath11k_dp_rxbufs_replenish(ab, (int)radio, rx, 0, ab->hw_params.hal_params->rx_buf_rbm);
+	}
+}
+
+static void
 bus_looks(void *argument)
 {
 	struct ath11k_base *ab = argument;
@@ -359,6 +369,27 @@ bus_looks(void *argument)
 		}
 		if (bus.irq) {
 			mutex_unlock(&bus.service);
+		}
+		/*
+		 * WCN6855 has no host2rxdma interrupt: a refill cut short by a buffer shortage is
+		 * put right here once completions have returned slots to the pool.
+		 */
+		if (bus.data) {
+			for (unsigned i = 0; i < ab->num_radios; i++) {
+				struct ath11k *ar = ab->pdevs[i].ar;
+				unsigned r;
+
+				if (ar == NULL) {
+					continue;
+				}
+				rx_refill_retry(ab, i, &ar->dp.rx_refill_buf_ring);
+				if (ab->hw_params.rxdma1_enable) {
+					rx_refill_retry(ab, i, &ar->dp.rxdma_mon_buf_ring);
+				}
+				for (r = 0; r < ab->hw_params.num_rxdma_per_pdev && r < MAX_RXDMA_PER_PDEV; r++) {
+					rx_refill_retry(ab, i, &ar->dp.rx_mon_status_refill_ring[r]);
+				}
+			}
 		}
 		if (!more) {
 			lx_pause_ms(bus.irq ? 100 : 1);

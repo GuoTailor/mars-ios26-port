@@ -83,10 +83,26 @@ enum {
 #define SWAP26_SIZE             0x588                   /* Darwin 26's request ... */
 #define SWAP26_SHIFT            0x48                    /* ... with these fields that much further on */
 #define SWAP_LAYERS             4
+/* SwapWait's flags (CoreAnimation asks here which of its three surfaces it may draw into again). */
+#define SWAP_WAIT_SHOWN         0x1u
+#define SWAP_WAIT_ALL           0x2u
+#define SWAP_WAIT_POLL          0x80000000u
+#define SWAPS_IN_FLIGHT         8       /* swaps handed over and not on the panel yet */
 
+#define kFBNotifyFrameInfo      3
 #define kFBNotifyVSync          5
 #define kFBNotifyTypes          8
 #define kFBRefreshHz            60                      /* matches the 60 Hz hardware scanout left by DisplayDxe; overridable via fb_hz */
+
+/* the fields of a frame-info notification (MiniFramebufferFrameInfo.inc), each a bit of its mask */
+enum { kFBFrameInfoPresented, kFBFrameInfoRequested, kFBFrameInfoFence, kFBFrameInfoTags };
+#define kFBFrameInfoSplit       0x80000000u             /* in the mask: every value is sent as two 32-bit halves */
+#define FRAME_INFO_SWAPS        8                       /* swaps remembered between SwapEnd and the panel */
+#define FRAME_INFO_CLIENTS      4
+/* The names the framework hands on as dictionary keys; a field's index is its bit in selector 73's mask. */
+static const char * const gFrameInfoNames[kFBFrameInfoTags] = {
+	"Presentation_time", "Requested_presentation", "Last_Fence_or_Event_Time",
+};
 
 #define FRAME_TIMES             64                      /* milliseconds told apart between two frames */
 #define FRAME_PAUSE             90                      /* from so many on, nothing was moving: not a slow frame */
@@ -347,6 +363,22 @@ struct panel_scan {
 	uint32_t        ref_frame;
 };
 static struct panel_scan gPanel;
+
+/* Diagnostic snapshot of the display holds for BoardGPU's shownReading wait log. */
+static volatile uint32_t gDbgShowSid, gDbgFrontSid, gDbgPendingSid;
+static volatile uint64_t gDbgShowAt, gDbgFrontAt, gDbgPendingAt;
+
+extern "C" void
+hakios_display_hold_snapshot(uint32_t * showSid, uint64_t * showAt, uint32_t * frontSid, uint64_t * frontAt,
+    uint32_t * pendingSid, uint64_t * pendingAt)
+{
+	*showSid = gDbgShowSid;
+	*showAt = gDbgShowAt;
+	*frontSid = gDbgFrontSid;
+	*frontAt = gDbgFrontAt;
+	*pendingSid = gDbgPendingSid;
+	*pendingAt = gDbgPendingAt;
+}
 #define SCAN_MARGIN_US  250             /* kept between a band's writing and the readout of it */
 
 static inline uint64_t
@@ -482,6 +514,12 @@ swapWord(const uint8_t * swap, unsigned offset)
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
 struct RowJob;
+class IOMobileFramebufferUserClient;
+struct FrameInfo {
+	uint32_t swap;                          /* 0: none */
+	uint64_t requested;                     /* continuous time, from the client; 0: not given */
+	uint64_t ready, taken;                  /* the GPU done; the readout that takes the flush (0: not flushed) */
+};
 
 class IOMobileFramebuffer : public IOService
 {
@@ -533,6 +571,30 @@ public:
 	uint8_t         fLayers[SWAP_SIZE];
 	uint32_t        fShowFresh;                     /* show(): the layers the swap being shown gave anew */
 	unsigned        fSwapFirst, fSwapsWaiting;
+	/*
+	 * Which swaps are still on their way to the panel and which one the panel has last taken: what
+	 * SwapWait() answers CoreAnimation from (MiniFramebufferPacing.inc in the K90 port: iOS 26's
+	 * CoreAnimation has three surfaces for the display and asks here which it may draw into again).
+	 * Without it every wait answered "yes" at once, and CoreAnimation drew into the surface the panel
+	 * was still scanning out -- the tear and flash while Maps sat under Notification Center.
+	 */
+	uint32_t        fInFlight[SWAPS_IN_FLIGHT];     /* the swaps handed over and not on the panel yet, oldest first */
+	unsigned        fInFlightCount;
+	uint32_t        fOnGlass;                       /* the swap the panel shows */
+	uint32_t        fPendingSwap;                   /* the swap flushed to the panel, waiting for its latch (under fFlipLock) */
+	void swapEnded(uint32_t swap, bool shown);
+	IOReturn swapWait(uint32_t swap, uint32_t flags);
+	/* when each swap reached the panel, for the window server (MiniFramebufferFrameInfo.inc) */
+	bool            fFrameInfoOffered;
+	IOLock *        fFrameInfoLock;
+	struct FrameInfo fFrameInfo[FRAME_INFO_SWAPS];
+	IOMobileFramebufferUserClient * fFrameInfoClients[FRAME_INFO_CLIENTS];
+	void frameInfoStart(void);
+	IOReturn frameInfoClient(IOMobileFramebufferUserClient * client, bool wanted);
+	void frameInfoRequested(uint32_t swap, uint64_t requested);
+	void frameInfoHold(uint32_t swap, uint64_t * target);
+	void frameInfoFlushed(uint32_t swap, uint64_t ready, uint64_t taken);
+	void frameInfoDone(uint32_t swap, uint64_t ready);
 	/*
 	 * ... and not whenever the GPU happens to be done, but on a beat of the refresh rate
 	 * (boot-arg fb_beat=0: at once): frames then follow each other at an even pace whatever
@@ -600,6 +662,7 @@ public:
 	 * fetching half the surface (fSplit) */
 	MiniIOSurface * fFrontSurface;
 	MiniIOSurface * fPendingSurface;
+	uint32_t        fFreezeSid;             /* a surface the GPU is about to draw into while the panel shows it: freezeFront() */
 	uint32_t        fPipeSaved[13], fPipe1Saved[13];
 	bool            fSplit;
 	bool            fPipeScaled, fScanoutOK;
@@ -652,14 +715,16 @@ public:
 	uint64_t        fScanLead;
 	volatile uint32_t fScanLate;            /* bands of the frame written too late for their readout */
 	uint32_t        fScanCleanFrames, fStatScanLate, fStatScanFrames;
+	int8_t          fLastMode;              /* 0: composition, 1: scanout; -1: none yet */
 	void scanCalibrate(void);
 	void record(MiniIOSurface * s);
 	void flipStart(void);
 	unsigned flipBack(void);
 	bool pollFlipSettle(void);
 	void flipSettle(void);
-	void flipShow(unsigned buffer);
-	void flipShowSurface(MiniIOSurface * s, uint64_t address);
+	void flipShow(unsigned buffer, uint32_t swapID);
+	void flipShowSurface(MiniIOSurface * s, uint64_t address, uint32_t swapID);
+	void freezeFront(uint32_t sid);
 	void pipeWrite(uint32_t offset, uint32_t value, const char * name);
 	void pipeWriteTo(volatile uint32_t * regs, uint32_t phys, uint32_t offset, uint32_t value, const char * name);
 	void pipeScaled(MiniIOSurface * s);
@@ -667,6 +732,7 @@ public:
 	MiniIOSurface * scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, uint64_t * address);
 public:
 	void flipQuiesce(void);
+	void requestFreeze(uint32_t sid);
 	virtual IOReturn configureReport(IOReportChannelList * channels, IOReportConfigureAction action, void * result,
 	    void * destination) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn updateReport(IOReportChannelList * channels, IOReportUpdateAction action, void * result,
@@ -862,8 +928,8 @@ IOMobileFramebuffer::publishModes(void)
 	setNumber(refresh, "displayMaxRefreshInterval", (1ULL << 32) / hz);
 	setNumber(refresh, "displayMinRefreshIntervalMachTime", frameTicks);
 	setNumber(refresh, "displayMaxRefreshIntervalMachTime", frameTicks);
-	setNumber(refresh, "displayRefreshStep", 0);
-	setNumber(refresh, "displayRefreshStepMachTime", 0);
+	setNumber(refresh, "displayRefreshStep", (1ULL << 32) / hz);
+	setNumber(refresh, "displayRefreshStepMachTime", frameTicks);
 	setProperty("IOMFBDisplayRefresh", refresh);
 out:
 	OSSafeReleaseNULL(timings);
@@ -894,6 +960,10 @@ IOMobileFramebuffer::start(IOService * provider)
 	fLock = IOLockAlloc();
 	fFlipLock = IOLockAlloc();
 	fSwapLock = IOLockAlloc();
+	fInFlightCount = 0;
+	fOnGlass = 0;
+	fPendingSwap = 0;
+	fFreezeSid = 0;
 	bzero(fLayers, sizeof(fLayers));        /* no layer yet */
 	if (kernel_thread_start(&IOMobileFramebuffer::presenterMain, this, &thread) != KERN_SUCCESS) {
 		IOLog("MiniIOMobileFramebuffer: no thread to put frames on the panel with\n");
@@ -980,6 +1050,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	if (gScan) {
 		scanCalibrate();
 	}
+	frameInfoStart();
 	if (gDoubleBuffer || hakios_backlight_soft()) {
 		vm_size_t backBufferSize = (vm_size_t) fPanelHeight * fRowBytes;
 		IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
@@ -1173,6 +1244,8 @@ IOMobileFramebuffer::flipStart(void)
 	fFlipBytes = frame;
 	fFlipBit = board->display.scanout_flush_bit;
 	fFlipCount = count;
+	fLastMode = -1;
+	fPendingSwap = 0;
 	fFront = 0;
 	fPending = FLIP_NONE;
 	/* the pipe's registers scanout changes, as the firmware left them (the pipe's own, which answer while it fetches; of
@@ -1394,6 +1467,7 @@ bool
 IOMobileFramebuffer::pollFlipSettle(void)
 {
 	MiniIOSurface * drop = NULL;
+	uint32_t latched = 0;
 
 	if (fFlipQuiescing || fFlipLock == NULL || !fGraphics || fFlipCount == 0 || fCtlRegs == NULL) {
 		return false;
@@ -1412,9 +1486,18 @@ IOMobileFramebuffer::pollFlipSettle(void)
 			fFrontSurface = fPendingSurface;
 			fPending = FLIP_NONE;
 			fPendingSurface = NULL;
+			latched = fPendingSwap;
+			fPendingSwap = 0;
+			gDbgFrontSid = fFrontSurface != NULL ? fFrontSurface->sid : 0;
+			gDbgFrontAt = mach_absolute_time();
+			gDbgPendingSid = 0;
+			gDbgPendingAt = 0;
 		}
 	}
 	IOLockUnlock(fFlipLock);
+	if (latched != 0) {
+		swapEnded(latched, true);
+	}
 	if (drop != NULL) {
 		MiniIOSurfaceDrop(drop);
 		return true;
@@ -1447,6 +1530,8 @@ IOMobileFramebuffer::flipSettle(void)
 		}
 		fStatFlushLate += !taken;
 		MiniIOSurface * drop = NULL;
+		uint32_t latched = 0;
+
 		if (!fFlipQuiescing && fFlipLock != NULL) {
 			IOLockLock(fFlipLock);
 		}
@@ -1459,9 +1544,18 @@ IOMobileFramebuffer::flipSettle(void)
 			fFrontSurface = fPendingSurface;
 			fPending = FLIP_NONE;
 			fPendingSurface = NULL;
+			latched = fPendingSwap;
+			fPendingSwap = 0;
+			gDbgFrontSid = fFrontSurface != NULL ? fFrontSurface->sid : 0;
+			gDbgFrontAt = mach_absolute_time();
+			gDbgPendingSid = 0;
+			gDbgPendingAt = 0;
 		}
 		if (!fFlipQuiescing && fFlipLock != NULL) {
 			IOLockUnlock(fFlipLock);
+		}
+		if (latched != 0) {
+			swapEnded(latched, true);
 		}
 		if (drop != NULL) {
 			MiniIOSurfaceDrop(drop);
@@ -1532,7 +1626,7 @@ flushAddress(volatile uint32_t * pipe, volatile uint32_t * pipe1, volatile uint3
 
 /* BUFFER, drawn, to the panel at the next refresh */
 void
-IOMobileFramebuffer::flipShow(unsigned buffer)
+IOMobileFramebuffer::flipShow(unsigned buffer, uint32_t swapID)
 {
 	pipeUnscaled();
 	flushAddress(fPipeRegs, fSplit ? fPipe1Regs : NULL, fCtlRegs, fPipePhys, fPipe1Phys, fCtlPhys, fFlipPhys[buffer], fFlipBit,
@@ -1542,6 +1636,7 @@ IOMobileFramebuffer::flipShow(unsigned buffer)
 	}
 	fPending = buffer;
 	fPendingSurface = NULL;
+	fPendingSwap = swapID;
 	if (!fFlipQuiescing && fFlipLock != NULL) {
 		IOLockUnlock(fFlipLock);
 	}
@@ -1552,11 +1647,12 @@ IOMobileFramebuffer::flipShow(unsigned buffer)
 /* the window server's surface S itself (at ADDRESS) to the panel at the next refresh, stretched by the pipe: held, and its
  * shownReading up, until another frame has taken its place on the panel (flipSettle) */
 void
-IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
+IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address, uint32_t swapID)
 {
 	MiniIOSurface * held = MiniIOSurfaceCopy(s->sid);
 
 	if (held == NULL) {
+		swapEnded(swapID, false);
 		return;
 	}
 	OSIncrementAtomic((volatile SInt32 *) &held->shownReading);
@@ -1567,6 +1663,9 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
 	}
 	fPending = FLIP_NONE;
 	fPendingSurface = held;
+	fPendingSwap = swapID;
+	gDbgPendingSid = held->sid;
+	gDbgPendingAt = mach_absolute_time();
 	if (!fFlipQuiescing && fFlipLock != NULL) {
 		IOLockUnlock(fFlipLock);
 	}
@@ -1574,6 +1673,96 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
 	fStatScanned++;
 	/* (the loader's screenshot is of this surface then, at its own size: "oem screenshot") */
 	loader_screen_shown_frame(address, s->info.width, s->info.height, s->info.bytesPerRow);
+}
+
+/*
+ * The GPU is about to draw into the surface the panel is showing directly. CoreAnimation takes a canvas again
+ * after a pause (SwapWait said the previous swap's surface is free once a later swap is on the panel; with the
+ * pipeline drained the next update reuses the shown canvas, an update drawn into the very surface the pipe
+ * fetches). A panel reading a surface while the GPU draws into it shows the frame half drawn. While the GPU
+ * has it, the panel is kept on a copy of the frame in a flip buffer; the surface goes back on the panel with
+ * the swap that carries the new frame. Runs on the presenter's thread. */
+void
+IOMobileFramebuffer::freezeFront(uint32_t sid)
+{
+	MiniIOSurface * s;
+	int32_t whole[4] = { 0, 0, 0, 0 };
+	uint64_t target, began;
+	uint8_t * back, * base;
+	bool composing, over;
+	unsigned b;
+	static unsigned refused, said;
+
+	began = mach_absolute_time();
+	if (fFlipQuiescing || fFlipLock == NULL || fFlipCount == 0 || !fGraphics) {
+		if (refused++ < 16) {
+			IOLog("MiniIOMobileFramebuffer: freeze surface %u refused: quiescing %d flip count %u graphics %d\n", sid,
+			    fFlipQuiescing ? 1 : 0, fFlipCount, fGraphics ? 1 : 0);
+		}
+		return;
+	}
+	IOLockLock(fFlipLock);
+	if (fPending != FLIP_NONE || fPendingSurface != NULL || fFrontSurface == NULL || fFrontSurface->sid != sid) {
+		uint32_t frontSid = fFrontSurface != NULL ? fFrontSurface->sid : 0;
+		int32_t pending = fPending;
+		MiniIOSurface * pendingSurface = fPendingSurface;
+		/* (a flip is on its way -- the freeze copy's own, or a surface yet to latch: asked again) */
+		bool waiting = (pendingSurface != NULL && pendingSurface->sid == sid) ||
+		    (pending == 0 && pendingSurface == NULL && frontSid == sid);
+
+		IOLockUnlock(fFlipLock);
+		if (!waiting && refused++ < 16) {
+			IOLog("MiniIOMobileFramebuffer: freeze surface %u refused: pending %d/%u front %u\n", sid, pending,
+			    pendingSurface != NULL ? pendingSurface->sid : 0, frontSid);
+		}
+		return;
+	}
+	s = fFrontSurface;
+	IOLockUnlock(fFlipLock);
+	if (s->pixels() == NULL) {
+		return;
+	}
+	b = flipBack();
+	if (b == FLIP_NONE || fFlipVirt[b] == NULL) {
+		if (refused++ < 16) {
+			IOLog("MiniIOMobileFramebuffer: freeze surface %u refused: flip back %d count %u\n", sid, (int32_t) b, fFlipCount);
+		}
+		return;
+	}
+	target = fScanTarget;
+	composing = fComposing;
+	back = fBackBuffer;
+	over = fOver;
+	base = fBase;
+	fScanTarget = 0;
+	fComposing = false;
+	fBackBuffer = NULL;
+	fOver = false;
+	fBase = fFlipVirt[b];
+	drawLayer(s, whole, whole);
+	fBase = base;
+	fOver = over;
+	fBackBuffer = back;
+	fComposing = composing;
+	fScanTarget = target;
+	flipShow(b, 0);
+	if (said++ < 16) {
+		IOLog("MiniIOMobileFramebuffer: surface %u drawn into while on the panel: the panel kept on a copy (buffer %u, %llu us)\n",
+		    sid, b, micros(mach_absolute_time() - began));
+	}
+}
+
+/* BoardGPU: a submission is about to draw into surface SID. */
+void
+IOMobileFramebuffer::requestFreeze(uint32_t sid)
+{
+	if (fSwapLock == NULL || fFlipCount == 0 || sid == 0) {
+		return;
+	}
+	IOLockLock(fSwapLock);
+	fFreezeSid = sid;
+	IOLockWakeup(fSwapLock, fSwap, true);
+	IOLockUnlock(fSwapLock);
 }
 
 /*
@@ -1644,7 +1833,7 @@ IOMobileFramebuffer::flipQuiesce(void)
 			}
 		}
 	}
-	flipShow(0);
+	flipShow(0, 0);
 	fBase = fFlipVirt[0];
 	fFlipCount = 0;
 	loader_screen_shown(0);
@@ -1655,6 +1844,14 @@ hakios_display_poll_settle(void)
 {
 	if (gFlipping != NULL) {
 		gFlipping->pollFlipSettle();
+	}
+}
+
+extern "C" void
+hakios_display_freeze_written(uint32_t sid)
+{
+	if (gFlipping != NULL) {
+		gFlipping->requestFreeze(sid);
 	}
 }
 
@@ -2403,6 +2600,105 @@ IOMobileFramebuffer::reportFrameTimes(void)
 	fFramePauses = fFrameLongest = 0;
 }
 
+/*
+ * SWAP is on the panel (SHOWN: it is what the panel has now, and every swap before it is past) or
+ * never will be. Whoever waits for one looks again.
+ */
+void
+IOMobileFramebuffer::swapEnded(uint32_t swap, bool shown)
+{
+	uint32_t glass, inflight;
+	uint64_t nowNs;
+
+	IOLockLock(fSwapLock);
+	for (unsigned i = 0; i < fInFlightCount; i++) {
+		if (fInFlight[i] == swap) {
+			unsigned first = shown ? 0 : i;
+
+			fInFlightCount -= i + 1 - first;
+			memmove(&fInFlight[first], &fInFlight[i + 1], (fInFlightCount - first) * sizeof(fInFlight[0]));
+			break;
+		}
+	}
+	if (shown) {
+		fOnGlass = swap;
+	}
+	glass = fOnGlass;
+	inflight = fInFlightCount;
+	IOLockWakeup(fSwapLock, &fInFlightCount, false);
+	IOLockUnlock(fSwapLock);
+	absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+	{
+		static uint32_t said;
+		if (nowNs / NSEC_PER_MSEC > 100000 && said++ < 20000) {
+			IOLog("MiniIOMobileFramebuffer: swapEnded %u shown %d -> onGlass %u inflight %u at %llu ms\n",
+			    swap, shown ? 1 : 0, glass, inflight, nowNs / NSEC_PER_MSEC);
+		}
+	}
+	frameInfoDone(swap, 0);
+}
+
+/*
+ * SwapWait: CoreAnimation has three surfaces for the display and asks here which of them it may draw
+ * into again. SWAP and FLAGS say what to wait for:
+ *   SWAP_WAIT_SHOWN   SWAP is on the panel: the surface of the swap before it is free
+ *   neither bit       SWAP has been on the panel and gone again: its own surface is free
+ *   SWAP_WAIT_ALL     no swap is on its way any more (SWAP is 0)
+ * With SWAP_WAIT_POLL it answers at once, kIOReturnBusy while the answer is no; without, a swap that the
+ * panel never takes ends the wait after SWAP_HELD_MS. One nobody handed over is not waited for.
+ */
+IOReturn
+IOMobileFramebuffer::swapWait(uint32_t swap, uint32_t flags)
+{
+	uint64_t deadline;
+
+	clock_interval_to_deadline(SWAP_HELD_MS, kMillisecondScale, &deadline);
+	for (;;) {
+		bool busy;
+		IOReturn result = kIOReturnSuccess;
+
+		pollFlipSettle();
+		IOLockLock(fSwapLock);
+		busy = (flags & SWAP_WAIT_ALL) != 0 ? fInFlightCount != 0 :
+		    !(flags & SWAP_WAIT_SHOWN) && swap != 0 && swap == fOnGlass;
+		for (unsigned i = 0; i < fInFlightCount && !busy; i++) {
+			busy = fInFlight[i] == swap;
+		}
+		if (!busy) {
+			uint32_t glass = fOnGlass, inflight = fInFlightCount;
+			uint64_t nowNs;
+			IOLockUnlock(fSwapLock);
+			absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+			{
+				static uint32_t said;
+				if (nowNs / NSEC_PER_MSEC > 100000 && said++ < 20000) {
+					IOLog("MiniIOMobileFramebuffer: SwapWait swap %u flags %#x -> ok (onGlass %u inflight %u) at %llu ms\n",
+					    swap, flags, glass, inflight, nowNs / NSEC_PER_MSEC);
+				}
+			}
+			return kIOReturnSuccess;
+		}
+		uint32_t glass = fOnGlass, inflight = fInFlightCount;
+		if (flags & SWAP_WAIT_POLL) {
+			result = kIOReturnBusy;
+		} else if (mach_absolute_time() >= deadline) {
+			result = kIOReturnTimeout;
+		}
+		IOLockUnlock(fSwapLock);
+		if (result != kIOReturnSuccess) {
+			uint64_t nowNs;
+			absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+			static uint32_t said;
+			if (nowNs / NSEC_PER_MSEC > 100000 && said++ < 20000) {
+				IOLog("MiniIOMobileFramebuffer: SwapWait swap %u flags %#x -> %#x (onGlass %u inflight %u) at %llu ms\n",
+				    swap, flags, result, glass, inflight, nowNs / NSEC_PER_MSEC);
+			}
+			return result;
+		}
+		delay_for_interval(100, NSEC_PER_USEC);
+	}
+}
+
 /* SwapEnd: the swap is handed to the thread that puts frames on the panel, as soon as that has no other waiting. */
 void
 IOMobileFramebuffer::present(const uint8_t * swap)
@@ -2410,6 +2706,17 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	AbsoluteTime deadline;
 
 	uint64_t now = mach_absolute_time(), period, pause;
+
+	{
+		uint64_t nowNs;
+		static uint32_t said;
+
+		absolutetime_to_nanoseconds(now, &nowNs);
+		if (nowNs / NSEC_PER_MSEC > 100000 && said++ < 20000) {
+			IOLog("MiniIOMobileFramebuffer: present swap %u sid %u at %llu ms\n", swapWord(swap, SWAP_ID),
+			    swapWord(swap, SWAP_SURFACE(0)), nowNs / NSEC_PER_MSEC);
+		}
+	}
 
 	/* (a frame that is late on the panel was late here already, or it was not: for telling whose it is) */
 	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz() * 5 / 4, &period);
@@ -2429,6 +2736,7 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 			fStatLost++;                    /* (the GPU has stopped answering: the frame before is waiting for it) */
 			fReportLost++;
 			IOLockUnlock(fSwapLock);
+			swapEnded(swapWord(swap, SWAP_ID), false);
 			return;
 		}
 	}
@@ -2471,6 +2779,9 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
 	}
 	fSwapsWaiting++;
+	if (fInFlightCount < SWAPS_IN_FLIGHT) {
+		fInFlight[fInFlightCount++] = swapWord(swap, SWAP_ID);
+	}
 	IOLockWakeup(fSwapLock, fSwap, true);
 	IOLockUnlock(fSwapLock);
 }
@@ -2491,7 +2802,46 @@ IOMobileFramebuffer::presenter(void)
 	for (;;) {
 		IOLockLock(fSwapLock);
 		while (fSwapsWaiting == 0) {
-			IOLockSleep(fSwapLock, fSwap, THREAD_UNINT);
+			bool pending;
+
+			if (fFreezeSid != 0) {
+				uint32_t sid = fFreezeSid;
+
+				fFreezeSid = 0;
+				IOLockUnlock(fSwapLock);
+				freezeFront(sid);
+				IOLockLock(fSwapLock);
+				continue;
+			}
+			/*
+			 * A flip out and nothing queued: the latch would otherwise go unlooked at until a swap or a
+			 * SwapWait came, and the window server waits for its frame info (MiniFramebufferFrameInfo.inc) --
+			 * at a pause that was 190 ms late and the next frame was drawn into the surface still on the panel.
+			 * As K90's presenter does (flipWatchdog): look again at the next readout.
+			 */
+			IOLockLock(fFlipLock);
+			pending = fPending != FLIP_NONE || fPendingSurface != NULL;
+			IOLockUnlock(fFlipLock);
+			if (!pending) {
+				IOLockSleep(fSwapLock, fSwap, THREAD_UNINT);
+				continue;
+			}
+			IOLockUnlock(fSwapLock);
+			pollFlipSettle();
+			{
+				uint64_t now = mach_absolute_time(), due = now + usToAbs(2000);
+
+				if (gPanel.ok && gPanel.period != 0) {
+					scanObserve();
+					if (gPanel.ok && gPanel.period != 0) {
+						due = scanNextStart(now) + usToAbs(500);
+					}
+				}
+				IOLockLock(fSwapLock);
+				if (fSwapsWaiting == 0) {
+					IOLockSleepDeadline(fSwapLock, fSwap, due, THREAD_UNINT);
+				}
+			}
 		}
 		memcpy(swap, fSwap[fSwapFirst], SWAP_SIZE);
 		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
@@ -2599,6 +2949,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		fReportLost++;
 		IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
 		IOLockUnlock(fSwapLock);
+		swapEnded(swapWord(swap, SWAP_ID), false);
 		return;
 	}
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
@@ -2629,9 +2980,14 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	 * would redraw it: BoardGPU waits while shownReading is up, and MiniIOSurfaceDrawn() reads drawn under the same
 	 * lock, so a submission that slipped in before the hold is waited for and one after it waits for this frame.
 	 */
+	uint64_t holdBegan = mach_absolute_time();
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		if (surfaces[layer] != NULL) {
 			OSIncrementAtomic((volatile SInt32 *) &surfaces[layer]->shownReading);
+			if (layer == 0) {
+				gDbgShowSid = surfaces[0]->sid;
+				gDbgShowAt = holdBegan;
+			}
 		}
 	}
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
@@ -2658,6 +3014,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			fReportLost++;
 			IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
 			IOLockUnlock(fSwapLock);
+			swapEnded(swapWord(swap, SWAP_ID), false);
 			return;
 		}
 	}
@@ -2929,7 +3286,30 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 	}
 	}       /* (scanned == NULL) */
+	{
+		int8_t mode = scanned != NULL ? 1 : 0;
+
+		if (mode != fLastMode) {
+			static unsigned modeSaid;
+
+			if (modeSaid++ < 24) {
+				IOLog("MiniIOMobileFramebuffer: swap %u shown by %s\n", swapWord(swap, SWAP_ID),
+				    mode ? "scanout" : "composition");
+			}
+			fLastMode = mode;
+		}
+	}
 	composed = mach_absolute_time();
+	{
+		uint64_t nowNs;
+		static uint32_t said;
+		absolutetime_to_nanoseconds(composed, &nowNs);
+		if (nowNs / NSEC_PER_MSEC > 100000 && said++ < 20000) {
+			IOLog("MiniIOMobileFramebuffer: show swap %u sid %u %s at %llu ms\n", swapWord(swap, SWAP_ID),
+			    surfaces[0] != NULL ? surfaces[0]->sid : 0, scanned != NULL ? "scanout" : "composition",
+			    nowNs / NSEC_PER_MSEC);
+		}
+	}
 	if (scanned == NULL) {
 		copyBackBuffer();
 	}
@@ -2937,10 +3317,15 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		fBackBuffer = NULL;
 		fComposing = false;
 	}
+	frameInfoHold(swapWord(swap, SWAP_ID), &fScanTarget);
 	if (scanned != NULL) {
-		flipShowSurface(scanned, scannedAt);
+		flipShowSurface(scanned, scannedAt, swapWord(swap, SWAP_ID));
+		frameInfoFlushed(swapWord(swap, SWAP_ID), ready, fScanTarget);
 	} else if (flipTo != FLIP_NONE) {
-		flipShow(flipTo);
+		flipShow(flipTo, swapWord(swap, SWAP_ID));
+		frameInfoFlushed(swapWord(swap, SWAP_ID), ready, fScanTarget);
+	} else if (fFlipCount == 0) {
+		swapEnded(swapWord(swap, SWAP_ID), true);
 	}
 	if (fScanTarget != 0) {
 		uint64_t up = usToAbs(500), down = usToAbs(100), floor = usToAbs(1000), ceiling = usToAbs(8000);
@@ -2972,6 +3357,25 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		if (surfaces[layer] != NULL) {
 			OSDecrementAtomic((volatile SInt32 *) &surfaces[layer]->shownReading);
+			if (layer == 0) {
+				gDbgShowSid = 0;
+				gDbgShowAt = 0;
+			}
+		}
+	}
+	{
+		uint64_t heldNs, endNs;
+
+		absolutetime_to_nanoseconds(mach_absolute_time() - holdBegan, &heldNs);
+		absolutetime_to_nanoseconds(mach_absolute_time(), &endNs);
+		if (heldNs > 25ull * NSEC_PER_MSEC) {
+			static unsigned heldSaid;
+
+			if (heldSaid++ < 24) {
+				IOLog("MiniIOMobileFramebuffer: swap %u held surface %u for %llu ms (%s) until %llu ms\n", swapWord(swap, SWAP_ID),
+				    surfaces[0] != NULL ? surfaces[0]->sid : 0, heldNs / NSEC_PER_MSEC,
+				    scanned != NULL ? "scanout" : "composition", endNs / NSEC_PER_MSEC);
+			}
 		}
 	}
 	memcpy(fShownSwap, swap, SWAP_SIZE);
@@ -3015,6 +3419,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			    "(scanout); %u flushes not taken in 25 ms; %u underruns\n", fStatFlips, fStatScanned, fStatFlushLate, fStatUnderruns);
 			fStatFlips = fStatFlipsOver = fStatUnderruns = fStatScanned = fStatFlushLate = 0;
 		}
+		if (fStatScanFrames != 0) {
+			IOLog("MiniIOMobileFramebuffer: scan: %u frames timed, %u late bands\n", fStatScanFrames, fStatScanLate);
+		}
+		fStatScanFrames = fStatScanLate = 0;
 		if (surfaces[0] != NULL) {
 			IOLog("MiniIOMobileFramebuffer: the last swap's surface %u: its last GPU submission %u (0: none ever named it)\n",
 			    surfaces[0]->sid, surfaces[0]->drawn);
@@ -3092,12 +3500,14 @@ class IOMobileFramebufferUserClient : public IOUserClient
 	uint64_t                fVSyncTime;             /* when the refresh being waited for is due */
 	bool                    fVSyncRunning;
 	bool                    fClosed;
+	uint32_t                fFrameInfoMask;         /* selector 73: which fields, a bit each */
 
 	static void vsyncFired(thread_call_param_t self, thread_call_param_t unused);
 	void vsync(void);
 	void armVSync(void);
 
 public:
+	void frameInfo(uint32_t swap, const uint64_t values[kFBFrameInfoTags]);
 	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties) APPLE_KEXT_OVERRIDE;
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
@@ -3123,6 +3533,7 @@ IOMobileFramebufferUserClient::initWithTask(task_t owningTask, void * securityID
 	 */
 	fTask = owningTask;
 	task_reference(fTask);
+	fFrameInfoMask = 0;
 	{
 		char procname[32] = "?";
 		proc_selfname(procname, sizeof(procname));
@@ -3151,6 +3562,7 @@ IOMobileFramebufferUserClient::clientClose(void)
 		fClosed = true;
 		IOLockUnlock(fLock);
 	}
+	fOwner->frameInfoClient(this, false);
 	if (fVSyncCall != NULL) {
 		thread_call_cancel_wait(fVSyncCall);
 	}
@@ -3408,25 +3820,54 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 			 * IOMobileFramebuffer.framework). Seen from there it is the old one.
 			 */
 			uint8_t old[SWAP_SIZE];
+			uint64_t requested = 0;
 
+			/* (the 23G90 request begins with its timestamps, the requested presentation first) */
+			memcpy(&requested, (const uint8_t *) args->structureInput, sizeof(requested));
+			{
+				static uint32_t hdrSaid;
+				uint64_t w[9];
+
+				if (hdrSaid++ < 4) {
+					memcpy(w, args->structureInput, sizeof(w));
+					IOLog("MiniIOMobileFramebuffer: swap26 %u B: %llx %llx %llx %llx %llx %llx %llx %llx %llx\n",
+					    args->structureInputSize, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8]);
+				}
+			}
 			memcpy(old, (const uint8_t *) args->structureInput + SWAP26_SHIFT, SWAP_SIZE);
+			fOwner->frameInfoRequested(swapWord(old, SWAP_ID), requested);
 			fOwner->present(old);
 			return kIOReturnSuccess;
 		}
+		fOwner->frameInfoRequested(swapWord((const uint8_t *) args->structureInput, SWAP_ID), 0);
 		fOwner->present((const uint8_t *) args->structureInput);
 		return kIOReturnSuccess;
 
-	case kFBMethodSwapWait:                         /* a swap is on the screen as soon as it is made */
+	case kFBMethodSwapWait: {                       /* in: which swap, what to wait for */
+		IOReturn waited = args->scalarInputCount >= 2 ? fOwner->swapWait((uint32_t) in[0], (uint32_t) in[1]) :
+		    kIOReturnSuccess;
+
 		if (gTouchLat) {
-			hakios_tl("tl: w %llu %#llx %#llx at %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
-			    args->scalarInputCount > 1 ? in[1] : 0, args->scalarInputCount > 2 ? in[2] : 0, micros(mach_absolute_time()));
+			hakios_tl("tl: w %llu %#llx %s at %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
+			    args->scalarInputCount > 1 ? in[1] : 0, waited == kIOReturnSuccess ? "yes" : "no", micros(mach_absolute_time()));
 		}
-		return kIOReturnSuccess;
+		return waited;
+	}
 	case kFBMethodSwapSignal:
 	case kFBMethodSwapCancel:
 	case kFBMethodSwapCancelAll:
 	case kFBMethodRequestPowerChange:
-	case kFBMethodChangeFrameInfo:
+		return kIOReturnSuccess;
+
+	case kFBMethodChangeFrameInfo:                  /* in: notification type 3, the fields wanted from now on */
+		if (args->scalarInputCount >= 2 && in[0] == kFBNotifyFrameInfo) {
+			IOLockLock(fLock);
+			fFrameInfoMask = (uint32_t) in[1] & ((1u << kFBFrameInfoTags) - 1);
+			IOLockUnlock(fLock);
+			if (fFrameInfoMask != 0) {
+				IOLog("MiniIOMobileFramebuffer: ChangeFrameInfo mask %#x\n", fFrameInfoMask);
+			}
+		}
 		return kIOReturnSuccess;
 
 	case kFBMethodNotifications:                    /* in: callback (0 = off), its argument, type, 0 */
@@ -3445,17 +3886,36 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 			armVSync();
 		}
 		IOLockUnlock(fLock);
+		if (in[2] == kFBNotifyFrameInfo) {
+			return fOwner->frameInfoClient(this, in[0] != 0);
+		}
 		return kIOReturnSuccess;
 
-	case kFBMethodSupportedFrameInfo:               /* in: type; out: how many, and their tags: none */
+	case kFBMethodSupportedFrameInfo: {             /* in: index; out: how many fields, the index; its name */
+		uint32_t fields = fOwner->fFrameInfoOffered ? kFBFrameInfoTags : 0;
+		uint32_t index = args->scalarInputCount >= 1 && in[0] < fields ? (uint32_t) in[0] : 0;
+		static uint32_t said;
+
+		if (said < 4) {
+			IOLog("MiniIOMobileFramebuffer: SupportedFrameInfo in %u in[0] %llu -> fields %u index %u\n",
+			    args->scalarInputCount, args->scalarInputCount > 0 ? in[0] : 0, fields, index);
+			said++;
+		}
 		if (args->scalarOutputCount >= 1) {
-			out[0] = 0;
-			args->scalarOutputCount = 1;
+			args->scalarOutputCount = args->scalarOutputCount >= 2 ? 2 : 1;
+			out[0] = fields;
+			if (args->scalarOutputCount >= 2) {
+				out[1] = index;
+			}
 		}
 		if (args->structureOutput != NULL) {
 			bzero(args->structureOutput, args->structureOutputSize);
+			if (index < fields && args->structureOutputSize != 0) {
+				strlcpy((char *) args->structureOutput, gFrameInfoNames[index], args->structureOutputSize);
+			}
 		}
 		return kIOReturnSuccess;
+	}
 
 	case kFBMethodGetBlock:                         /* in: which block; out: its bytes */
 		if (args->structureOutput == NULL) {
@@ -3500,6 +3960,8 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 }
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+
+#include "MiniFramebufferFrameInfo.inc"
 
 /*
  * IOMobileFramebuffer.framework counts the displays it should wait for by looking for

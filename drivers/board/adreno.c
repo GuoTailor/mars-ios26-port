@@ -3974,15 +3974,26 @@ hakios_gpu_mapped(void)
 	space_commit(&core_space);
 }
 
-bool
-hakios_gpu_unmap(uint64_t address, uint64_t size)
+/*
+ * Clear a buffer's entries in the 3D core's page table and push the tables out to memory. The caller
+ * holds the GPU address-space lock (BoardGPU.cpp), and calls hakios_gpu_unmap_tlb() separately so
+ * that the wait for the SMMU to forget them is not spent holding it.
+ */
+void
+hakios_gpu_unmap_table(uint64_t address, uint64_t size)
 {
-	uint32_t context = smmu_context(&core_space);
-
 	for (uint64_t offset = 0; offset < size; offset += 4096) {
 		space_map(&core_space, address + offset, 0, 0);
 	}
 	space_commit(&core_space);
+}
+
+/* Have the SMMU forget what it held of a range whose entries hakios_gpu_unmap_table() has cleared. */
+bool
+hakios_gpu_unmap_tlb(uint64_t address, uint64_t size)
+{
+	uint32_t context = smmu_context(&core_space);
+
 	if (!gpu_kept) {
 		return true;            /* (the GPU given back: its SMMU context is off, and its registers not to be touched) */
 	}
@@ -3998,6 +4009,13 @@ hakios_gpu_unmap(uint64_t address, uint64_t size)
 		return false;
 	}
 	return true;
+}
+
+bool
+hakios_gpu_unmap(uint64_t address, uint64_t size)
+{
+	hakios_gpu_unmap_table(address, size);
+	return hakios_gpu_unmap_tlb(address, size);
 }
 
 /* Memory that the 3D core and a program see without this processor's cache in between: out of that cache. */

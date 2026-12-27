@@ -1395,3 +1395,114 @@ remaining AWDL timing work is not part of this result.
   outputs); Mac removed ~28.5 GB (image-tree 15 GB, image-tree-prune 1.4 GB, superseded
   system-flash.apfs / system-flash-wifip2pd.apfs 15.2 GiB, temp roots/backups/scripts/logs
   and /tmp analysis extracts). Kept final artifacts/baselines and evidence logs.
+
+## GPU release out of gGPULock: deferred garbage batches (2026-12-26)
+
+- K90 comparison: upstream `oosexgang/hakios-xnu-kernel` `BoardGPU.cpp` `freeBuffer`/`reap`/
+  `giveBack`/`dropKept` are byte-identical to Mars and all ran under `gGPULock`:
+  `hakios_gpu_unmap` (SMMU TLB poll up to 10 ms) + `hakios_gpu_address_free` +
+  `IOMemoryDescriptor::release` + `IOMemoryMap::release` + `MiniIOSurfaceDrop`. `gpuTrim`
+  every 5 s trimmed every client's kept buffers (`hakios_gpu_kept_seconds` default 10) under
+  the lock; `clientClose`/`giveBack` freed up to `GPU_BUFFERS` buffers under it.
+- `drivers/iokit/BoardGPU.cpp`: added `struct gpu_garbage_batch` (16 inline entries plus a
+  growable heap overflow) filled under `gGPULock` and flushed after `IOLockUnlock` in the
+  same call. `freeBuffer`, `reap`, `giveBack`, `keep`, `dropKept`, `trimKept`, `spareDrop`,
+  `spareThread` failure, `newBuffer` failure, `surfaceBuffer` and `clientSurfaceBuffer` now
+  detach the mapping/address/memory/map/surface into the batch; `gpuGarbageProcess` does
+  `hakios_gpu_unmap_table` -> `hakios_gpu_unmap_tlb` -> `hakios_gpu_address_free`, then
+  releases memory/map/surface outside `gGPULock`. Old semantics kept: unmap failure or a
+  busy/stopped GPU keeps the memory reference (and surface on the busy path); `!ready` skips
+  unmap/address_free. `reap` budget is 16 entries per submit/close, `keep` eviction cap 16;
+  `hakios_gpu_space` in the submit stats is read under the space lock.
+- `drivers/board/adreno.c`: split `hakios_gpu_unmap` into `hakios_gpu_unmap_table` (clear
+  PTEs + `space_commit`) and `hakios_gpu_unmap_tlb` (TLBIASID/TLBSYNC + poll), old wrapper
+  kept. New `gGPUSpaceLock` guards page tables/address allocator, `gGPUTlbLock` guards TLB
+  invalidation; flushes take them without `gGPULock` (lock order `gGPULock` -> space ->
+  tlb). `spareThread` maps spare pages in 256-page chunks under the space lock and still
+  drops `gGPULock` between chunks.
+- Build: Mac kernel 22,240,224 B md5 `21cca95a7557f3cfb71769daf76a44ae`; payload
+  `tmp-gpu/run-garbage.bin` 53,702,336 B md5 `6181e60a04b3b1d164e417ee9f5bd9fe`
+  (`run-final-auto.bin` base + new kernel + `root26-final-auto.apfs`).
+- Device: Android charged to 98%, boot `bootmenu-final.img`, `marsauto run garbage`
+  (`tmp-gpu/garbage.auto`: home swipe, Maps, NC open/close, 12 s wait across trim, home).
+  `hostcmd: server ready` after 69 s; battery 93% after; health PASS `refused=0,
+  system_app_restart=0, gpu_closed=0, gpu_client_refused=0, underruns_total=0, crash=13`
+  (gpsd x11 + KaleidoscopePost x2, baseline; no SpringBoard/backboardd crash); 0 stale
+  pictures dropped, 0 swaps before GPU, 0 flushes not taken, 0 underruns; no `TLB did not
+  say`, `cannot be entered`, `not done with`, GPU fault or `gpu_client_refused`. Screenshots
+  `gpu-home.png`/`gpu-maps.png`/`gpu-home2.png` normal (mean luminance 180/234/180).
+  Device left on iOS home. Earlier boot at Android 20% (iOS reported 19%, script stopped at
+  `battery 20`) also passed health (44 fps samples, 0 underruns/refused).
+- Artifacts kept: `tmp-gpu/kernel-garbage.bin`, `tmp-gpu/run-garbage.bin`,
+  `tmp-gpu/live-garbage2/gpu-garbage.log`, `gpu-*.png`; failed first-boot dir
+  `tmp-gpu/live-garbage/` removed.
+
+
+## Maps + Notification Center 收回闪屏：FrameInfo、请求时刻对齐与 latch 巡检（2026-12-26）
+
+- 根因现象（所有轮次一致）：暂停（约 300 ms 到 4 s）后的第一帧，CoreAnimation 选中的仍是刚在屏幕上的 surface。
+  BoardGPU 的 `shownReading` 保护把这次 GPU 写入挡 200 ms 后 `TIMEOUT` 放行（日志 `waited 199900 ms` 是单位 bug，
+  实际 199.9 ms），回写正在扫描的 surface，随后同一 sid 再次 present（如 904 sid 3 → 905 sid 3）。
+- 已完成并真机验证的底层契约补齐：
+  - `drivers/iokit/MiniFramebufferFrameInfo.inc`（新）：selectors 74/73、通知类型 3、每 swap 的
+    Presented/Requested/Fence，连续时间、拆分 u32；CA 实测订阅成功（fields 3、mask 0x1/0x3/0x7、sent 1200 unsent 0）。
+  - `frameInfoHold()`（K90 §5）：按请求呈现时刻把过早完成的 swap 压到前一刷新之后；真机实测 `frame info done`
+    的 taken/requested 对齐，但 TIMEOUT 仍 12 次。
+  - presenter 线程空闲时按面板 readout 唤醒并 `pollFlipSettle()`（等价 K90 `flipWatchdog`）：最后一个 swap 的
+    latch 检测延迟从最大 190 ms 降到中位 9 ms、最大 28 ms；TIMEOUT 仍 15 次。
+  - 真机对照：`live-swapwait5q1`（无 FrameInfo，3~4 个 surface，14 次 TIMEOUT）、`live-frameinfo1..5`
+    （13/13/13/12/15 次 TIMEOUT）。确认 `swapEnded` 时内核 `fOnGlass` 正确（GONE(604/801/904) 明确返回 busy），
+    CA 仍在 GONE busy 后约 70~100 ms 把下一帧画进同一在屏 surface。
+- CA 内部定位（QuartzCore 23G90，未加滑动地址）：
+  - `windowserver-iomfb-display.cpp`：`begin_update` 0x183ef95c4，`finish_update` 0x183f54284；
+    显示页环在 display+0x6538（3 页，stride 0x30，+0x08 frame、+0x18 swap_id、+0x28 flags），
+    display+0x64e8 当前页索引、+0x64ec swapped 索引、+0x64f0 页数，互斥锁 +0x64f8。
+  - 显示节拍 `0x183f72bd8` 对页做 SwapWait(SHOWN/GONE) 回收；`finish_update` 提交时对每页做
+    `SwapWait(swap_id, GONE|POLL)`，`0x183f47714` / `0x184005944` 处理 `_post_replay_swap_id`（display+0x65d0/0x65d4）。
+  - `windowserver-iomfb-flipbook.cpp`（0x184101614 swap_frame 等）在 diag 期间未启用：swap 请求头的 5 个时间戳
+    （0x588 偏移 0/8/0x10/0x18/0x20，类型 1/2/3/4/5）中类型 1/2/4/5 全非零，是 finish_update 的写入。
+  - 侧面事实：同一 CA 二进制下 Mars 出现 4 个跳转 surface（1/3/12/13，K90 文档记 3 个）；3 个页环 vs 4 个 surface，
+    面 12 会长时间不出现（如 120.7 s→133.5 s）。同 surface 连续 present 在 frameinfo5 中 8 次，与 TIMEOUT 对得上。
+- 构建：Mac kernel 22,258,624 B md5 `d68a4043689dc0dff7030cd368e17017`（`tmp-gpu/kernel-frameinfo5.bin`）；
+  payload `tmp-gpu/run-frameinfo5.bin` md5 `e76b5cc80d33d167028a980b8f9f8107`；前几轮 kernel-frameinfo1..4 亦在 tmp-gpu。
+- 真机：battery 81%→bootmenu-final.img→`marsauto run frameinfo5`（diag.auto），health `refused=0,
+  system_app_restart=0, gpu_closed=0, gpu_client_refused=0, underruns_total=0, crash=14`。设备现停 xnuloader 空闲态。
+- 待继续：CA 为何在 GONE(刚在屏 swap)=busy 的情况下仍把下一帧选到同一 surface（空闲后从回收页/面取，LIFO 取到
+  仍在屏者）尚未定论；下一步需定位页环 `current/swapped` 索引的推进点（0x64e8/0x64ec 写者）与 FrameInfo/回收页的
+  绑定关系，或确认原生 IOMFB 在 SwapEnd/SwapWait 下对“刚呈现 surface”的释放时序差异。
+- 当前临时诊断日志仍在（frameinfo/SupportedFrameInfo/ChangeFrameInfo/swap26、SwapWait/present/show/swapEnded、
+  BoardGPU 单位 bug 注释等），根因确定后统一清理。
+
+## Maps + Notification Center 收回闪屏：GPU 写入在屏 surface 时把面板冻结在副本（2026-12-27）
+
+- 排除项（真机同 diag.auto）：`CA_DISABLE_DISPLAY_IDLE=1`（10 重复/16 TIMEOUT）、`fb_frameinfo=0`
+  （10/15）、`CA_DISABLE_FAST_SWAP_WAIT=1`（10/12）；所有已验证的 `caenv` 开关均未消除 TIMEOUT/重复 present。
+  CA `begin_update` 0x183EF95C4 静态确认：`count>=2 && invalidated_detached==0` 时常规复用块复用
+  `ring[swapped].page`，否则 `sub_183EFA330` 从 page 池取 `refcount==0` 页；停顿后 CA 把帧画回仍在屏的 canvas。
+- 根因：直扫（scanout）模式下，CA 停顿后复用刚在屏的 canvas；BoardGPU submit 发现写 BO 的 `shownReading!=0`
+  只能等 200 ms（199.9 ms）超时后照常提交，GPU 在面板直接扫描该 surface 期间写入 → 半帧闪烁。
+- 修复（`drivers/iokit/MiniIOMobileFramebuffer.cpp`、`drivers/iokit/BoardGPU.cpp`）：
+  - BoardGPU submit 等待循环在 `shownReading!=0` 期间每 10 ms 调 `hakios_display_freeze_written(shownSid)`
+    （`waited==0` 起，避免 flip 锁存中或其它 surface 请求覆盖导致漏冻结）。
+  - presenter 线程处理 `fFreezeSid` → `freezeFront(sid)`：仅当 `fPending==FLIP_NONE && fPendingSurface==NULL &&
+    fFrontSurface->sid==sid` 时，保存/清零 `fScanTarget/fComposing/fBackBuffer/fOver/fBase`，用 `drawLayer()`
+    把在屏帧画进 `flipBack()` 缓冲（`fFlipCount==1` 时即固件缓冲 0，耗时实测 4.7~21.6 ms），恢复字段后
+    `flipShow(b,0)`；`pollFlipSettle()` 锁存时递减旧 `fFrontSurface->shownReading` 释放 GPU。
+  - 面板任何时刻不扫描 GPU 正在写的内存；新 swap 到来后 `show()` 照常 scanout 新帧。
+- 真机（`run-freeze3.bin`）：battery 100%→bootmenu-final.img→`marsauto run freeze3`（diag.auto）。
+  health PASS `refused=0, system_app_restart=0, gpu_closed=0, gpu_client_refused=0, underruns_total=0, crash=14`；
+  presents 826，BoardGPU TIMEOUT **0**（freeze/freeze2 为 1），`freeze refused` 0，`kept on a copy` 日志
+  （上限 16）含 5.7~13.0 ms 拷贝耗时；`0 swaps came before the GPU work`（19 份统计全零）、
+  `0 flushes not taken in 25 ms; 0 underruns`、`Cannot allocate`/`refused: a texture` 0。
+  同 sid 连续 present 29 次（gap 33~201 ms）：freeze 消除了 200 ms 阻塞后 CA 复用链更快（一次停顿可能连续 2~3 帧
+  同 canvas），每次写入都在 freeze 副本生效后，无半帧扫描。
+  - 注意：`oem stop` 后留在 xnuloader 的状态不能直接再次 `marsauto run`（两次均 boot 失败回 Android）；
+    必须 `adb reboot bootloader` → `bootmenu-final.img` → 等 xnuloader 再 run。
+- 设备现状：`run-freeze3.bin` + `final-home.auto` 已留 iOS 桌面运行态；health PASS
+  `refused=0, system_app_restart=0, gpu_closed=0, gpu_client_refused=0, underruns_total=0, crash=8`，
+  留机日志无 `System shell connected`/`No system apps remain`/`submissions closed`/`AnnibaleGPU client refused`。
+- 构建：Mac kernel `tmp-gpu/kernel-freeze3.bin` 22,258,928 B md5 `1e68a2a08991dc1687d5fb1abfa26e26`；
+  payload `tmp-gpu/run-freeze3.bin` 53,721,040 B md5 `6b82ee83c88e1137fee98a54f093c8b8`。
+- 保留证据：`tmp-gpu/live-freeze3/{freeze3.log,diag-maps.png,diag-maps2.png}`、
+  `tmp-gpu/live-freeze3home/{freeze3home.log,freeze3-home.png}`、`tmp-gpu/kernel-freeze3.bin`、
+  `tmp-gpu/run-freeze3.bin`。中间产物 kernel-freeze/2、run-freeze/2、live-freeze/2、md5 临时表已删。

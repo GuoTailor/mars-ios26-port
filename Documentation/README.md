@@ -23,6 +23,10 @@
 | [boot-args.md](boot-args.md) | Every boot argument the kernel reads. Generated from the sources. |
 | [backlight.md](backlight.md) | Brightness and Auto-Brightness: design, boot arguments, sysctls, testing. |
 | [bluetooth.md](bluetooth.md) | Bluetooth for Darwin: how the controller reaches bluetoothd, the levels, the board's keys, the firmware, what is answered in the kernel, what the log says. |
+| [bluetooth-ble.md](bluetooth-ble.md) | Bluetooth LE (static analysis): the LE command/event contract in bt_hci.h opcode by opcode — scan translation, 0x204a, the advertising-set address dance, the supported-commands patch — what mars has shown on the phone, and what is left to verify. |
+| [airdrop-awdl.md](airdrop-awdl.md) | AirDrop over AWDL (static analysis): the dwell loop, awdl0, the _airdrop service records, the event pipe wifip2pd reads, the ath11k off-channel patches, the test-script ladder, and what is proven only on the sibling workspace. |
+| [speaker-cs35l41.md](speaker-cs35l41.md) | The two CS35L41 speaker amps (static analysis): hardware/DT map, the stock driver/firmware/mixer contract, the XNU port design and its verification ladder. |
+| [microphone-wcd938x.md](microphone-wcd938x.md) | The WCD938x microphones (static analysis): the capture path hardware, Android's mixer contract, the existing four-level mic.c driver, the je→mars delta and its verification ladder. |
 | [thermal.md](thermal.md) | The thermal limiter: what it does at which temperature, tuning, testing. |
 | [metal-glass.md](metal-glass.md) | What exists for Metal on the Adreno, and the steps to Liquid Glass on Darwin 27. |
 | [darwin26-boot.md](darwin26-boot.md) | The lab notebook: how Darwin 26 and 27 were brought to the home screen on Renoir, the build and boot commands, measurements. |

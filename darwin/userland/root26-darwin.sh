@@ -239,11 +239,6 @@ plistlib.dump(d, open(p, 'wb'), fmt=plistlib.FMT_BINARY)
 PY
 fi
 printf 'd\t755\t0\t0\t/private/var/root/Library/Preferences/ByHost\nd\t755\t501\t501\t/private/var/mobile/Library/Preferences/ByHost\n' >> "$T/etc/var.skel"
-(cd "$T/var" && find . -type f | sed 's|^\./||' | sort) | while read -r f; do
-	case $f in mobile/*) owner=501 ;; *) owner=0 ;; esac
-	printf 'f\t644\t%s\t%s\t/private/var/%s\t/var/%s\n' $owner $owner "$f" "$f"
-done >> "$T/etc/var.skel"
-printf 'd\t700\t501\t501\t/private/var/mobile/tmp\n' >> "$T/etc/var.skel"
 # hakios-metal's cache of compiled stages (HakiosMetalCA.m: HM_CACHE_DIR), written by every process that draws with
 # the GPU, kept across boots by var_store. The plug-in's own mkdir fails in the window server, which may not write in
 # /private/var/db: without this line its cache went to /var/tmp, empty at every boot, and backboardd compiled its 200
@@ -252,6 +247,11 @@ printf 'd\t700\t501\t501\t/private/var/mobile/tmp\n' >> "$T/etc/var.skel"
 # its stages in a directory of its own inside it, HM_CACHE_DIR/UID, 0700 (hm_shared_cache_parent)
 printf 'd\t1777\t0\t0\t/private/var/db/arcturus-engine-cache\n' >> "$T/etc/var.skel"
 printf 'd\t1777\t0\t0\t/private/var/db/hakios-metal-cache\n' >> "$T/etc/var.skel"
+(cd "$T/var" && find . -type f | sed 's|^\./||' | sort) | while read -r f; do
+	case $f in mobile/*) owner=501 ;; *) owner=0 ;; esac
+	printf 'f\t644\t%s\t%s\t/private/var/%s\t/var/%s\n' $owner $owner "$f" "$f"
+done >> "$T/etc/var.skel"
+printf 'd\t700\t501\t501\t/private/var/mobile/tmp\n' >> "$T/etc/var.skel"
 # the libraries the kernel inserts (kern.exec_inject, set by init): LIBRARY NAME..., one line each; @apps is
 # every application (below)
 # (libhakios-mad: mobileactivationd answers "Activated" (components/apple-id/src/inject_mad.c), so neither SpringBoard

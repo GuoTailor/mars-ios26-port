@@ -668,6 +668,7 @@ static void hm_fps_core(double seconds);   /* metal_fps: the core's time in a dr
 static BOOL hm_fps_on(void);                          /* metal_fps: command buffers timed pass by pass */
 static NSUInteger hm_target_samples(NSUInteger asked);       /* metal_max_samples: the samples a multisample target is given */
 #define HM_CACHE_DIR  "/private/var/db/arcturus-engine-cache"     /* compiled stages, kept across boots by var_store */
+#define HM_WARMUP_DONE_PATH HM_CACHE_DIR "/arcturus_warmup.done" /* the HUD's Hide or a finished warmup: kept across boots */
 /* where the small image is mounted, every path of it below: /hakios as common's mkimage26.py mounts it; a tree that mounts
  * it elsewhere says so when it builds the plug-in (-DHM_IMAGE_ROOT=...) -- with the path written out, the seed of the
  * stage cache, QuartzCore-default.metallib and the Vulkan driver were looked for where that tree had nothing */
@@ -10599,6 +10600,7 @@ hm_prewarm_scan_dir(const char *dir, const char *prefix, size_t prefixLen, NSMut
 static void
 hm_prewarm_start(void)
 {
+	if (access(HM_WARMUP_DONE_PATH, F_OK) == 0) return;
 	const uint32_t gen = arcturus_engine_cache_generation();
 	char prefix[16], foldPrefix[24];
 	snprintf(prefix, sizeof(prefix), "%08x-", gen);
@@ -10631,7 +10633,7 @@ hm_prewarm_start(void)
 	if (!hm_boot_arg_set("arcturus_hud=0")) {
 		for (unsigned waitMs = 0; waitMs < 300000; waitMs += 40) {
 			if (access("/private/var/tmp/arcturus_warmup.go", F_OK) == 0) break;
-			if (access("/private/var/tmp/arcturus_warmup.done", F_OK) == 0) {
+			if (access(HM_WARMUP_DONE_PATH, F_OK) == 0) {
 				[paths release];
 				return;
 			}
@@ -10689,6 +10691,14 @@ hm_prewarm_start(void)
 		}
 	}
 	hm_print("cache warmup: preloaded %u stages (%u folds) into memory\n", total, folds);
+	{
+		int fd = open(HM_WARMUP_DONE_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+		if (fd >= 0) {
+			(void)write(fd, "1\n", 2);
+			fchmod(fd, 0666);
+			close(fd);
+		}
+	}
 	[paths release];
 }
 

@@ -19,7 +19,8 @@
 
 static const char *kWarmupStatusPath = "/private/var/tmp/arcturus_warmup.status";
 static const char *kWarmupGoPath     = "/private/var/tmp/arcturus_warmup.go";
-static const char *kWarmupDonePath   = "/private/var/tmp/arcturus_warmup.done";
+/* (kept across boots with the stage cache: /private/var/tmp is swapped to dirs_cleaner at every boot) */
+static const char *kWarmupDonePath   = "/private/var/db/arcturus-engine-cache/arcturus_warmup.done";
 
 static void
 hud_log(const char *msg)
@@ -108,6 +109,7 @@ is_ui_display_window_class(const char *cls)
 + (void)startWhenReady;
 - (void)tryPresentWithAttempt:(int)attempt;
 - (void)buildHudOnWindow:(UIWindow *)topWin;
+- (void)scheduleTimer:(NSTimeInterval)interval;
 @end
 
 @implementation ArcturusShaderHudController {
@@ -198,13 +200,24 @@ is_ui_display_window_class(const char *cls)
 		CGFloat topY = MAX(84.0, (bounds.size.height - cardH) * 0.25);
 		_hostView.frame = CGRectMake((bounds.size.width - cardW) * 0.5, topY, cardW, cardH);
 		[targetWin addSubview:_hostView];
+		[targetWin bringSubviewToFront:_hostView];
 		_attachedWindow = targetWin;
 		char msg[180];
 		snprintf(msg, sizeof(msg), "hakios: arcturus-hud: attached iOS 27 dialog to %s (lvl=%.0f)\n",
 		         object_getClassName(targetWin), (double)targetWin.windowLevel);
 		hud_log(msg);
 	}
-	[targetWin bringSubviewToFront:_hostView];
+}
+
+- (void)scheduleTimer:(NSTimeInterval)interval
+{
+	[_timer invalidate];
+	_timer = [NSTimer scheduledTimerWithTimeInterval:interval
+	                                          target:self
+	                                        selector:@selector(tick)
+	                                        userInfo:nil
+	                                         repeats:YES];
+	[[NSRunLoop mainRunLoop] addTimer:_timer forMode:NSRunLoopCommonModes];
 }
 
 - (void)buildHudOnWindow:(UIWindow *)topWin
@@ -352,12 +365,8 @@ is_ui_display_window_class(const char *cls)
 	                 }
 	                 completion:nil];
 
-	_timer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 60.0
-	                                          target:self
-	                                        selector:@selector(tick)
-	                                        userInfo:nil
-	                                         repeats:YES];
-	[[NSRunLoop mainRunLoop] addTimer:_timer forMode:NSRunLoopCommonModes];
+	_timer = nil;
+	[self scheduleTimer:1.0];
 }
 
 - (void)onStartTapped
@@ -367,6 +376,7 @@ is_ui_display_window_class(const char *cls)
 	_started = YES;
 	_startedAt = CACurrentMediaTime();
 	touch_marker_file(kWarmupGoPath);
+	[self scheduleTimer:1.0 / 60.0];
 
 	_startButton.enabled = NO;
 	_startButton.backgroundColor = [UIColor colorWithRed:0.47 green:0.47 blue:0.50 alpha:0.16];
